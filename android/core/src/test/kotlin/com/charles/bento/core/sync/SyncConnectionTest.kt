@@ -281,13 +281,119 @@ class SyncConnectionTest {
         assertTrue(repo.doc("t1")!!.dirty)
         assertEquals(listOf(200L), engine.inflight["t1"])
     }
+
+    @Test
+    fun wsAckDoesNotConsumePendingRestInflight() = runBlocking {
+        val allowWs = java.util.concurrent.atomic.AtomicBoolean(false)
+        val restPutEntered = java.util.concurrent.CountDownLatch(1)
+        val releaseRestPut = java.util.concurrent.CountDownLatch(1)
+        val gatedHttp = http.newBuilder().addInterceptor { chain ->
+            val req = chain.request()
+            if (req.url.encodedPath.endsWith("/v1/sync") && !allowWs.get()) {
+                return@addInterceptor Response.Builder().request(req).protocol(Protocol.HTTP_1_1)
+                    .code(403).message("Forbidden").body("blocked".toResponseBody()).build()
+            }
+            if (req.method == "PUT" && req.url.encodedPath.endsWith("/t-handoff")) {
+                restPutEntered.countDown()
+                releaseRestPut.await(10, TimeUnit.SECONDS)
+            }
+            chain.proceed(req)
+        }.build()
+
+        val repo = object : com.charles.bento.core.fielddoc.FieldDocRepository {
+            val map = mutableMapOf<String, com.charles.bento.core.fielddoc.FieldDoc>()
+            override fun doc(id: String) = map[id]
+            override fun save(doc: com.charles.bento.core.fielddoc.FieldDoc, remote: Boolean) { map[doc.id] = doc }
+            override val allDocs get() = map.values.toList()
+        }
+        val engine = com.charles.bento.core.fielddoc.FieldDocSyncEngine(repo)
+        val sync = com.charles.bento.core.fielddoc.FieldDocCollectionSync(
+            collection = "todos",
+            engine = engine,
+            label = { it.id },
+        )
+        val ca = connection(sync, client = gatedHttp)
+        try {
+            onEngine { ca.start() }
+            waitFor("polling", timeoutMs = 20_000) { ca.status.value.state == SyncState.Polling }
+
+            onEngine {
+                val d1 = com.charles.bento.core.fielddoc.FieldDoc(id = "t-handoff", type = "task", createdAt = 100, updatedAt = 100, dirty = true)
+                repo.save(d1, remote = false)
+                ca.localChange()
+            }
+            assertTrue(restPutEntered.await(15, TimeUnit.SECONDS), "expected REST PUT v100 in flight")
+
+            // Transition from polling to live WebSocket while REST PUT v100 is still pending.
+            allowWs.set(true)
+            onEngine { ca.syncNow() }
+            waitFor("live WebSocket", timeoutMs = 10_000) { ca.status.value.isLive }
+
+            onEngine {
+                val d2 = repo.doc("t-handoff")!!.copy(updatedAt = 200, dirty = true)
+                repo.save(d2, remote = false)
+                ca.localChange()
+            }
+            // WebSocket ack for v200 arrives before REST PUT v100 finishes; v200 must clear cleanly.
+            waitFor("v200 acked over WS", timeoutMs = 10_000) { repo.doc("t-handoff")?.dirty == false }
+            assertEquals(listOf(100L), onEngine { engine.inflight["t-handoff"] })
+
+            releaseRestPut.countDown()
+            waitFor("REST v100 drained", timeoutMs = 10_000) { !engine.hasInflight }
+            assertFalse(onEngine { repo.doc("t-handoff")!!.dirty })
+        } finally {
+            releaseRestPut.countDown()
+        }
+    }
+
+    @Test
+    fun pollingFetchIsSingleFlightAndDoesNotBlockEngine() = runBlocking {
+        val releaseBody = java.util.concurrent.CountDownLatch(1)
+        val stub = StallingSyncStub(
+            stallSnapshots = 0,
+            rejectWs = true,
+            holdPollBody = releaseBody,
+        )
+        try {
+            val a = TestSync("todos", "A")
+            val ca = SyncConnection(
+                a, http, scope,
+                { SyncEndpoint("http://127.0.0.1:${stub.port}", token) },
+            ).also { connections += it }
+            onEngine { ca.start() }
+            waitFor("polling and first fetch held open", timeoutMs = 20_000) {
+                ca.status.value.state == SyncState.Polling && stub.pollFetches >= 1
+            }
+
+            // Engine dispatcher must stay responsive while the HTTP response body is stalled.
+            val responsive = withTimeout(1_000) { onEngine { true } }
+            assertTrue(responsive)
+
+            // Extra poll triggers (syncNow / localChange) must not pile up overlapping fetches.
+            onEngine {
+                ca.syncNow()
+                a.edit("t-queued", task)
+                ca.localChange()
+            }
+            delay(500)
+            assertEquals(1, stub.pollFetches)
+
+            releaseBody.countDown()
+            waitFor("poll finished", timeoutMs = 10_000) { ca.status.value.lastSync != null }
+        } finally {
+            releaseBody.countDown()
+            stub.stop()
+        }
+    }
 }
 
-/** Loopback HTTP/WebSocket stub that can stall upgrades or initial snapshots on the first N attempts. */
+/** Loopback HTTP/WebSocket stub that can stall upgrades, snapshots, or poll bodies. */
 private class StallingSyncStub(
     private val stallSnapshots: Int,
     private val stallUpgrade: Int = 0,
     private val snapshotDelayMs: Long = 0L,
+    private val rejectWs: Boolean = false,
+    private val holdPollBody: java.util.concurrent.CountDownLatch? = null,
 ) {
     private val server = ServerSocket(0)
     val port: Int = server.localPort
@@ -296,6 +402,8 @@ private class StallingSyncStub(
     @Volatile var upgradeStalledCount = 0
         private set
     @Volatile var firstStalledSawEof = false
+        private set
+    @Volatile var pollFetches = 0
         private set
     @Volatile private var stopped = false
     private val sockets = java.util.Collections.synchronizedList(mutableListOf<java.net.Socket>())
@@ -328,7 +436,27 @@ private class StallingSyncStub(
                 s.close()
                 return
             }
+            if (reqLine.startsWith("GET /v1/c/")) {
+                synchronized(this) { pollFetches++ }
+                val body = """{"docs":[],"seq":1}""".toByteArray()
+                // Send headers immediately, then hold the body stream open to test non-blocking reads.
+                out.write(("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n").toByteArray())
+                out.flush()
+                holdPollBody?.await(10, TimeUnit.SECONDS)
+                out.write(body)
+                out.flush()
+                s.close()
+                return
+            }
             if (wsKey != null) {
+                if (rejectWs) {
+                    val body = "blocked".toByteArray()
+                    out.write(("HTTP/1.1 403 Forbidden\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n").toByteArray())
+                    out.write(body)
+                    out.flush()
+                    s.close()
+                    return
+                }
                 val shouldStallUpgrade = synchronized(this) {
                     if (upgradeStalledCount < stallUpgrade) {
                         upgradeStalledCount++

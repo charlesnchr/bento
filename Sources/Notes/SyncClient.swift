@@ -110,6 +110,9 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
 
     private var task: URLSessionWebSocketTask?
     private var helloDone = false
+    /// Versions sent over the current WebSocket, per note id, so WS acks/errors never consume
+    /// a REST put that is still in flight from polling fallback.
+    private var wsInflight: [String: [Int64]] = [:]
     private var generation = 0
     private var retryWork: DispatchWorkItem?
     private var sendWork: DispatchWorkItem?
@@ -187,6 +190,7 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
         task = nil
         helloDone = false
         helloTimeouts = 0
+        wsInflight.removeAll()
         engine.reset()
         pathMonitor?.cancel(); pathMonitor = nil
         pathInitialized = false
@@ -267,6 +271,7 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
             let preserveRestInflight = status.state == .polling && !helloDone
             task = nil
             old.cancel(with: .goingAway, reason: nil)
+            wsInflight.removeAll()
             if !preserveRestInflight { engine.reset() }
         }
         helloDone = false
@@ -346,6 +351,7 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
         case "snapshot":
             helloCheck?.cancel(); helloCheck = nil
             helloTimeouts = 0
+            wsInflight.removeAll()
             let notes = (obj["notes"] as? [Any] ?? []).compactMap(NoteWire.decode)
             let seq = (obj["seq"] as? NSNumber)?.int64Value ?? 0
             if engine.applySnapshot(notes, seq: seq) {
@@ -365,9 +371,9 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
             flushSoon(delay: 0)
             onConnected?()
         case "ack":
-            guard let id = obj["id"] as? String else { return }
+            guard let id = obj["id"] as? String, let version = popWsInflight(id) else { return }
             let accepted = obj["accepted"] as? Bool ?? false
-            engine.ack(id: id, seq: (obj["seq"] as? NSNumber)?.int64Value, accepted: accepted)
+            engine.ack(id: id, seq: (obj["seq"] as? NSNumber)?.int64Value, accepted: accepted, version: version)
             markSynced()
         case "note":
             if let n = NoteWire.decode(obj["note"]) {
@@ -380,7 +386,9 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
             let msg = obj["message"] as? String ?? "error"
             log.error("Sync server error: \(msg, privacy: .public)")
             status.lastError = msg
-            if let id = obj["id"] as? String { engine.putFailed(id: id) }
+            if let id = obj["id"] as? String, let version = popWsInflight(id) {
+                engine.putFailed(id: id, version: version)
+            }
         default:
             break
         }
@@ -461,6 +469,7 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
         task?.cancel(with: .goingAway, reason: nil)
         task = nil
         helloDone = false
+        wsInflight.removeAll()
         if !preserveRestInflight { engine.reset() }
         status.lastError = error
         let gen = generation
@@ -507,6 +516,7 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
         task = nil
         helloDone = false
         helloTimeouts = 0
+        wsInflight.removeAll()
         if !preserveRestInflight { engine.reset() }
         // The token may have been rotated: re-read the file and retry (slowly).
         let fresh = loadToken()
@@ -560,6 +570,13 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: w)
     }
 
+    private func popWsInflight(_ id: String) -> Int64? {
+        guard var q = wsInflight[id], !q.isEmpty else { return nil }
+        let version = q.removeFirst()
+        wsInflight[id] = q.isEmpty ? nil : q
+        return version
+    }
+
     private func flush() {
         sendWork = nil
         debounceStart = nil
@@ -569,6 +586,7 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
             for n in notes {
                 if send(["type": "put", "note": engine.encode(n)]) {
                     engine.markSent(n)
+                    wsInflight[n.id, default: []].append(n.updatedAt)
                 } else {
                     engine.markUnsendable(n)
                     status.lastError = "“\(NoteText.displayTitle(of: n.body))” could not be encoded for sync"

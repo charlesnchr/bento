@@ -5,6 +5,7 @@ import com.charles.bento.core.json.wireLong
 import com.charles.bento.core.json.wireString
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -13,6 +14,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -102,6 +104,8 @@ class SyncConnection(
 
     private var ws: WebSocket? = null
     private var helloDone = false
+    /** Versions sent over the current WebSocket, per doc id, so WS acks/errors never consume a pending REST write. */
+    private val wsInflight = mutableMapOf<String, ArrayDeque<Long>>()
     private var generation = 0
     private var running = false
     private var token: String? = null
@@ -117,6 +121,7 @@ class SyncConnection(
     private var retryJob: Job? = null
     private var sendJob: Job? = null
     private var pollJob: Job? = null
+    private var pollFetchJob: Job? = null
     private var wsRetryJob: Job? = null
     private var pingCheckJob: Job? = null
     private var helloCheckJob: Job? = null
@@ -140,20 +145,25 @@ class SyncConnection(
     fun stop() {
         running = false
         generation++
-        listOf(retryJob, sendJob, pollJob, wsRetryJob, pingCheckJob, helloCheckJob, ackWatchJob, healthJob).forEach { it?.cancel() }
-        retryJob = null; sendJob = null; pollJob = null; wsRetryJob = null
+        listOf(retryJob, sendJob, pollJob, pollFetchJob, wsRetryJob, pingCheckJob, helloCheckJob, ackWatchJob, healthJob).forEach { it?.cancel() }
+        retryJob = null; sendJob = null; pollJob = null; pollFetchJob = null; wsRetryJob = null
         pingCheckJob = null; helloCheckJob = null; ackWatchJob = null; healthJob = null
         debounceStart = null
         ws?.let { old -> if (helloDone) old.close(1001, null) else old.cancel() }
         ws = null
         helloDone = false
         helloTimeouts = 0
+        wsInflight.clear()
         collectionsOK = false
         sync.reset()
         if (endpoint() == null) setState(SyncState.Disabled)
     }
 
-    /** Called when the app returns to the foreground: starts sync or recovers a stalled socket. */
+    /**
+     * Called when the app returns to the foreground (or a live hold activates): starts sync
+     * if stopped, or pings/restarts an already-running connection. Note: if called while an
+     * initial connect is still in flight, it restarts that attempt.
+     */
     fun onForeground() {
         if (!running) {
             start()
@@ -215,6 +225,7 @@ class SyncConnection(
             val preserveRestInflight = status.value.state == SyncState.Polling && !helloDone
             ws = null
             if (helloDone) old.close(1001, null) else old.cancel()
+            wsInflight.clear()
             if (!preserveRestInflight) sync.reset()
         }
         helloDone = false
@@ -291,6 +302,7 @@ class SyncConnection(
             "snapshot" -> {
                 helloCheckJob?.cancel(); helloCheckJob = null
                 helloTimeouts = 0
+                wsInflight.clear()
                 val docs = (obj["notes"] as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }
                 val seq = obj.wireLong("seq") ?: 0
                 if (sync.applySnapshot(docs, seq)) {
@@ -303,13 +315,15 @@ class SyncConnection(
                 backoffSeconds = 1.0
                 wsFailures = 0
                 pollJob?.cancel(); pollJob = null
+                pollFetchJob?.cancel(); pollFetchJob = null
                 wsRetryJob?.cancel(); wsRetryJob = null
                 _status.update { it.copy(state = SyncState.Connected, reason = null, lastError = null, lastSync = now()) }
                 flushSoon(0)
             }
             "ack" -> {
                 val id = obj.wireString("id") ?: return
-                sync.ack(id, obj.wireLong("seq"), obj.wireBool("accepted") ?: false, ordered = true)
+                val version = popWsInflight(id) ?: return
+                sync.ack(id, obj.wireLong("seq"), obj.wireBool("accepted") ?: false, version = version, ordered = true)
                 markSynced()
             }
             "note" -> {
@@ -320,7 +334,7 @@ class SyncConnection(
                 val msg = obj.wireString("message") ?: "error"
                 log("${sync.collection}: server error: $msg")
                 _status.update { it.copy(lastError = msg) }
-                obj.wireString("id")?.let { sync.putFailed(it) }
+                obj.wireString("id")?.let { id -> popWsInflight(id)?.let { sync.putFailed(id, version = it) } }
             }
         }
         if (!sync.hasInflight) { ackWatchJob?.cancel(); ackWatchJob = null }
@@ -377,6 +391,7 @@ class SyncConnection(
         ws?.cancel()
         ws = null
         helloDone = false
+        wsInflight.clear()
         if (!preserveRestInflight) sync.reset()
         collectionsOK = false // the server may have been replaced (e.g. rolled back): check again
         _status.update { it.copy(lastError = error) }
@@ -431,9 +446,8 @@ class SyncConnection(
         val b = base ?: return null
         val req = Request.Builder().url(b.newBuilder().addPathSegments("v1/health").build()).header("User-Agent", userAgent).build()
         return runCatching {
-            http.newCall(req).await().use { r ->
-                if (r.code != 200) null else json.parseToJsonElement(r.body.string()) as? JsonObject
-            }
+            val r = http.newCall(req).awaitBody()
+            if (r.code != 200) null else json.parseToJsonElement(r.body) as? JsonObject
         }.getOrNull()
     }
 
@@ -447,6 +461,7 @@ class SyncConnection(
         ws = null
         helloDone = false
         helloTimeouts = 0
+        wsInflight.clear()
         if (!preserveRestInflight) sync.reset()
         // The token may have been replaced (re-paired): retry quickly if it changed.
         val fresh = endpoint()?.token?.trim()?.takeIf { it.isNotEmpty() }
@@ -511,6 +526,13 @@ class SyncConnection(
         }
     }
 
+    private fun popWsInflight(id: String): Long? {
+        val q = wsInflight[id] ?: return null
+        val version = q.removeFirstOrNull() ?: return null
+        if (q.isEmpty()) wsInflight.remove(id)
+        return version
+    }
+
     private fun flush() {
         debounceStart = null
         val docs = sync.outgoing().filter(::sendable)
@@ -524,6 +546,7 @@ class SyncConnection(
                 }
                 if (socket.send(put.toString())) {
                     sync.markSent(d)
+                    wsInflight.getOrPut(d.id) { ArrayDeque() }.addLast(d.updatedAt)
                 } else {
                     // closed or the send queue is full: the reconnect resends it
                     break
@@ -611,17 +634,27 @@ class SyncConnection(
         .header("User-Agent", userAgent)
 
     private fun poll() {
-        scope.launch {
-            if (status.value.state != SyncState.Polling) return@launch
-            when (val r = fetchSince(sync.lastSeq)) {
-                is Fetch.Ok -> {
-                    if (sync.applySnapshot(r.docs, r.seq)) { poll(); return@launch } // resync from 0
-                    lastPoll = now()
-                    _status.update { it.copy(lastError = null, lastSync = now()) }
-                    flushSoon(0)
+        if (status.value.state != SyncState.Polling || pollFetchJob?.isActive == true) return
+        pollFetchJob = scope.launch {
+            try {
+                var r = fetchSince(sync.lastSeq)
+                if (status.value.state != SyncState.Polling) return@launch
+                if (r is Fetch.Ok && sync.applySnapshot(r.docs, r.seq)) {
+                    r = fetchSince(0) // resync from 0
+                    if (status.value.state != SyncState.Polling) return@launch
+                    if (r is Fetch.Ok) sync.applySnapshot(r.docs, r.seq)
                 }
-                Fetch.Unauthorized -> _status.update { it.copy(lastError = "401 Unauthorized") }
-                is Fetch.Failed -> _status.update { it.copy(lastError = r.error) }
+                when (r) {
+                    is Fetch.Ok -> {
+                        lastPoll = now()
+                        _status.update { it.copy(lastError = null, lastSync = now()) }
+                        flushSoon(0)
+                    }
+                    Fetch.Unauthorized -> _status.update { it.copy(lastError = "401 Unauthorized") }
+                    is Fetch.Failed -> _status.update { it.copy(lastError = r.error) }
+                }
+            } finally {
+                pollFetchJob = null
             }
         }
     }
@@ -635,10 +668,12 @@ class SyncConnection(
     private suspend fun fetchSince(since: Long): Fetch {
         val url = listUrl(since) ?: return Fetch.Failed("bad server URL")
         return try {
-            http.newCall(authed(url).build()).await(timeoutSeconds = 120).use { r ->
-                if (r.code == 401) return Fetch.Unauthorized
-                if (r.code != 200) return Fetch.Failed("HTTP ${r.code}")
-                val obj = json.parseToJsonElement(r.body.string()) as? JsonObject ?: return Fetch.Failed("bad response")
+            val r = http.newCall(authed(url).build()).awaitBody(timeoutSeconds = 120)
+            if (r.code == 401) return Fetch.Unauthorized
+            if (r.code != 200) return Fetch.Failed("HTTP ${r.code}")
+            withContext(Dispatchers.Default) {
+                val obj = runCatching { json.parseToJsonElement(r.body) as? JsonObject }.getOrNull()
+                    ?: return@withContext Fetch.Failed("bad response")
                 val docs = (obj[if (notes) "notes" else "docs"] as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }
                 Fetch.Ok(docs, obj.wireLong("seq") ?: 0)
             }
@@ -657,27 +692,26 @@ class SyncConnection(
         sync.markSent(d)
         val req = authed(url).put(d.doc.toString().toRequestBody(JSON_TYPE)).build()
         try {
-            http.newCall(req).await().use { r ->
-                val obj = runCatching { json.parseToJsonElement(r.body.string()) as? JsonObject }.getOrNull()
-                if (r.code == 413 || r.code == 400 || r.code == 409) {
-                    sync.putFailed(d.id, d.updatedAt)
-                    _status.update { it.copy(lastError = obj?.wireString("error")) }
-                    updatePending()
-                    return true
-                }
-                if (r.code != 200 || obj == null) {
-                    sync.reset()
-                    _status.update { it.copy(lastError = obj?.wireString("error") ?: "HTTP ${r.code}") }
-                    return false
-                }
-                val stored = obj[if (notes) "note" else "doc"] as? JsonObject
-                val accepted = obj.wireBool("accepted") ?: false
-                sync.ack(d.id, if (accepted) stored?.wireLong("seq") else null, accepted, d.updatedAt)
-                if (!accepted && stored != null) sync.applyRemote(stored, ordered = false)
-                markSynced()
+            val r = http.newCall(req).awaitBody()
+            val obj = runCatching { json.parseToJsonElement(r.body) as? JsonObject }.getOrNull()
+            if (r.code == 413 || r.code == 400 || r.code == 409) {
+                sync.putFailed(d.id, d.updatedAt)
+                _status.update { it.copy(lastError = obj?.wireString("error")) }
                 updatePending()
                 return true
             }
+            if (r.code != 200 || obj == null) {
+                sync.reset()
+                _status.update { it.copy(lastError = obj?.wireString("error") ?: "HTTP ${r.code}") }
+                return false
+            }
+            val stored = obj[if (notes) "note" else "doc"] as? JsonObject
+            val accepted = obj.wireBool("accepted") ?: false
+            sync.ack(d.id, if (accepted) stored?.wireLong("seq") else null, accepted, d.updatedAt)
+            if (!accepted && stored != null) sync.applyRemote(stored, ordered = false)
+            markSynced()
+            updatePending()
+            return true
         } catch (e: IOException) {
             sync.reset()
             _status.update { it.copy(lastError = e.message) }
@@ -732,9 +766,31 @@ class SyncConnection(
     }
 }
 
-/** Suspends until the call completes ([timeoutSeconds] s at most); cancelling the coroutine cancels the call. */
-internal suspend fun Call.await(timeoutSeconds: Long = 30): Response = suspendCancellableCoroutine { cont ->
+internal data class HttpReply(val code: Int, val body: String)
+
+/** Suspends until the full body is read off the caller's thread ([timeoutSeconds] s at most). */
+internal suspend fun Call.awaitBody(timeoutSeconds: Long = 30): HttpReply = suspendCancellableCoroutine { cont ->
     timeout().timeout(timeoutSeconds, TimeUnit.SECONDS) // the client has no read timeout, for the WebSocket
+    enqueue(object : Callback {
+        override fun onFailure(call: Call, e: IOException) {
+            if (!cont.isCancelled) cont.resumeWithException(e)
+        }
+
+        override fun onResponse(call: Call, response: Response) {
+            try {
+                val reply = response.use { HttpReply(it.code, it.body.string()) }
+                if (!cont.isCancelled) cont.resume(reply)
+            } catch (e: IOException) {
+                if (!cont.isCancelled) cont.resumeWithException(e)
+            }
+        }
+    })
+    cont.invokeOnCancellation { runCatching { cancel() } }
+}
+
+/** Suspends until the call completes (30 s at most); cancelling the coroutine cancels the call. */
+internal suspend fun Call.await(): Response = suspendCancellableCoroutine { cont ->
+    timeout().timeout(30, TimeUnit.SECONDS) // the client has no read timeout, for the WebSocket
     enqueue(object : Callback {
         override fun onFailure(call: Call, e: IOException) {
             if (!cont.isCancelled) cont.resumeWithException(e)
