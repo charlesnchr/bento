@@ -12,10 +12,13 @@ private final class NotesStallingSyncStub: @unchecked Sendable {
     private let stallSnapshots: Int
     private let rejectWsProvider: (@Sendable () -> Bool)?
     private let pollBody: String
+    private let holdPollOnFetch: Int
+    private let holdPoll: DispatchSemaphore?
     private let putEntered: DispatchSemaphore?
     private let holdPut: DispatchSemaphore?
     private let putBody: String
     private let wsSnapshotPayload: String
+    private let wsSnapshotWithSinceProvider: (@Sendable (Int, Int64) -> String)?
     private let wsUpgradedOnAttempt: Int
     private let wsUpgraded: DispatchSemaphore?
     private let holdWsSnapshotOnAttempt: Int
@@ -34,10 +37,13 @@ private final class NotesStallingSyncStub: @unchecked Sendable {
         stallSnapshots: Int,
         rejectWsProvider: (@Sendable () -> Bool)? = nil,
         pollBody: String = #"{"notes":[],"seq":1}"#,
+        holdPollOnFetch: Int = 0,
+        holdPoll: DispatchSemaphore? = nil,
         putEntered: DispatchSemaphore? = nil,
         holdPut: DispatchSemaphore? = nil,
         putBody: String = #"{"accepted":true}"#,
         wsSnapshotPayload: String = #"{"type":"snapshot","notes":[],"seq":1}"#,
+        wsSnapshotWithSinceProvider: (@Sendable (Int, Int64) -> String)? = nil,
         wsUpgradedOnAttempt: Int = 1,
         wsUpgraded: DispatchSemaphore? = nil,
         holdWsSnapshotOnAttempt: Int = 0,
@@ -48,10 +54,13 @@ private final class NotesStallingSyncStub: @unchecked Sendable {
         self.stallSnapshots = stallSnapshots
         self.rejectWsProvider = rejectWsProvider
         self.pollBody = pollBody
+        self.holdPollOnFetch = holdPollOnFetch
+        self.holdPoll = holdPoll
         self.putEntered = putEntered
         self.holdPut = holdPut
         self.putBody = putBody
         self.wsSnapshotPayload = wsSnapshotPayload
+        self.wsSnapshotWithSinceProvider = wsSnapshotWithSinceProvider
         self.wsUpgradedOnAttempt = wsUpgradedOnAttempt
         self.wsUpgraded = wsUpgraded
         self.holdWsSnapshotOnAttempt = holdWsSnapshotOnAttempt
@@ -127,10 +136,14 @@ private final class NotesStallingSyncStub: @unchecked Sendable {
             return
         }
         if reqLine.hasPrefix("GET /v1/notes") {
-            lock.withLock { _pollFetches += 1 }
+            let fetchNum = lock.withLock { _pollFetches += 1; return _pollFetches }
             let body = Data(pollBody.utf8)
-            let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
-            conn.send(content: Data(resp.utf8) + body, completion: .contentProcessed { _ in conn.cancel() })
+            let hold = fetchNum == holdPollOnFetch ? holdPoll : nil
+            DispatchQueue.global().async {
+                _ = hold?.wait(timeout: .now() + 10)
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+                conn.send(content: Data(resp.utf8) + body, completion: .contentProcessed { _ in conn.cancel() })
+            }
             return
         }
         if reqLine.hasPrefix("PUT /v1/notes/") {
@@ -163,6 +176,10 @@ private final class NotesStallingSyncStub: @unchecked Sendable {
         let attempt = lock.withLock { _wsAttempts += 1; return _wsAttempts }
         conn.send(content: Data(upgrade.utf8), completion: .contentProcessed { [weak self] err in
             guard let self, err == nil else { conn.cancel(); return }
+            if self.wsSnapshotWithSinceProvider != nil {
+                self.readWsFrames(conn, buffer: Data(), attempt: attempt, snapshotSent: false)
+                return
+            }
             if attempt == self.wsUpgradedOnAttempt { self.wsUpgraded?.signal() }
             if attempt > self.stallSnapshots {
                 let sendSnap = { [weak self] in
@@ -178,7 +195,7 @@ private final class NotesStallingSyncStub: @unchecked Sendable {
                     sendSnap()
                 }
             }
-            self.readWsFrames(conn, buffer: Data())
+            self.readWsFrames(conn, buffer: Data(), attempt: attempt, snapshotSent: true)
         })
     }
 
@@ -196,10 +213,11 @@ private final class NotesStallingSyncStub: @unchecked Sendable {
         conn.send(content: frame, completion: .contentProcessed { _ in })
     }
 
-    private func readWsFrames(_ conn: NWConnection, buffer: Data) {
+    private func readWsFrames(_ conn: NWConnection, buffer: Data, attempt: Int, snapshotSent: Bool) {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 16 * 1024) { [weak self] data, _, isComplete, err in
             guard let self, err == nil else { conn.cancel(); return }
             var buf = buffer
+            var sentSnap = snapshotSent
             if let data { buf.append(data) }
             while buf.count >= 2 {
                 let opcode = buf[0] & 0x0f
@@ -225,13 +243,30 @@ private final class NotesStallingSyncStub: @unchecked Sendable {
                     for i in 0..<payload.count { payload[i] ^= mask[i % 4] }
                 }
                 buf.removeFirst(total)
-                if opcode == 0x1, let text = String(data: payload, encoding: .utf8), text.contains("\"type\":\"put\"") {
-                    self.wsPutReceived?.signal()
-                    if let ack = self.wsAckPayload { self.sendWsText(conn, ack) }
+                if opcode == 0x1, let text = String(data: payload, encoding: .utf8) {
+                    if !sentSnap, let provider = self.wsSnapshotWithSinceProvider,
+                       let obj = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
+                       obj["type"] as? String == "hello" {
+                        sentSnap = true
+                        let since = (obj["since"] as? NSNumber)?.int64Value ?? 0
+                        if attempt == self.wsUpgradedOnAttempt { self.wsUpgraded?.signal() }
+                        let snap = provider(attempt, since)
+                        if attempt == self.holdWsSnapshotOnAttempt, let sem = self.holdWsSnapshot {
+                            DispatchQueue.global().async {
+                                _ = sem.wait(timeout: .now() + 10)
+                                self.sendWsText(conn, snap)
+                            }
+                        } else {
+                            self.sendWsText(conn, snap)
+                        }
+                    } else if text.contains("\"type\":\"put\"") {
+                        self.wsPutReceived?.signal()
+                        if let ack = self.wsAckPayload { self.sendWsText(conn, ack) }
+                    }
                 }
             }
             if isComplete { conn.cancel(); return }
-            self.readWsFrames(conn, buffer: buf)
+            self.readWsFrames(conn, buffer: buf, attempt: attempt, snapshotSent: sentSnap)
         }
     }
 }
@@ -647,5 +682,79 @@ private func makeNotesTokenFile() throws -> URL {
             client.status.state == .connected && repo.notes["n1"]?.dirty == false && stub.wsAttempts >= 3
         }
         #expect(synced)
+    }
+
+    @Test func revalidationPreservesOriginalSinceSoIntermediateRemoteNoteIsNotSkipped() async throws {
+        final class Flag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = false
+            func get() -> Bool { lock.withLock { value } }
+            func set(_ v: Bool) { lock.withLock { value = v } }
+        }
+        let allowWs = Flag()
+        let firstWsUpgraded = DispatchSemaphore(value: 0)
+        let releaseFirstWsSnapshot = DispatchSemaphore(value: 0)
+        let holdSecondPoll = DispatchSemaphore(value: 0)
+        let stub = try NotesStallingSyncStub(
+            stallSnapshots: 0,
+            rejectWsProvider: { !allowWs.get() },
+            pollBody: #"{"notes":[],"seq":10}"#,
+            holdPollOnFetch: 2,
+            holdPoll: holdSecondPoll,
+            putBody: #"{"accepted":false,"note":{"id":"note-B","body":"winner-B-12","created_at":2,"updated_at":300,"deleted":false,"device":"Other","seq":12}}"#,
+            wsSnapshotWithSinceProvider: { attempt, since in
+                if attempt == 1 {
+                    return #"{"type":"snapshot","notes":[{"id":"note-A","body":"remote-A-11","created_at":3,"updated_at":250,"deleted":false,"device":"Other","seq":11}],"seq":11}"#
+                } else if since <= 10 {
+                    return #"{"type":"snapshot","notes":[{"id":"note-A","body":"remote-A-11","created_at":3,"updated_at":250,"deleted":false,"device":"Other","seq":11},{"id":"note-B","body":"winner-B-12","created_at":2,"updated_at":300,"deleted":false,"device":"Other","seq":12}],"seq":12}"#
+                } else {
+                    return #"{"type":"snapshot","notes":[],"seq":12}"#
+                }
+            },
+            wsUpgradedOnAttempt: 1,
+            wsUpgraded: firstWsUpgraded,
+            holdWsSnapshotOnAttempt: 1,
+            holdWsSnapshot: releaseFirstWsSnapshot
+        )
+        let tokenURL = try makeNotesTokenFile()
+        let repo = MemoryRepo()
+        repo.save(remote("n0", "base", updated: 100, seq: 10))
+        repo.lastSeq = 10
+        let client = SyncClient(engine: SyncEngine(repo: repo))
+        defer {
+            holdSecondPoll.signal()
+            releaseFirstWsSnapshot.signal()
+            client.stop()
+            stub.stop()
+            try? FileManager.default.removeItem(at: tokenURL)
+        }
+
+        client.configure(SyncSettings(enabled: true, server: "http://127.0.0.1:\(stub.port)", tokenFile: tokenURL.path))
+        let polling = await waitUntil(timeout: 15) {
+            client.status.state == .polling && stub.pollFetches >= 1 && client.status.lastSync != nil
+        }
+        #expect(polling)
+
+        allowWs.set(true)
+        client.syncNow()
+        let gotFirstWs = await Task.detached { firstWsUpgraded.wait(timeout: .now() + 10) == .success }.value
+        #expect(gotFirstWs)
+
+        repo.save(local("note-B", "local-B", updated: 150, dirty: true))
+        client.localChange()
+        let gotWinner = await waitUntil(timeout: 10) {
+            repo.lastSeq == 12 && repo.notes["note-B"]?.body == "winner-B-12"
+        }
+        #expect(gotWinner)
+
+        releaseFirstWsSnapshot.signal()
+        let connected = await waitUntil(timeout: 10) {
+            client.status.state == .connected && stub.wsAttempts >= 2
+        }
+        #expect(connected)
+        #expect(repo.notes["note-A"]?.body == "remote-A-11")
+        #expect(repo.notes["note-A"]?.seq == 11)
+        #expect(repo.notes["note-B"]?.body == "winner-B-12")
+        #expect(repo.lastSeq == 12)
     }
 }

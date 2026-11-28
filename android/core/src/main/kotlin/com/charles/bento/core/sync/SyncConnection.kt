@@ -111,8 +111,12 @@ class SyncConnection(
 
     private var ws: WebSocket? = null
     private var helloDone = false
-    /** Engine high-water seq when the current WebSocket sent `hello`, to separate concurrent PUT acks from server resets. */
+    /** Fetch cursor and high-water seq when the current WebSocket sent `hello`, for rollback revalidation. */
+    private var helloSinceSeq = 0L
     private var helloBaselineSeq = 0L
+    /** Earliest unapplied `since` cursor kept across revalidation retries so intermediate remote docs aren't skipped. */
+    private var pendingHelloSince: Long? = null
+    private var pendingPollSince: Long? = null
     /** Versions sent over the current WebSocket, per doc id, so WS acks/errors never consume a pending REST write. */
     private val wsInflight = mutableMapOf<String, ArrayDeque<Long>>()
     private var generation = 0
@@ -164,6 +168,8 @@ class SyncConnection(
         ws = null
         helloDone = false
         helloTimeouts = 0
+        pendingHelloSince = null
+        pendingPollSince = null
         wsInflight.clear()
         collectionsOK = false
         resetInflight()
@@ -273,10 +279,12 @@ class SyncConnection(
             .build()
         val socket = http.newWebSocket(req, Listener(gen))
         ws = socket
+        val since = minOf(sync.lastSeq, pendingHelloSince ?: sync.lastSeq)
+        helloSinceSeq = since
         helloBaselineSeq = sync.highWaterSeq
         val hello = buildJsonObject {
             put("type", "hello")
-            put("since", sync.lastSeq)
+            put("since", since)
             put("device", sync.device)
             if (sync.needsCollections) put("collections", JsonArray(listOf(JsonPrimitive(sync.collection))))
         }
@@ -326,10 +334,13 @@ class SyncConnection(
                 val seq = obj.wireLong("seq") ?: 0
                 if (helloBaselineSeq > 0L && seq < sync.highWaterSeq && seq >= helloBaselineSeq) {
                     // A concurrent REST PUT ack raised highWaterSeq while this hello was in flight;
-                    // reconnect so the server confirms whether it is past that seq or rolled back.
+                    // reconnect with the original `since` so intermediate docs aren't skipped while revalidating.
+                    pendingHelloSince = minOf(pendingHelloSince ?: helloSinceSeq, helloSinceSeq)
                     connect()
                     return
                 }
+                pendingHelloSince = null
+                pendingPollSince = null
                 if (sync.applySnapshot(docs, seq)) {
                     log("${sync.collection}: server seq went backwards ($seq); resyncing from 0")
                     pollFetchJob?.cancel(); pollFetchJob = null
@@ -667,19 +678,23 @@ class SyncConnection(
             val self = coroutineContext[Job]
             try {
                 var revalidations = 0
+                val since = minOf(sync.lastSeq, pendingPollSince ?: sync.lastSeq)
                 while (true) {
-                    val since = sync.lastSeq
                     val baseline = sync.highWaterSeq
                     var r = fetchSince(since)
                     if (status.value.state != SyncState.Polling) return@launch
                     if (r is Fetch.Ok && baseline > 0L && r.seq < sync.highWaterSeq && r.seq >= baseline) {
                         // Concurrent REST PUT ack raised highWaterSeq while this poll was in flight:
-                        // revalidate against the server so a real rollback at the old seq isn't hidden.
+                        // revalidate with the original `since` so a real rollback isn't hidden and
+                        // intermediate docs aren't skipped.
+                        pendingPollSince = minOf(pendingPollSince ?: since, since)
                         if (++revalidations <= 2) continue
                         return@launch
                     }
+                    if (r is Fetch.Ok) pendingPollSince = null
                     if (r is Fetch.Ok && sync.applySnapshot(r.docs, r.seq)) {
                         lastPoll = null
+                        pendingHelloSince = null
                         resetInflight()
                         if (ws != null && !helloDone) connect() // old probe sent pre-rollback `since`; reopen from 0
                         r = fetchSince(0) // resync from 0

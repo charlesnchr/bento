@@ -110,8 +110,12 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
 
     private var task: URLSessionWebSocketTask?
     private var helloDone = false
-    /// Engine high-water seq when the current WebSocket sent `hello`, to separate concurrent PUT acks from server resets.
+    /// Fetch cursor and high-water seq when the current WebSocket sent `hello`, for rollback revalidation.
+    private var helloSinceSeq: Int64 = 0
     private var helloBaselineSeq: Int64 = 0
+    /// Earliest unapplied `since` cursor kept across revalidation retries so intermediate remote notes aren't skipped.
+    private var pendingHelloSince: Int64?
+    private var pendingPollSince: Int64?
     /// Versions sent over the current WebSocket, per note id, so WS acks/errors never consume
     /// a REST put that is still in flight from polling fallback.
     private var wsInflight: [String: [Int64]] = [:]
@@ -194,6 +198,8 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
         task = nil
         helloDone = false
         helloTimeouts = 0
+        pendingHelloSince = nil
+        pendingPollSince = nil
         wsInflight.removeAll()
         resetInflight()
         pathMonitor?.cancel(); pathMonitor = nil
@@ -314,8 +320,10 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
         task = t
         t.resume()
         receive(on: t, gen: gen)
+        let since = min(engine.repo.lastSeq, pendingHelloSince ?? engine.repo.lastSeq)
+        helloSinceSeq = since
         helloBaselineSeq = engine.highWaterSeq
-        send(["type": "hello", "since": engine.repo.lastSeq, "device": device])
+        send(["type": "hello", "since": since, "device": device])
         watchHello(on: t, gen: gen)
     }
 
@@ -366,10 +374,13 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
             let seq = (obj["seq"] as? NSNumber)?.int64Value ?? 0
             if helloBaselineSeq > 0 && seq < engine.highWaterSeq && seq >= helloBaselineSeq {
                 // A concurrent REST PUT ack raised highWaterSeq while this hello was in flight;
-                // reconnect so the server confirms whether it is past that seq or rolled back.
+                // reconnect with the original `since` so intermediate notes aren't skipped while revalidating.
+                pendingHelloSince = min(pendingHelloSince ?? helloSinceSeq, helloSinceSeq)
                 connect()
                 return
             }
+            pendingHelloSince = nil
+            pendingPollSince = nil
             if engine.applySnapshot(notes, seq: seq) {
                 log.info("Server seq went backwards (\(seq)); resyncing from 0")
                 lastPoll = nil
@@ -700,8 +711,9 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
         return r
     }
 
-    private func poll(revalidations: Int = 0) {
-        let since = engine.repo.lastSeq
+    private func poll(revalidations: Int = 0, sinceOverride: Int64? = nil) {
+        let baseSince = sinceOverride ?? engine.repo.lastSeq
+        let since = min(baseSince, pendingPollSince ?? baseSince)
         let baseline = engine.highWaterSeq
         let epoch = restEpoch
         guard var req = request("/v1/notes?since=\(since)") else { return }
@@ -718,12 +730,16 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
                 let seq = (obj["seq"] as? NSNumber)?.int64Value ?? 0
                 if baseline > 0 && seq < self.engine.highWaterSeq && seq >= baseline {
                     // Concurrent REST PUT ack raised highWaterSeq while this poll was in flight:
-                    // revalidate against the server so a real rollback at the old seq isn't hidden.
-                    if revalidations < 2 { self.poll(revalidations: revalidations + 1) }
+                    // revalidate with the original `since` so a real rollback isn't hidden and
+                    // intermediate notes aren't skipped.
+                    self.pendingPollSince = min(self.pendingPollSince ?? since, since)
+                    if revalidations < 2 { self.poll(revalidations: revalidations + 1, sinceOverride: since) }
                     return
                 }
+                self.pendingPollSince = nil
                 if self.engine.applySnapshot(notes, seq: seq) {
                     self.lastPoll = nil
+                    self.pendingHelloSince = nil
                     self.resetInflight()
                     if self.task != nil && !self.helloDone { self.connect() }
                     self.poll() // resync from 0

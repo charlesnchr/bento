@@ -1275,6 +1275,78 @@ class SyncConnectionTest {
             stub.stop()
         }
     }
+
+    @Test
+    fun revalidationPreservesOriginalSinceSoIntermediateRemoteNoteIsNotSkipped() = runBlocking {
+        val allowWs = java.util.concurrent.atomic.AtomicBoolean(false)
+        val firstWsUpgraded = java.util.concurrent.CountDownLatch(1)
+        val releaseFirstWsSnapshot = java.util.concurrent.CountDownLatch(1)
+        val holdSecondPoll = java.util.concurrent.CountDownLatch(1)
+        val stub = StallingSyncStub(
+            stallSnapshots = 0,
+            rejectWsProvider = { !allowWs.get() },
+            pollBody = """{"notes":[],"seq":10}""",
+            holdPollOnFetch = 2,
+            holdPollBody = holdSecondPoll,
+            putStatusCode = 200,
+            // Rejected REST PUT for note B returns server winner B at seq 12, advancing lastSeq to 12.
+            putBody = """{"accepted":false,"note":{"id":"note-B","body":"winner-B-12","created_at":2,"updated_at":300,"deleted":false,"device":"Other","seq":12}}""",
+            wsSnapshotWithSinceProvider = { attempt, since ->
+                if (attempt == 1) {
+                    """{"type":"snapshot","notes":[{"id":"note-A","body":"remote-A-11","created_at":3,"updated_at":250,"deleted":false,"device":"Other","seq":11}],"seq":11}"""
+                } else if (since <= 10L) {
+                    """{"type":"snapshot","notes":[{"id":"note-A","body":"remote-A-11","created_at":3,"updated_at":250,"deleted":false,"device":"Other","seq":11},{"id":"note-B","body":"winner-B-12","created_at":2,"updated_at":300,"deleted":false,"device":"Other","seq":12}],"seq":12}"""
+                } else {
+                    // Simulates the real server: if the client asked for since=12, note-A (seq 11) is omitted!
+                    """{"type":"snapshot","notes":[],"seq":12}"""
+                }
+            },
+            wsUpgradedOnAttempt = 1,
+            wsUpgraded = firstWsUpgraded,
+            holdWsSnapshotOnAttempt = 1,
+            holdWsSnapshot = releaseFirstWsSnapshot,
+        )
+        try {
+            val repo = com.charles.bento.core.notes.InMemoryNoteRepository()
+            repo.save(com.charles.bento.core.notes.Note(id = "n0", body = "base", createdAt = 1, updatedAt = 100, seq = 10, dirty = false))
+            repo.lastSeq = 10L
+            val conn = SyncConnection(
+                com.charles.bento.core.notes.NotesCollectionSync(repo, "A"), http, scope,
+                { SyncEndpoint("http://127.0.0.1:${stub.port}", token) },
+            ).also { connections += it }
+
+            onEngine { conn.start() }
+            waitFor("polling at seq 10", timeoutMs = 20_000) {
+                conn.status.value.state == SyncState.Polling && stub.pollFetches >= 1 && conn.status.value.lastSync != null
+            }
+
+            // Start WS attempt 1 (since=10, snapshot with note-A@11 held) while a rejected REST PUT for note-B advances lastSeq to 12.
+            allowWs.set(true)
+            onEngine { conn.syncNow() }
+            assertTrue(firstWsUpgraded.await(10, TimeUnit.SECONDS), "expected WS attempt 1 upgrade")
+            onEngine {
+                repo.save(com.charles.bento.core.notes.Note(id = "note-B", body = "local-B", createdAt = 2, updatedAt = 150, dirty = true))
+                conn.localChange()
+            }
+            waitFor("rejected REST PUT applied winner B at seq 12", timeoutMs = 10_000) {
+                repo.lastSeq == 12L && repo.note("note-B")?.body == "winner-B-12"
+            }
+
+            // Release WS attempt 1 (seq 11 < 12): revalidation attempt 2 must still send since=10 and receive note-A@11.
+            releaseFirstWsSnapshot.countDown()
+            waitFor("revalidated WS connected with note-A", timeoutMs = 10_000) {
+                conn.status.value.isLive && stub.wsAttempts >= 2
+            }
+            assertEquals("remote-A-11", onEngine { repo.note("note-A")?.body })
+            assertEquals(11L, onEngine { repo.note("note-A")?.seq })
+            assertEquals("winner-B-12", onEngine { repo.note("note-B")?.body })
+            assertEquals(12L, onEngine { repo.lastSeq })
+        } finally {
+            holdSecondPoll.countDown()
+            releaseFirstWsSnapshot.countDown()
+            stub.stop()
+        }
+    }
 }
 
 /** Loopback HTTP/WebSocket stub that can stall upgrades, snapshots, poll bodies, or puts. */
@@ -1297,6 +1369,7 @@ private class StallingSyncStub(
     private val putBody: String = """{"accepted":true}""",
     private val wsSnapshotPayload: String = """{"type":"snapshot","notes":[],"seq":1}""",
     private val wsSnapshotProvider: ((Int) -> String)? = null,
+    private val wsSnapshotWithSinceProvider: ((Int, Long) -> String)? = null,
     private val wsAfterSnapshotFrames: ((Int) -> List<String>)? = null,
     private val wsCloseAfterFramesOnAttempt: Int = 0,
     private val wsUpgradedOnAttempt: Int = 1,
@@ -1490,9 +1563,16 @@ private class StallingSyncStub(
                         return if ((b0 and 0x0f) == 0x1) String(data, Charsets.UTF_8) else ""
                     }
                     if (snapshotDelayMs > 0) Thread.sleep(snapshotDelayMs)
+                    val helloSince = if (wsSnapshotWithSinceProvider != null) {
+                        val helloText = readWsText().orEmpty()
+                        Regex("\"since\"\\s*:\\s*(\\d+)").find(helloText)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+                    } else 0L
                     if (attempt == wsUpgradedOnAttempt) wsUpgraded?.countDown()
                     if (attempt == holdWsSnapshotOnAttempt) holdWsSnapshot?.await(10, TimeUnit.SECONDS)
-                    writeWsText(wsSnapshotProvider?.invoke(attempt) ?: wsSnapshotPayload)
+                    val snap = wsSnapshotWithSinceProvider?.invoke(attempt, helloSince)
+                        ?: wsSnapshotProvider?.invoke(attempt)
+                        ?: wsSnapshotPayload
+                    writeWsText(snap)
                     wsAfterSnapshotFrames?.invoke(attempt)?.forEach { writeWsText(it) }
                     if (attempt == wsCloseAfterFramesOnAttempt) {
                         Thread.sleep(100)
