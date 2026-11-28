@@ -114,9 +114,8 @@ class SyncConnection(
     /** Fetch cursor and high-water seq when the current WebSocket sent `hello`, for rollback revalidation. */
     private var helloSinceSeq = 0L
     private var helloBaselineSeq = 0L
-    /** Earliest unapplied `since` cursor kept across revalidation retries so intermediate remote docs aren't skipped. */
-    private var pendingHelloSince: Long? = null
-    private var pendingPollSince: Long? = null
+    /** Earliest unapplied `since` cursor shared across WS and REST revalidation so intermediate remote docs aren't skipped. */
+    private var pendingSince: Long? = null
     /** Versions sent over the current WebSocket, per doc id, so WS acks/errors never consume a pending REST write. */
     private val wsInflight = mutableMapOf<String, ArrayDeque<Long>>()
     private var generation = 0
@@ -168,8 +167,7 @@ class SyncConnection(
         ws = null
         helloDone = false
         helloTimeouts = 0
-        pendingHelloSince = null
-        pendingPollSince = null
+        pendingSince = null
         wsInflight.clear()
         collectionsOK = false
         resetInflight()
@@ -279,7 +277,7 @@ class SyncConnection(
             .build()
         val socket = http.newWebSocket(req, Listener(gen))
         ws = socket
-        val since = minOf(sync.lastSeq, pendingHelloSince ?: sync.lastSeq)
+        val since = minOf(sync.lastSeq, pendingSince ?: sync.lastSeq)
         helloSinceSeq = since
         helloBaselineSeq = sync.highWaterSeq
         val hello = buildJsonObject {
@@ -332,19 +330,21 @@ class SyncConnection(
                 wsInflight.clear()
                 val docs = (obj["notes"] as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }
                 val seq = obj.wireLong("seq") ?: 0
-                if (helloBaselineSeq > 0L && seq < sync.highWaterSeq && seq >= helloBaselineSeq) {
-                    // A concurrent REST PUT ack raised highWaterSeq while this hello was in flight;
-                    // reconnect with the original `since` so intermediate docs aren't skipped while revalidating.
-                    pendingHelloSince = minOf(pendingHelloSince ?: helloSinceSeq, helloSinceSeq)
+                val needRevalidate = helloBaselineSeq > 0L && seq < sync.highWaterSeq && seq >= helloBaselineSeq
+                val missedPending = pendingSince?.let { helloSinceSeq > it } == true
+                if (needRevalidate || missedPending) {
+                    // Either a concurrent REST PUT ack raised highWaterSeq while this hello was in flight,
+                    // or an earlier revalidation requires a lower `since` than this hello requested.
+                    if (needRevalidate) pendingSince = minOf(pendingSince ?: helloSinceSeq, helloSinceSeq)
                     connect()
                     return
                 }
-                pendingHelloSince = null
-                pendingPollSince = null
+                if (pendingSince?.let { helloSinceSeq <= it } == true) pendingSince = null
                 if (sync.applySnapshot(docs, seq)) {
                     log("${sync.collection}: server seq went backwards ($seq); resyncing from 0")
                     pollFetchJob?.cancel(); pollFetchJob = null
                     lastPoll = null
+                    pendingSince = null
                     resetInflight()
                     connect()
                     return
@@ -678,23 +678,25 @@ class SyncConnection(
             val self = coroutineContext[Job]
             try {
                 var revalidations = 0
-                val since = minOf(sync.lastSeq, pendingPollSince ?: sync.lastSeq)
+                var since = minOf(sync.lastSeq, pendingSince ?: sync.lastSeq)
                 while (true) {
                     val baseline = sync.highWaterSeq
                     var r = fetchSince(since)
                     if (status.value.state != SyncState.Polling) return@launch
-                    if (r is Fetch.Ok && baseline > 0L && r.seq < sync.highWaterSeq && r.seq >= baseline) {
-                        // Concurrent REST PUT ack raised highWaterSeq while this poll was in flight:
-                        // revalidate with the original `since` so a real rollback isn't hidden and
-                        // intermediate docs aren't skipped.
-                        pendingPollSince = minOf(pendingPollSince ?: since, since)
+                    val needRevalidate = r is Fetch.Ok && baseline > 0L && r.seq < sync.highWaterSeq && r.seq >= baseline
+                    val missedPending = r is Fetch.Ok && pendingSince?.let { since > it } == true
+                    if (needRevalidate || missedPending) {
+                        // Either a concurrent REST PUT ack raised highWaterSeq while this poll was in flight,
+                        // or another transport recorded a lower unapplied `since` cursor.
+                        if (needRevalidate) pendingSince = minOf(pendingSince ?: since, since)
+                        since = minOf(since, pendingSince ?: since)
                         if (++revalidations <= 2) continue
                         return@launch
                     }
-                    if (r is Fetch.Ok) pendingPollSince = null
+                    if (r is Fetch.Ok && pendingSince?.let { since <= it } == true) pendingSince = null
                     if (r is Fetch.Ok && sync.applySnapshot(r.docs, r.seq)) {
                         lastPoll = null
-                        pendingHelloSince = null
+                        pendingSince = null
                         resetInflight()
                         if (ws != null && !helloDone) connect() // old probe sent pre-rollback `since`; reopen from 0
                         r = fetchSince(0) // resync from 0
@@ -816,9 +818,12 @@ class SyncConnection(
             if (superseded()) return true
             if (h?.wireBool("collections") != true) return false
         }
-        var fetched = fetchSince(sync.lastSeq)
+        val since = minOf(sync.lastSeq, pendingSince ?: sync.lastSeq)
+        var fetched = fetchSince(since)
         if (superseded()) return true
+        if (fetched is Fetch.Ok && pendingSince?.let { since <= it } == true) pendingSince = null
         if (fetched is Fetch.Ok && sync.applySnapshot(fetched.docs, fetched.seq)) {
+            pendingSince = null
             resetInflight()
             // the server lost data (restored backup): everything it lacks is dirty again, fetch it all
             fetched = fetchSince(0)

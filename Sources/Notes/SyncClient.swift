@@ -113,9 +113,8 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
     /// Fetch cursor and high-water seq when the current WebSocket sent `hello`, for rollback revalidation.
     private var helloSinceSeq: Int64 = 0
     private var helloBaselineSeq: Int64 = 0
-    /// Earliest unapplied `since` cursor kept across revalidation retries so intermediate remote notes aren't skipped.
-    private var pendingHelloSince: Int64?
-    private var pendingPollSince: Int64?
+    /// Earliest unapplied `since` cursor shared across WS and REST revalidation so intermediate remote notes aren't skipped.
+    private var pendingSince: Int64?
     /// Versions sent over the current WebSocket, per note id, so WS acks/errors never consume
     /// a REST put that is still in flight from polling fallback.
     private var wsInflight: [String: [Int64]] = [:]
@@ -198,8 +197,7 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
         task = nil
         helloDone = false
         helloTimeouts = 0
-        pendingHelloSince = nil
-        pendingPollSince = nil
+        pendingSince = nil
         wsInflight.removeAll()
         resetInflight()
         pathMonitor?.cancel(); pathMonitor = nil
@@ -320,7 +318,7 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
         task = t
         t.resume()
         receive(on: t, gen: gen)
-        let since = min(engine.repo.lastSeq, pendingHelloSince ?? engine.repo.lastSeq)
+        let since = min(engine.repo.lastSeq, pendingSince ?? engine.repo.lastSeq)
         helloSinceSeq = since
         helloBaselineSeq = engine.highWaterSeq
         send(["type": "hello", "since": since, "device": device])
@@ -372,18 +370,20 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
             wsInflight.removeAll()
             let notes = (obj["notes"] as? [Any] ?? []).compactMap(NoteWire.decode)
             let seq = (obj["seq"] as? NSNumber)?.int64Value ?? 0
-            if helloBaselineSeq > 0 && seq < engine.highWaterSeq && seq >= helloBaselineSeq {
-                // A concurrent REST PUT ack raised highWaterSeq while this hello was in flight;
-                // reconnect with the original `since` so intermediate notes aren't skipped while revalidating.
-                pendingHelloSince = min(pendingHelloSince ?? helloSinceSeq, helloSinceSeq)
+            let needRevalidate = helloBaselineSeq > 0 && seq < engine.highWaterSeq && seq >= helloBaselineSeq
+            let missedPending = pendingSince.map { helloSinceSeq > $0 } ?? false
+            if needRevalidate || missedPending {
+                // Either a concurrent REST PUT ack raised highWaterSeq while this hello was in flight,
+                // or an earlier revalidation requires a lower `since` than this hello requested.
+                if needRevalidate { pendingSince = min(pendingSince ?? helloSinceSeq, helloSinceSeq) }
                 connect()
                 return
             }
-            pendingHelloSince = nil
-            pendingPollSince = nil
+            if let p = pendingSince, helloSinceSeq <= p { pendingSince = nil }
             if engine.applySnapshot(notes, seq: seq) {
                 log.info("Server seq went backwards (\(seq)); resyncing from 0")
                 lastPoll = nil
+                pendingSince = nil
                 resetInflight()
                 task?.cancel(with: .normalClosure, reason: nil)
                 connect()
@@ -713,7 +713,7 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
 
     private func poll(revalidations: Int = 0, sinceOverride: Int64? = nil) {
         let baseSince = sinceOverride ?? engine.repo.lastSeq
-        let since = min(baseSince, pendingPollSince ?? baseSince)
+        let since = min(baseSince, pendingSince ?? baseSince)
         let baseline = engine.highWaterSeq
         let epoch = restEpoch
         guard var req = request("/v1/notes?since=\(since)") else { return }
@@ -728,18 +728,20 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
                 }
                 let notes = (obj["notes"] as? [Any] ?? []).compactMap(NoteWire.decode)
                 let seq = (obj["seq"] as? NSNumber)?.int64Value ?? 0
-                if baseline > 0 && seq < self.engine.highWaterSeq && seq >= baseline {
-                    // Concurrent REST PUT ack raised highWaterSeq while this poll was in flight:
-                    // revalidate with the original `since` so a real rollback isn't hidden and
-                    // intermediate notes aren't skipped.
-                    self.pendingPollSince = min(self.pendingPollSince ?? since, since)
-                    if revalidations < 2 { self.poll(revalidations: revalidations + 1, sinceOverride: since) }
+                let needRevalidate = baseline > 0 && seq < self.engine.highWaterSeq && seq >= baseline
+                let missedPending = self.pendingSince.map { since > $0 } ?? false
+                if needRevalidate || missedPending {
+                    // Either a concurrent REST PUT ack raised highWaterSeq while this poll was in flight,
+                    // or another transport recorded a lower unapplied `since` cursor.
+                    if needRevalidate { self.pendingSince = min(self.pendingSince ?? since, since) }
+                    let retrySince = min(since, self.pendingSince ?? since)
+                    if revalidations < 2 { self.poll(revalidations: revalidations + 1, sinceOverride: retrySince) }
                     return
                 }
-                self.pendingPollSince = nil
+                if let p = self.pendingSince, since <= p { self.pendingSince = nil }
                 if self.engine.applySnapshot(notes, seq: seq) {
                     self.lastPoll = nil
-                    self.pendingHelloSince = nil
+                    self.pendingSince = nil
                     self.resetInflight()
                     if self.task != nil && !self.helloDone { self.connect() }
                     self.poll() // resync from 0

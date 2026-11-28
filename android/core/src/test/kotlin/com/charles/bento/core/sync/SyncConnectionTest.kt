@@ -1347,6 +1347,86 @@ class SyncConnectionTest {
             stub.stop()
         }
     }
+
+    @Test
+    fun wsTakeoverPreservesPendingPollSinceWhileRestRetryIsHeld() = runBlocking {
+        val allowWs = java.util.concurrent.atomic.AtomicBoolean(false)
+        val poll2Headers = java.util.concurrent.CountDownLatch(1)
+        val releasePoll2 = java.util.concurrent.CountDownLatch(1)
+        val poll3Headers = java.util.concurrent.CountDownLatch(1)
+        val holdPoll3 = java.util.concurrent.CountDownLatch(1)
+        val stub = StallingSyncStub(
+            stallSnapshots = 0,
+            rejectWsProvider = { !allowWs.get() },
+            pollBodyProvider = { fetchNum ->
+                when (fetchNum) {
+                    1 -> """{"notes":[],"seq":10}"""
+                    2 -> """{"notes":[{"id":"note-A","body":"remote-A-11","created_at":3,"updated_at":250,"deleted":false,"device":"Other","seq":11}],"seq":11}"""
+                    else -> """{"notes":[{"id":"note-A","body":"remote-A-11","created_at":3,"updated_at":250,"deleted":false,"device":"Other","seq":11},{"id":"note-B","body":"winner-B-12","created_at":2,"updated_at":300,"deleted":false,"device":"Other","seq":12}],"seq":12}"""
+                }
+            },
+            pollHoldProvider = { fetchNum ->
+                when (fetchNum) {
+                    2 -> poll2Headers to releasePoll2
+                    3 -> poll3Headers to holdPoll3
+                    else -> null
+                }
+            },
+            putStatusCode = 200,
+            putBody = """{"accepted":false,"note":{"id":"note-B","body":"winner-B-12","created_at":2,"updated_at":300,"deleted":false,"device":"Other","seq":12}}""",
+            wsSnapshotWithSinceProvider = { _, since ->
+                // Like the real server: only include note-A@11 when hello sends since <= 10.
+                if (since <= 10L) {
+                    """{"type":"snapshot","notes":[{"id":"note-A","body":"remote-A-11","created_at":3,"updated_at":250,"deleted":false,"device":"Other","seq":11},{"id":"note-B","body":"winner-B-12","created_at":2,"updated_at":300,"deleted":false,"device":"Other","seq":12}],"seq":12}"""
+                } else {
+                    """{"type":"snapshot","notes":[],"seq":12}"""
+                }
+            },
+        )
+        try {
+            val repo = com.charles.bento.core.notes.InMemoryNoteRepository()
+            repo.save(com.charles.bento.core.notes.Note(id = "n0", body = "base", createdAt = 1, updatedAt = 100, seq = 10, dirty = false))
+            repo.lastSeq = 10L
+            val conn = SyncConnection(
+                com.charles.bento.core.notes.NotesCollectionSync(repo, "A"), http, scope,
+                { SyncEndpoint("http://127.0.0.1:${stub.port}", token) },
+            ).also { connections += it }
+
+            onEngine { conn.start() }
+            waitFor("polling at seq 10", timeoutMs = 20_000) {
+                conn.status.value.state == SyncState.Polling && stub.pollFetches >= 1 && conn.status.value.lastSync != null
+            }
+
+            // Start poll #2 (since=10, carrying note-A@11), hold it while rejected PUT note-B jumps lastSeq to 12.
+            onEngine { conn.syncNow() }
+            assertTrue(poll2Headers.await(5, TimeUnit.SECONDS), "expected poll #2 headers")
+            onEngine {
+                repo.save(com.charles.bento.core.notes.Note(id = "note-B", body = "local-B", createdAt = 2, updatedAt = 150, dirty = true))
+                conn.localChange()
+            }
+            waitFor("rejected PUT applied winner B at seq 12", timeoutMs = 10_000) {
+                repo.lastSeq == 12L && repo.note("note-B")?.body == "winner-B-12"
+            }
+
+            // Release poll #2: it records pendingSince=10 and starts REST retry #3 (held).
+            releasePoll2.countDown()
+            assertTrue(poll3Headers.await(5, TimeUnit.SECONDS), "expected REST retry poll #3")
+
+            // While REST retry #3 is still held, Sync Now opens a WebSocket that wins takeover.
+            // The WebSocket must use pendingSince=10 so note-A@11 is not lost when REST retry #3 is cancelled.
+            allowWs.set(true)
+            onEngine { conn.syncNow() }
+            waitFor("WS connected", timeoutMs = 10_000) { conn.status.value.isLive }
+            assertEquals("remote-A-11", onEngine { repo.note("note-A")?.body })
+            assertEquals(11L, onEngine { repo.note("note-A")?.seq })
+            assertEquals("winner-B-12", onEngine { repo.note("note-B")?.body })
+            assertEquals(12L, onEngine { repo.lastSeq })
+        } finally {
+            releasePoll2.countDown()
+            holdPoll3.countDown()
+            stub.stop()
+        }
+    }
 }
 
 /** Loopback HTTP/WebSocket stub that can stall upgrades, snapshots, poll bodies, or puts. */
@@ -1359,6 +1439,7 @@ private class StallingSyncStub(
     private val holdPollBody: java.util.concurrent.CountDownLatch? = null,
     private val holdPollOnFetch: Int = 1,
     private val pollHeadersSent: java.util.concurrent.CountDownLatch? = null,
+    private val pollHoldProvider: ((Int) -> Pair<java.util.concurrent.CountDownLatch, java.util.concurrent.CountDownLatch>?)? = null,
     private val pollBody: String = """{"docs":[],"seq":1}""",
     private val pollBodyProvider: ((Int) -> String)? = null,
     private val pollChunks: Int = 1,
@@ -1464,7 +1545,11 @@ private class StallingSyncStub(
                 // Send headers immediately, then hold or drip the body stream.
                 out.write(("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n").toByteArray())
                 out.flush()
-                if (fetchNum == holdPollOnFetch) {
+                val holdPair = pollHoldProvider?.invoke(fetchNum)
+                if (holdPair != null) {
+                    holdPair.first.countDown()
+                    holdPair.second.await(10, TimeUnit.SECONDS)
+                } else if (fetchNum == holdPollOnFetch) {
                     pollHeadersSent?.countDown()
                     holdPollBody?.await(10, TimeUnit.SECONDS)
                 }
