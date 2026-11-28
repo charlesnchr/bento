@@ -521,6 +521,11 @@ final class SyncEngine {
         inflight.removeAll()
     }
 
+    /// One put failed transiently (e.g. REST timeout/503): drop only its in-flight entry so it can be resent.
+    func cancelSent(id: String, version: Int64) {
+        if popInflight(id, version: version) != nil { uncertain.insert(id) }
+    }
+
     var pendingCount: Int { repo.allNotes(includeTombstones: true).filter(\.dirty).count }
 
     // MARK: Conflicts

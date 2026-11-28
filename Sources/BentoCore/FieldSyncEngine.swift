@@ -166,6 +166,11 @@ public final class FieldSyncEngine {
 
     public func markSent(_ d: FieldDoc) { inflight[d.id, default: []].append(d.updatedAt) }
 
+    /// One put failed transiently (e.g. REST timeout/503): drop only its in-flight entry so it can be resent.
+    public func cancelSent(id: String, version: Int64) {
+        _ = popInflight(id, version: version)
+    }
+
     public var hasInflight: Bool { !inflight.isEmpty }
 
     /// Connection lost: nothing is in flight any more.

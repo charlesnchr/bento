@@ -178,6 +178,11 @@ class FieldDocSyncEngine(val repo: FieldDocRepository) {
         inflightMap.getOrPut(id) { mutableListOf() }.add(updatedAt)
     }
 
+    /** One put failed transiently (e.g. REST timeout/503): drop only its in-flight entry so it can be resent. */
+    fun cancelSent(id: String, version: Long) {
+        popInflight(id, version)
+    }
+
     val hasInflight: Boolean get() = inflightMap.isNotEmpty()
 
     /** Connection lost: nothing is in flight any more. */

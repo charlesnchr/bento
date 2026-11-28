@@ -427,6 +427,70 @@ class SyncConnectionTest {
     }
 
     @Test
+    fun failedRestPutAfterWebSocketRecoveryFlushesOverLiveSocket() = runBlocking {
+        val allowWs = java.util.concurrent.atomic.AtomicBoolean(false)
+        val restPutEntered = java.util.concurrent.CountDownLatch(1)
+        val releaseRestPut = java.util.concurrent.CountDownLatch(1)
+        val gatedHttp = http.newBuilder().addInterceptor { chain ->
+            val req = chain.request()
+            if (req.url.encodedPath.endsWith("/v1/sync") && !allowWs.get()) {
+                return@addInterceptor Response.Builder().request(req).protocol(Protocol.HTTP_1_1)
+                    .code(403).message("Forbidden").body("blocked".toResponseBody()).build()
+            }
+            if (req.method == "PUT" && req.url.encodedPath.endsWith("/t-503")) {
+                restPutEntered.countDown()
+                releaseRestPut.await(10, TimeUnit.SECONDS)
+                return@addInterceptor Response.Builder().request(req).protocol(Protocol.HTTP_1_1)
+                    .code(503).message("Service Unavailable").body("""{"error":"overloaded"}""".toResponseBody()).build()
+            }
+            chain.proceed(req)
+        }.build()
+
+        val repo = object : com.charles.bento.core.fielddoc.FieldDocRepository {
+            val map = mutableMapOf<String, com.charles.bento.core.fielddoc.FieldDoc>()
+            override fun doc(id: String) = map[id]
+            override fun save(doc: com.charles.bento.core.fielddoc.FieldDoc, remote: Boolean) { map[doc.id] = doc }
+            override val allDocs get() = map.values.toList()
+        }
+        val engine = com.charles.bento.core.fielddoc.FieldDocSyncEngine(repo)
+        val sync = com.charles.bento.core.fielddoc.FieldDocCollectionSync(
+            collection = "todos",
+            engine = engine,
+            label = { it.id },
+        )
+        val observer = TestSync("todos", "Observer")
+        val ca = connection(sync, client = gatedHttp)
+        val cb = connection(observer)
+        try {
+            onEngine { ca.start(); cb.start() }
+            waitFor("polling and observer live", timeoutMs = 20_000) {
+                ca.status.value.state == SyncState.Polling && cb.status.value.isLive
+            }
+
+            onEngine {
+                val d = com.charles.bento.core.fielddoc.FieldDoc(id = "t-503", type = "task", createdAt = 100, updatedAt = 100, dirty = true)
+                repo.save(d, remote = false)
+                ca.localChange()
+            }
+            assertTrue(restPutEntered.await(15, TimeUnit.SECONDS), "expected REST PUT t-503 in flight")
+
+            // Transition to live WebSocket while the REST PUT is still held; initial WS flush skips it.
+            allowWs.set(true)
+            onEngine { ca.syncNow() }
+            waitFor("live WebSocket", timeoutMs = 10_000) { ca.status.value.isLive }
+
+            // Fail the held REST PUT with 503: the edit must automatically flush over the live WS without another local change.
+            releaseRestPut.countDown()
+            waitFor("t-503 reached observer over live WS", timeoutMs = 10_000) {
+                repo.doc("t-503")?.dirty == false && observer.body("t-503") != null
+            }
+            assertFalse(onEngine { engine.hasInflight })
+        } finally {
+            releaseRestPut.countDown()
+        }
+    }
+
+    @Test
     fun pollingFetchIsSingleFlightAndDoesNotBlockEngine() = runBlocking {
         val releaseBody = java.util.concurrent.CountDownLatch(1)
         val stub = StallingSyncStub(
@@ -647,6 +711,11 @@ private class TestSync(override val collection: String, override var device: Str
     override fun markSent(out: Outgoing) { inflight.getOrPut(out.id) { ArrayDeque() }.addLast(out.updatedAt) }
     override fun markUnsendable(out: Outgoing) { failed[out.id] = out.updatedAt }
     override fun connectionOpened() = failed.clear()
+    override fun cancelSent(id: String, version: Long) {
+        val q = inflight[id] ?: return
+        q.remove(version)
+        if (q.isEmpty()) inflight.remove(id)
+    }
     override fun reset() = inflight.clear()
     override val hasInflight get() = inflight.isNotEmpty()
     override val pendingCount get() = dirty.size

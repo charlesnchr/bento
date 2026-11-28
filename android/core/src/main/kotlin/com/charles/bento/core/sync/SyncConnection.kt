@@ -687,6 +687,12 @@ class SyncConnection(
         scope.launch { restPutNow(d) }
     }
 
+    private fun flushIfLive() {
+        if (helloDone && status.value.state == SyncState.Connected && sendJob == null && sync.outgoing().isNotEmpty()) {
+            scheduleFlush()
+        }
+    }
+
     /** One REST put, handled like a WebSocket ack. False when it didn't get an answer. */
     private suspend fun restPutNow(d: Outgoing): Boolean {
         val url = putUrl(d.id) ?: return false
@@ -702,8 +708,10 @@ class SyncConnection(
                 return true
             }
             if (r.code != 200 || obj == null) {
-                sync.reset()
+                sync.cancelSent(d.id, d.updatedAt)
                 _status.update { it.copy(lastError = obj?.wireString("error") ?: "HTTP ${r.code}") }
+                updatePending()
+                flushIfLive()
                 return false
             }
             val stored = obj[if (notes) "note" else "doc"] as? JsonObject
@@ -712,16 +720,16 @@ class SyncConnection(
             if (!accepted && stored != null) sync.applyRemote(stored, ordered = false)
             markSynced()
             updatePending()
-            if (helloDone && status.value.state == SyncState.Connected && sendJob == null && sync.outgoing().isNotEmpty()) {
-                scheduleFlush()
-            }
+            flushIfLive()
             return true
         } catch (e: IOException) {
-            sync.reset()
+            sync.cancelSent(d.id, d.updatedAt)
             _status.update { it.copy(lastError = e.message) }
+            updatePending()
+            flushIfLive()
             return false
         } catch (e: CancellationException) {
-            sync.reset() // stopped mid-put (background work cancelled): it goes out again next time
+            sync.cancelSent(d.id, d.updatedAt) // stopped mid-put (background work cancelled): it goes out again next time
             throw e
         }
     }

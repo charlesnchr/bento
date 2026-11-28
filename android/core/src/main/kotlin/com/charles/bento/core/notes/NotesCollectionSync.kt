@@ -83,6 +83,8 @@ class NotesCollectionSync(val engine: SyncEngine) : CollectionSync {
         return wire.copy(remoteHeads = null, remoteOrigin = null, remoteRetired = emptyList(), syncHeads = stored?.syncHeads, dirty = true)
     }
 
+    override fun cancelSent(id: String, version: Long) = engine.cancelSent(id, version)
+
     override fun reset() {
         engine.reset()
     }

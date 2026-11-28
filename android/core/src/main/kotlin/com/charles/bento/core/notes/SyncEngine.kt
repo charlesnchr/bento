@@ -598,6 +598,11 @@ class SyncEngine(val repo: NoteRepository) {
         inflightMap.clear()
     }
 
+    /** One put failed transiently (e.g. REST timeout/503): drop only its in-flight entry so it can be resent. */
+    fun cancelSent(id: String, version: Long) {
+        if (popInflight(id, version) != null) uncertain.add(id)
+    }
+
     val pendingCount: Int get() = repo.allNotes(includeTombstones = true).count { it.dirty }
 
     // MARK: Conflicts

@@ -773,6 +773,12 @@ public final class FieldSyncClient: NSObject, URLSessionWebSocketDelegate {
         }.resume()
     }
 
+    private func flushIfLive() {
+        if helloDone, status.state == .connected, sendWork == nil, !engine.docsToSend().isEmpty {
+            scheduleFlush()
+        }
+    }
+
     private func restPut(_ n: FieldDoc) {
         guard let body = try? JSONSerialization.data(withJSONObject: wire.encode(n, device: device)),
               let id = n.id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
@@ -783,7 +789,9 @@ public final class FieldSyncClient: NSObject, URLSessionWebSocketDelegate {
                 guard let self else { return }
                 let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
                 guard err == nil, let data, let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                    self.engine.reset()
+                    self.engine.cancelSent(id: n.id, version: n.updatedAt)
+                    self.updatePending()
+                    self.flushIfLive()
                     return
                 }
                 if code == 413 || code == 400 || code == 409 {
@@ -792,16 +800,20 @@ public final class FieldSyncClient: NSObject, URLSessionWebSocketDelegate {
                     self.updatePending()
                     return
                 }
-                guard code == 200 else { self.engine.reset(); self.status.lastError = obj["error"] as? String ?? "HTTP \(code)"; return }
+                guard code == 200 else {
+                    self.engine.cancelSent(id: n.id, version: n.updatedAt)
+                    self.status.lastError = obj["error"] as? String ?? "HTTP \(code)"
+                    self.updatePending()
+                    self.flushIfLive()
+                    return
+                }
                 let stored = self.wire.decode(obj["doc"])
                 let accepted = obj["accepted"] as? Bool ?? false
                 self.engine.ack(id: n.id, seq: stored?.seq, accepted: accepted, version: n.updatedAt)
                 if !accepted, let stored { self.engine.applyRemote(stored) }
                 self.markSynced()
                 self.updatePending()
-                if self.helloDone, self.status.state == .connected, self.sendWork == nil, !self.engine.docsToSend().isEmpty {
-                    self.scheduleFlush()
-                }
+                self.flushIfLive()
             }
         }.resume()
     }

@@ -275,4 +275,21 @@ private let testProfile = FieldSyncProfile(
         #expect(stub.healthAttempts == 2)
         #expect(stub.wsAttempts == 1)
     }
+
+    @Test func cancelSentReleasesOnlyTheFailedRestVersion() {
+        let repo = StubFieldRepo()
+        var doc = FieldDoc(id: "t1", type: "task", createdAt: 100, updatedAt: 100)
+        doc.dirty = true
+        repo.save(doc, remote: false)
+        let engine = FieldSyncEngine(repo: repo)
+        engine.markSent(doc) // REST v100
+        doc.updatedAt = 200
+        repo.save(doc, remote: false)
+        engine.markSent(doc) // WS v200
+        engine.cancelSent(id: "t1", version: 100)
+        #expect(engine.inflight["t1"] == [200])
+        engine.cancelSent(id: "t1", version: 200)
+        #expect(engine.inflight["t1"] == nil)
+        #expect(engine.docsToSend().map(\.id) == ["t1"])
+    }
 }
