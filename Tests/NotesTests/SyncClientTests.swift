@@ -166,7 +166,7 @@ private func makeNotesTokenFile() throws -> URL {
         client.handleWake()
         let connected = await waitUntil(timeout: 5) { client.status.state == .connected }
         #expect(connected)
-        #expect(stub.wsAttempts == 2)
+        #expect(stub.wsAttempts >= 2)
     }
 
     @Test func pathChangeRecoversFromStalledConnecting() async throws {
@@ -186,6 +186,19 @@ private func makeNotesTokenFile() throws -> URL {
         client.pathChanged(true)
         let connected = await waitUntil(timeout: 5) { client.status.state == .connected }
         #expect(connected)
-        #expect(stub.wsAttempts == 2)
+        #expect(stub.wsAttempts >= 2)
+    }
+
+    @Test func restAckWithStaleVersionDoesNotClearNewerInflight() {
+        let repo = MemoryRepo()
+        repo.save(local("n1", "v1", updated: 100, dirty: true))
+        let engine = SyncEngine(repo: repo)
+        engine.markSent(repo.notes["n1"]!)
+        engine.reset()
+        repo.save(local("n1", "v2", updated: 200, dirty: true))
+        engine.markSent(repo.notes["n1"]!)
+        engine.ack(id: "n1", seq: 1, accepted: true, version: 100)
+        #expect(repo.notes["n1"]?.dirty == true)
+        #expect(engine.hasInflight)
     }
 }

@@ -154,8 +154,13 @@ class FieldDocSyncEngine(val repo: FieldDocRepository) {
     private fun popInflight(id: String, version: Long?): Long? {
         val q = inflightMap[id]
         if (q.isNullOrEmpty()) return null
-        val i = if (version != null) q.indexOf(version) else -1
-        val sent = if (i >= 0) q.removeAt(i) else q.removeAt(0)
+        val sent = if (version != null) {
+            val i = q.indexOf(version)
+            if (i < 0) return null
+            q.removeAt(i)
+        } else {
+            q.removeAt(0)
+        }
         if (q.isEmpty()) inflightMap.remove(id)
         return sent
     }

@@ -19,6 +19,7 @@ private final class StallingSyncStub: @unchecked Sendable {
     private let listener: NWListener
     private let stallSnapshots: Int
     private let stallHealth: Int
+    private let snapshotDelayMs: Int
     private var connections: [NWConnection] = []
     private var _wsAttempts = 0
     private var _healthAttempts = 0
@@ -28,9 +29,10 @@ private final class StallingSyncStub: @unchecked Sendable {
     var wsAttempts: Int { lock.withLock { _wsAttempts } }
     var healthAttempts: Int { lock.withLock { _healthAttempts } }
 
-    init(stallSnapshots: Int = 0, stallHealth: Int = 0) throws {
+    init(stallSnapshots: Int = 0, stallHealth: Int = 0, snapshotDelayMs: Int = 0) throws {
         self.stallSnapshots = stallSnapshots
         self.stallHealth = stallHealth
+        self.snapshotDelayMs = snapshotDelayMs
         let params = NWParameters.tcp
         params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
         listener = try NWListener(using: params)
@@ -115,10 +117,17 @@ private final class StallingSyncStub: @unchecked Sendable {
         conn.send(content: Data(upgrade.utf8), completion: .contentProcessed { [weak self] err in
             guard let self, err == nil else { conn.cancel(); return }
             if attempt > self.stallSnapshots {
-                let payload = Data(#"{"type":"snapshot","notes":[],"seq":1}"#.utf8)
-                var frame = Data([0x81, UInt8(payload.count)])
-                frame.append(payload)
-                conn.send(content: frame, completion: .contentProcessed { _ in })
+                let sendSnapshot = {
+                    let payload = Data(#"{"type":"snapshot","notes":[],"seq":1}"#.utf8)
+                    var frame = Data([0x81, UInt8(payload.count)])
+                    frame.append(payload)
+                    conn.send(content: frame, completion: .contentProcessed { _ in })
+                }
+                if self.snapshotDelayMs > 0 {
+                    self.queue.asyncAfter(deadline: .now() + .milliseconds(self.snapshotDelayMs), execute: sendSnapshot)
+                } else {
+                    sendSnapshot()
+                }
             }
             self.drain(conn)
         })
@@ -189,7 +198,7 @@ private let testProfile = FieldSyncProfile(
         client.handleWake()
         let connected = await waitUntil(timeout: 5) { client.status.state == .connected }
         #expect(connected)
-        #expect(stub.wsAttempts == 2)
+        #expect(stub.wsAttempts >= 2)
     }
 
     @Test func pathChangeRecoversFromStalledConnecting() async throws {
@@ -209,7 +218,42 @@ private let testProfile = FieldSyncProfile(
         client.pathChanged(true)
         let connected = await waitUntil(timeout: 5) { client.status.state == .connected }
         #expect(connected)
-        #expect(stub.wsAttempts == 2)
+        #expect(stub.wsAttempts >= 2)
+    }
+
+    @Test func slowSnapshotSucceedsOnScaledDeadline() async throws {
+        let stub = try StallingSyncStub(stallSnapshots: 0, snapshotDelayMs: 380)
+        let tokenURL = try makeTokenFile()
+        let client = FieldSyncClient(engine: FieldSyncEngine(repo: StubFieldRepo()), profile: testProfile)
+        client.helloTimeout = 0.25
+        client.maxHelloTimeout = 2.0
+        defer {
+            client.stop()
+            stub.stop()
+            try? FileManager.default.removeItem(at: tokenURL)
+        }
+        client.configure(SyncServerSettings(enabled: true, server: "http://127.0.0.1:\(stub.port)", tokenFile: tokenURL.path))
+        let connected = await waitUntil(timeout: 6) { client.status.state == .connected }
+        #expect(connected)
+        #expect(stub.wsAttempts >= 2)
+    }
+
+    @Test func restAckWithStaleVersionDoesNotClearNewerInflight() {
+        let repo = StubFieldRepo()
+        var doc = FieldDoc(id: "t1", type: "task", createdAt: 100, updatedAt: 100)
+        doc.dirty = true
+        repo.save(doc, remote: false)
+        let engine = FieldSyncEngine(repo: repo)
+        engine.markSent(doc)
+        engine.reset()
+        doc.updatedAt = 200
+        doc.dirty = true
+        repo.save(doc, remote: false)
+        engine.markSent(doc)
+        // Late REST ack for version 100 must not pop or mark version 200 clean.
+        engine.ack(id: "t1", seq: 1, accepted: true, version: 100)
+        #expect(repo.doc("t1")?.dirty == true)
+        #expect(engine.inflight["t1"] == [200])
     }
 
     @Test func wakeRecoversFromStalledHealthCheck() async throws {

@@ -95,6 +95,7 @@ class SyncConnection(
     private val log: (String) -> Unit = {},
     private val now: () -> Long = System::currentTimeMillis,
     private val helloTimeoutMs: Long = 20_000L,
+    private val maxHelloTimeoutMs: Long = 120_000L,
 ) {
     private val _status = MutableStateFlow(SyncStatus())
     val status: StateFlow<SyncStatus> = _status.asStateFlow()
@@ -107,6 +108,7 @@ class SyncConnection(
     private var base: HttpUrl? = null
     private var backoffSeconds = 1.0
     private var wsFailures = 0
+    private var helloTimeouts = 0
     private var collectionsOK = false
     private var lastPoll: Long? = null
     private var lastReceive = 0L
@@ -142,12 +144,27 @@ class SyncConnection(
         retryJob = null; sendJob = null; pollJob = null; wsRetryJob = null
         pingCheckJob = null; helloCheckJob = null; ackWatchJob = null; healthJob = null
         debounceStart = null
-        ws?.close(1001, null)
+        ws?.let { old -> if (helloDone) old.close(1001, null) else old.cancel() }
         ws = null
         helloDone = false
+        helloTimeouts = 0
         collectionsOK = false
         sync.reset()
         if (endpoint() == null) setState(SyncState.Disabled)
+    }
+
+    /** Called when the app returns to the foreground: starts sync or recovers a stalled socket. */
+    fun onForeground() {
+        if (!running) {
+            start()
+            return
+        }
+        when (status.value.state) {
+            SyncState.Connected -> verifyConnection()
+            SyncState.Offline, SyncState.Connecting -> { backoffSeconds = 1.0; connect() }
+            SyncState.Polling -> if (ws != null && !helloDone) connect()
+            else -> {}
+        }
     }
 
     /** Settings changed (paired, unpaired, new server): start over. */
@@ -195,9 +212,10 @@ class SyncConnection(
         ackWatchJob?.cancel(); ackWatchJob = null
         healthJob?.cancel(); healthJob = null
         ws?.let { old ->
+            val preserveRestInflight = status.value.state == SyncState.Polling && !helloDone
             ws = null
-            old.close(1001, null)
-            sync.reset()
+            if (helloDone) old.close(1001, null) else old.cancel()
+            if (!preserveRestInflight) sync.reset()
         }
         helloDone = false
         generation++
@@ -272,6 +290,7 @@ class SyncConnection(
         when (obj.wireString("type")) {
             "snapshot" -> {
                 helloCheckJob?.cancel(); helloCheckJob = null
+                helloTimeouts = 0
                 val docs = (obj["notes"] as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }
                 val seq = obj.wireLong("seq") ?: 0
                 if (sync.applySnapshot(docs, seq)) {
@@ -328,13 +347,21 @@ class SyncConnection(
         }
     }
 
+    private fun currentHelloTimeoutMs(): Long {
+        val step = if (status.value.state == SyncState.Polling) maxOf(helloTimeouts, 1) else helloTimeouts
+        val scale = 1L shl minOf(step, 4)
+        return minOf(helloTimeoutMs * scale, maxOf(helloTimeoutMs, maxHelloTimeoutMs))
+    }
+
     /** Bounds how long a connecting socket can wait for its initial snapshot. */
     private fun watchHello(socket: WebSocket, gen: Int) {
         helloCheckJob?.cancel()
+        val deadlineMs = currentHelloTimeoutMs()
         helloCheckJob = scope.launch {
-            delay(helloTimeoutMs)
+            delay(deadlineMs)
             helloCheckJob = null
             if (!running || gen != generation || socket !== ws || helloDone) return@launch
+            helloTimeouts++
             log("${sync.collection}: no snapshot; reconnecting")
             connectionLost("timeout", wasUpgradeFailure = true)
         }
@@ -342,6 +369,7 @@ class SyncConnection(
 
     private fun connectionLost(error: String, wasUpgradeFailure: Boolean) {
         if (!running) return
+        val preserveRestInflight = status.value.state == SyncState.Polling && !helloDone
         helloCheckJob?.cancel(); helloCheckJob = null
         pingCheckJob?.cancel(); pingCheckJob = null
         ackWatchJob?.cancel(); ackWatchJob = null
@@ -349,7 +377,7 @@ class SyncConnection(
         ws?.cancel()
         ws = null
         helloDone = false
-        sync.reset()
+        if (!preserveRestInflight) sync.reset()
         collectionsOK = false // the server may have been replaced (e.g. rolled back): check again
         _status.update { it.copy(lastError = error) }
         val gen = generation
@@ -410,6 +438,7 @@ class SyncConnection(
     }
 
     private fun unauthorized() {
+        val preserveRestInflight = status.value.state == SyncState.Polling && !helloDone
         helloCheckJob?.cancel(); helloCheckJob = null
         pingCheckJob?.cancel(); pingCheckJob = null
         ackWatchJob?.cancel(); ackWatchJob = null
@@ -417,7 +446,8 @@ class SyncConnection(
         ws?.cancel()
         ws = null
         helloDone = false
-        sync.reset()
+        helloTimeouts = 0
+        if (!preserveRestInflight) sync.reset()
         // The token may have been replaced (re-paired): retry quickly if it changed.
         val fresh = endpoint()?.token?.trim()?.takeIf { it.isNotEmpty() }
         if (fresh != null && fresh != token) {
@@ -605,7 +635,7 @@ class SyncConnection(
     private suspend fun fetchSince(since: Long): Fetch {
         val url = listUrl(since) ?: return Fetch.Failed("bad server URL")
         return try {
-            http.newCall(authed(url).build()).await().use { r ->
+            http.newCall(authed(url).build()).await(timeoutSeconds = 120).use { r ->
                 if (r.code == 401) return Fetch.Unauthorized
                 if (r.code != 200) return Fetch.Failed("HTTP ${r.code}")
                 val obj = json.parseToJsonElement(r.body.string()) as? JsonObject ?: return Fetch.Failed("bad response")
@@ -702,9 +732,9 @@ class SyncConnection(
     }
 }
 
-/** Suspends until the call completes (30 s at most); cancelling the coroutine cancels the call. */
-internal suspend fun Call.await(): Response = suspendCancellableCoroutine { cont ->
-    timeout().timeout(30, TimeUnit.SECONDS) // the client has no read timeout, for the WebSocket
+/** Suspends until the call completes ([timeoutSeconds] s at most); cancelling the coroutine cancels the call. */
+internal suspend fun Call.await(timeoutSeconds: Long = 30): Response = suspendCancellableCoroutine { cont ->
+    timeout().timeout(timeoutSeconds, TimeUnit.SECONDS) // the client has no read timeout, for the WebSocket
     enqueue(object : Callback {
         override fun onFailure(call: Call, e: IOException) {
             if (!cont.isCancelled) cont.resumeWithException(e)

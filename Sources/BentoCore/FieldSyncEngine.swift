@@ -145,7 +145,8 @@ public final class FieldSyncEngine {
     private func popInflight(_ id: String, version: Int64?) -> Int64? {
         guard var q = inflight[id], !q.isEmpty else { return nil }
         let sent: Int64
-        if let version, let i = q.firstIndex(of: version) {
+        if let version {
+            guard let i = q.firstIndex(of: version) else { return nil }
             sent = q.remove(at: i)
         } else {
             sent = q.removeFirst()

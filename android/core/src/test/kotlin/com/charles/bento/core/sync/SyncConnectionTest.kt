@@ -219,13 +219,83 @@ class SyncConnectionTest {
             stub.stop()
         }
     }
+
+    @Test
+    fun supersededPreUpgradeSocketIsCancelledImmediately() = runBlocking {
+        val stub = StallingSyncStub(stallSnapshots = 0, stallUpgrade = 1)
+        try {
+            val a = TestSync("todos", "A")
+            val ca = SyncConnection(
+                a, http, scope,
+                { SyncEndpoint("http://127.0.0.1:${stub.port}", token) },
+                helloTimeoutMs = 60_000L,
+            ).also { connections += it }
+            onEngine { ca.start() }
+            waitFor("stalled before 101", timeoutMs = 5_000) { stub.upgradeStalledCount == 1 && ca.status.value.state == SyncState.Connecting }
+            onEngine { ca.networkChanged(true) }
+            waitFor("old peer saw EOF and new attempt connected", timeoutMs = 5_000) {
+                stub.firstStalledSawEof && ca.status.value.isLive
+            }
+            assertTrue(stub.firstStalledSawEof)
+        } finally {
+            stub.stop()
+        }
+    }
+
+    @Test
+    fun slowSnapshotSucceedsOnScaledDeadline() = runBlocking {
+        val stub = StallingSyncStub(stallSnapshots = 0, snapshotDelayMs = 400L)
+        try {
+            val a = TestSync("todos", "A")
+            val ca = SyncConnection(
+                a, http, scope,
+                { SyncEndpoint("http://127.0.0.1:${stub.port}", token) },
+                helloTimeoutMs = 250L,
+                maxHelloTimeoutMs = 2_000L,
+            ).also { connections += it }
+            onEngine { ca.start() }
+            waitFor("connected on scaled retry", timeoutMs = 10_000) { ca.status.value.isLive }
+            assertTrue(stub.wsAttempts >= 2, "expected initial timeout then scaled success, got ${stub.wsAttempts}")
+        } finally {
+            stub.stop()
+        }
+    }
+
+    @Test
+    fun lateRestAckDoesNotClearNewerInflightVersion() {
+        val repo = object : com.charles.bento.core.fielddoc.FieldDocRepository {
+            val map = mutableMapOf<String, com.charles.bento.core.fielddoc.FieldDoc>()
+            override fun doc(id: String) = map[id]
+            override fun save(doc: com.charles.bento.core.fielddoc.FieldDoc, remote: Boolean) { map[doc.id] = doc }
+            override val allDocs get() = map.values.toList()
+        }
+        val d1 = com.charles.bento.core.fielddoc.FieldDoc(id = "t1", type = "task", createdAt = 100, updatedAt = 100, dirty = true)
+        repo.save(d1, remote = false)
+        val engine = com.charles.bento.core.fielddoc.FieldDocSyncEngine(repo)
+        engine.markSent(d1)
+        engine.reset()
+        val d2 = d1.copy(updatedAt = 200, dirty = true)
+        repo.save(d2, remote = false)
+        engine.markSent(d2)
+        engine.ack(id = "t1", seq = 1, accepted = true, version = 100)
+        assertTrue(repo.doc("t1")!!.dirty)
+        assertEquals(listOf(200L), engine.inflight["t1"])
+    }
 }
 
-/** Loopback HTTP/WebSocket stub that drops the initial snapshot on the first N upgrades. */
-private class StallingSyncStub(private val stallSnapshots: Int) {
+/** Loopback HTTP/WebSocket stub that can stall upgrades or initial snapshots on the first N attempts. */
+private class StallingSyncStub(
+    private val stallSnapshots: Int,
+    private val stallUpgrade: Int = 0,
+    private val snapshotDelayMs: Long = 0L,
+) {
     private val server = ServerSocket(0)
     val port: Int = server.localPort
     @Volatile var wsAttempts = 0
+        private set
+    @Volatile var upgradeStalledCount = 0
+        private set
+    @Volatile var firstStalledSawEof = false
         private set
     @Volatile private var stopped = false
     private val sockets = java.util.Collections.synchronizedList(mutableListOf<java.net.Socket>())
@@ -259,6 +329,20 @@ private class StallingSyncStub(private val stallSnapshots: Int) {
                 return
             }
             if (wsKey != null) {
+                val shouldStallUpgrade = synchronized(this) {
+                    if (upgradeStalledCount < stallUpgrade) {
+                        upgradeStalledCount++
+                        true
+                    } else false
+                }
+                if (shouldStallUpgrade) {
+                    // Withhold the HTTP 101 response and wait for the client to drop the TCP socket.
+                    runCatching {
+                        while (!stopped && s.getInputStream().read() != -1) { /* wait */ }
+                    }
+                    if (!stopped) firstStalledSawEof = true
+                    return
+                }
                 val sha1 = java.security.MessageDigest.getInstance("SHA-1")
                     .digest((wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").toByteArray())
                 val accept = java.util.Base64.getEncoder().encodeToString(sha1)
@@ -269,6 +353,7 @@ private class StallingSyncStub(private val stallSnapshots: Int) {
                     // Stay open without sending a snapshot until closed or stopped.
                     while (!stopped && s.getInputStream().read() != -1) { /* drain */ }
                 } else {
+                    if (snapshotDelayMs > 0) Thread.sleep(snapshotDelayMs)
                     val payload = """{"type":"snapshot","notes":[],"seq":1}""".toByteArray()
                     out.write(byteArrayOf(0x81.toByte(), payload.size.toByte()))
                     out.write(payload)
@@ -328,7 +413,12 @@ private class TestSync(override val collection: String, override var device: Str
 
     override fun ack(id: String, seq: Long?, accepted: Boolean, version: Long?, ordered: Boolean) {
         val q = inflight[id] ?: return
-        val sent = if (version != null && q.remove(version)) version else q.removeFirst()
+        val sent = if (version != null) {
+            if (!q.remove(version)) return
+            version
+        } else {
+            q.removeFirst()
+        }
         if (q.isEmpty()) inflight.remove(id)
         if (!accepted) return
         if (seq != null && (seq == lastSeq + 1 || (ordered && seq > lastSeq))) lastSeq = seq

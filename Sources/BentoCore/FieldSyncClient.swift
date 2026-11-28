@@ -175,8 +175,10 @@ public final class FieldSyncClient: NSObject, URLSessionWebSocketDelegate {
     private var pingCheck: DispatchWorkItem?
     private var helloCheck: DispatchWorkItem?
     private var healthTask: URLSessionDataTask?
-    /// How long to wait for the initial snapshot after opening a WebSocket.
+    private var helloTimeouts = 0
+    /// Initial and capped deadlines for receiving the first snapshot after opening a WebSocket.
     var helloTimeout: TimeInterval = 20
+    var maxHelloTimeout: TimeInterval = 120
     /// Last successful REST poll (polling fallback): puts go out right after one.
     private var lastPoll: Date?
     /// The server said it has collections (`/v1/health`). An older one would file documents
@@ -239,6 +241,7 @@ public final class FieldSyncClient: NSObject, URLSessionWebSocketDelegate {
         task?.cancel(with: .goingAway, reason: nil)
         task = nil
         helloDone = false
+        helloTimeouts = 0
         engine.reset()
         pathMonitor?.cancel(); pathMonitor = nil
         pathInitialized = false
@@ -301,9 +304,10 @@ public final class FieldSyncClient: NSObject, URLSessionWebSocketDelegate {
         healthTask?.cancel(); healthTask = nil
         // never keep two sockets: drop an attempt that is still in flight
         if let old = task {
+            let preserveRestInflight = status.state == .polling && !helloDone
             task = nil
             old.cancel(with: .goingAway, reason: nil)
-            engine.reset()
+            if !preserveRestInflight { engine.reset() }
         }
         helloDone = false
         generation += 1
@@ -383,6 +387,7 @@ public final class FieldSyncClient: NSObject, URLSessionWebSocketDelegate {
         switch type {
         case "snapshot":
             helloCheck?.cancel(); helloCheck = nil
+            helloTimeouts = 0
             applySnapshot(obj["notes"])
             helloDone = true
             engine.clearFailed() // refused puts get another try on every connection
@@ -467,22 +472,31 @@ public final class FieldSyncClient: NSObject, URLSessionWebSocketDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 20, execute: w)
     }
 
+    private var currentHelloTimeout: TimeInterval {
+        let step = status.state == .polling ? max(helloTimeouts, 1) : helloTimeouts
+        let scale = Double(1 << min(step, 4))
+        return min(helloTimeout * scale, max(helloTimeout, maxHelloTimeout))
+    }
+
     /// Bounds how long a connecting socket can wait for its initial snapshot (sleep or a
     /// silent drop right after upgrade can leave `URLSessionWebSocketTask.receive` hanging).
     private func watchHello(on t: URLSessionWebSocketTask, gen: Int) {
         helloCheck?.cancel()
+        let deadline = currentHelloTimeout
         let w = DispatchWorkItem { [weak self] in
             guard let self, gen == self.generation, t === self.task, !self.helloDone else { return }
             self.helloCheck = nil
+            self.helloTimeouts += 1
             self.log.info("No snapshot; reconnecting")
             self.connectionLost(error: "timeout", wasUpgradeFailure: true)
         }
         helloCheck = w
-        DispatchQueue.main.asyncAfter(deadline: .now() + helloTimeout, execute: w)
+        DispatchQueue.main.asyncAfter(deadline: .now() + deadline, execute: w)
     }
 
     private func connectionLost(error: String, wasUpgradeFailure: Bool) {
         guard running else { return }
+        let preserveRestInflight = status.state == .polling && !helloDone
         helloCheck?.cancel(); helloCheck = nil
         pingCheck?.cancel(); pingCheck = nil
         ackWatch?.cancel(); ackWatch = nil
@@ -491,7 +505,7 @@ public final class FieldSyncClient: NSObject, URLSessionWebSocketDelegate {
         task?.cancel(with: .goingAway, reason: nil)
         task = nil
         helloDone = false
-        engine.reset()
+        if !preserveRestInflight { engine.reset() }
         status.lastError = error
         let gen = generation
         guard wasUpgradeFailure else {
@@ -560,6 +574,7 @@ public final class FieldSyncClient: NSObject, URLSessionWebSocketDelegate {
     }
 
     private func unauthorized() {
+        let preserveRestInflight = status.state == .polling && !helloDone
         helloCheck?.cancel(); helloCheck = nil
         pingCheck?.cancel(); pingCheck = nil
         ackWatch?.cancel(); ackWatch = nil
@@ -568,7 +583,8 @@ public final class FieldSyncClient: NSObject, URLSessionWebSocketDelegate {
         task?.cancel(with: .goingAway, reason: nil)
         task = nil
         helloDone = false
-        engine.reset()
+        helloTimeouts = 0
+        if !preserveRestInflight { engine.reset() }
         // The token may have been rotated: re-read the file and retry (slowly).
         let fresh = loadToken()
         if fresh != nil, fresh != token {

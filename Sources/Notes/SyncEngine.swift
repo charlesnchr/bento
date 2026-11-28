@@ -449,7 +449,8 @@ final class SyncEngine {
     private func popInflight(_ id: String, version: Int64?) -> Sent? {
         guard var q = inflight[id], !q.isEmpty else { return nil }
         let sent: Sent
-        if let version, let i = q.firstIndex(where: { $0.updatedAt == version }) {
+        if let version {
+            guard let i = q.firstIndex(where: { $0.updatedAt == version }) else { return nil }
             sent = q.remove(at: i)
         } else {
             sent = q.removeFirst()

@@ -518,8 +518,13 @@ class SyncEngine(val repo: NoteRepository) {
     private fun popInflight(id: String, version: Long?): Sent? {
         val q = inflightMap[id]
         if (q == null || q.isEmpty()) return null
-        val i = if (version != null) q.indexOfFirst { it.updatedAt == version } else -1
-        val sent = if (i >= 0) q.removeAt(i) else q.removeAt(0)
+        val sent = if (version != null) {
+            val i = q.indexOfFirst { it.updatedAt == version }
+            if (i < 0) return null
+            q.removeAt(i)
+        } else {
+            q.removeAt(0)
+        }
         if (q.isEmpty()) inflightMap.remove(id)
         return sent
     }
