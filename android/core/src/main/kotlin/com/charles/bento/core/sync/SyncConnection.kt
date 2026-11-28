@@ -324,7 +324,13 @@ class SyncConnection(
                 wsInflight.clear()
                 val docs = (obj["notes"] as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }
                 val seq = obj.wireLong("seq") ?: 0
-                if (applySnapshotChecked(docs, seq, helloBaselineSeq)) {
+                if (helloBaselineSeq > 0L && seq < sync.highWaterSeq && seq >= helloBaselineSeq) {
+                    // A concurrent REST PUT ack raised highWaterSeq while this hello was in flight;
+                    // reconnect so the server confirms whether it is past that seq or rolled back.
+                    connect()
+                    return
+                }
+                if (sync.applySnapshot(docs, seq)) {
                     log("${sync.collection}: server seq went backwards ($seq); resyncing from 0")
                     pollFetchJob?.cancel(); pollFetchJob = null
                     lastPoll = null
@@ -655,41 +661,41 @@ class SyncConnection(
         .header("Authorization", "Bearer ${token.orEmpty()}")
         .header("User-Agent", userAgent)
 
-    private fun applySnapshotChecked(docs: List<JsonObject>, seq: Long, baselineSeq: Long): Boolean {
-        // A concurrent REST PUT ack may advance highWaterSeq past this older snapshot's seq while
-        // it was in flight; apply its docs without mistaking that for a server backup restore.
-        if (baselineSeq > 0L && seq < sync.highWaterSeq && seq >= baselineSeq) {
-            docs.sortedBy { it.wireLong("seq") ?: 0L }.forEach { sync.applyRemote(it, ordered = false) }
-            return false
-        }
-        return sync.applySnapshot(docs, seq)
-    }
-
     private fun poll() {
         if (status.value.state != SyncState.Polling || pollFetchJob?.isActive == true) return
         pollFetchJob = scope.launch {
             val self = coroutineContext[Job]
             try {
-                val since = sync.lastSeq
-                val baseline = sync.highWaterSeq
-                var r = fetchSince(since)
-                if (status.value.state != SyncState.Polling) return@launch
-                if (r is Fetch.Ok && applySnapshotChecked(r.docs, r.seq, baseline)) {
-                    lastPoll = null
-                    resetInflight()
-                    if (ws != null && !helloDone) connect() // old probe sent pre-rollback `since`; reopen from 0
-                    r = fetchSince(0) // resync from 0
+                var revalidations = 0
+                while (true) {
+                    val since = sync.lastSeq
+                    val baseline = sync.highWaterSeq
+                    var r = fetchSince(since)
                     if (status.value.state != SyncState.Polling) return@launch
-                    if (r is Fetch.Ok) applySnapshotChecked(r.docs, r.seq, 0)
-                }
-                when (r) {
-                    is Fetch.Ok -> {
-                        lastPoll = now()
-                        _status.update { it.copy(lastError = null, lastSync = now()) }
-                        flushSoon(0)
+                    if (r is Fetch.Ok && baseline > 0L && r.seq < sync.highWaterSeq && r.seq >= baseline) {
+                        // Concurrent REST PUT ack raised highWaterSeq while this poll was in flight:
+                        // revalidate against the server so a real rollback at the old seq isn't hidden.
+                        if (++revalidations <= 2) continue
+                        return@launch
                     }
-                    Fetch.Unauthorized -> _status.update { it.copy(lastError = "401 Unauthorized") }
-                    is Fetch.Failed -> _status.update { it.copy(lastError = r.error) }
+                    if (r is Fetch.Ok && sync.applySnapshot(r.docs, r.seq)) {
+                        lastPoll = null
+                        resetInflight()
+                        if (ws != null && !helloDone) connect() // old probe sent pre-rollback `since`; reopen from 0
+                        r = fetchSince(0) // resync from 0
+                        if (status.value.state != SyncState.Polling) return@launch
+                        if (r is Fetch.Ok) sync.applySnapshot(r.docs, r.seq)
+                    }
+                    when (r) {
+                        is Fetch.Ok -> {
+                            lastPoll = now()
+                            _status.update { it.copy(lastError = null, lastSync = now()) }
+                            flushSoon(0)
+                        }
+                        Fetch.Unauthorized -> _status.update { it.copy(lastError = "401 Unauthorized") }
+                        is Fetch.Failed -> _status.update { it.copy(lastError = r.error) }
+                    }
+                    break
                 }
             } finally {
                 if (pollFetchJob === self) pollFetchJob = null

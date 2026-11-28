@@ -674,7 +674,9 @@ class SyncConnectionTest {
         val stub = StallingSyncStub(
             stallSnapshots = 0,
             rejectWs = true,
-            pollBody = """{"notes":[],"seq":10}""",
+            pollBodyProvider = { fetchNum ->
+                if (fetchNum <= 2) """{"notes":[],"seq":10}""" else """{"notes":[],"seq":11}"""
+            },
             holdPollOnFetch = 2,
             pollHeadersSent = secondPollHeaders,
             holdPollBody = releaseSecondPoll,
@@ -707,13 +709,14 @@ class SyncConnectionTest {
                 repo.lastSeq == 11L && repo.note("n2")?.dirty == false
             }
 
-            // Releasing the older seq-10 poll body must not treat 10 < 11 as a server backup restore.
+            // Releasing the older seq-10 poll revalidates (fetch #3 sees seq 11) without triggering a backup restore.
             releaseSecondPoll.countDown()
-            delay(400)
+            waitFor("revalidation poll finished", timeoutMs = 10_000) { stub.pollFetches >= 3 }
+            delay(200)
             assertEquals(11L, onEngine { repo.lastSeq })
             assertFalse(onEngine { repo.note("n1")?.dirty == true })
             assertFalse(onEngine { repo.note("n2")?.dirty == true })
-            assertEquals(2, stub.pollFetches)
+            assertEquals(3, stub.pollFetches)
         } finally {
             releaseSecondPoll.countDown()
             stub.stop()
@@ -789,7 +792,9 @@ class SyncConnectionTest {
         val pollStub = StallingSyncStub(
             stallSnapshots = 0,
             rejectWs = true,
-            pollBody = """{"notes":[],"seq":11}""",
+            pollBodyProvider = { fetchNum ->
+                if (fetchNum <= 2) """{"notes":[],"seq":11}""" else """{"notes":[],"seq":12}"""
+            },
             holdPollOnFetch = 2,
             pollHeadersSent = secondPollHeaders,
             holdPollBody = releaseSecondPoll,
@@ -806,7 +811,9 @@ class SyncConnectionTest {
             pollBody = """{"notes":[],"seq":11}""",
             putStatusCode = 200,
             putBody = """{"accepted":true,"note":{"id":"n2","body":"saved","created_at":2,"updated_at":200,"deleted":false,"device":"A","seq":12}}""",
-            wsSnapshotPayload = """{"type":"snapshot","notes":[],"seq":11}""",
+            wsSnapshotProvider = { attempt ->
+                if (attempt == 1) """{"type":"snapshot","notes":[],"seq":11}""" else """{"type":"snapshot","notes":[],"seq":12}"""
+            },
             wsUpgraded = wsHandshakeDone,
             holdWsSnapshot = releaseWsSnapshot,
         )
@@ -863,11 +870,12 @@ class SyncConnectionTest {
                 engine1.highWaterSeq == 12L && repo1.note("n2")?.dirty == false
             }
             releaseSecondPoll.countDown()
-            delay(400)
+            waitFor("part 1 revalidation poll finished", timeoutMs = 10_000) { pollStub.pollFetches >= 3 }
+            delay(200)
             assertEquals(10L, onEngine { repo1.lastSeq })
             assertEquals(12L, onEngine { engine1.highWaterSeq })
             assertFalse(onEngine { repo1.note("n2")?.dirty == true })
-            assertEquals(2, pollStub.pollFetches)
+            assertEquals(3, pollStub.pollFetches)
 
             // Part 2: WS snapshot
             val (repo2, engine2, sync2) = onEngine { initRepo() }
@@ -901,7 +909,7 @@ class SyncConnectionTest {
             assertEquals(10L, onEngine { repo2.lastSeq })
             assertEquals(12L, onEngine { engine2.highWaterSeq })
             assertFalse(onEngine { repo2.note("n2")?.dirty == true })
-            assertEquals(1, wsStub.wsAttempts)
+            assertEquals(2, wsStub.wsAttempts)
         } finally {
             releaseSecondPoll.countDown()
             releaseWsSnapshot.countDown()
@@ -1190,6 +1198,79 @@ class SyncConnectionTest {
             assertEquals(10L, onEngine { repo.note("n1")?.seq })
             assertEquals(10L, onEngine { repo.lastSeq })
         } finally {
+            releaseFirstWsSnapshot.countDown()
+            stub.stop()
+        }
+    }
+
+    @Test
+    fun restoredServerAtOldSeqAfterPreRestorePutReplyStillTriggersRollback() = runBlocking {
+        val allowWs = java.util.concurrent.atomic.AtomicBoolean(false)
+        val putEntered = java.util.concurrent.CountDownLatch(1)
+        val releasePreRestorePut = java.util.concurrent.CountDownLatch(1)
+        val firstWsUpgraded = java.util.concurrent.CountDownLatch(1)
+        val releaseFirstWsSnapshot = java.util.concurrent.CountDownLatch(1)
+        val holdSecondPoll = java.util.concurrent.CountDownLatch(1)
+        val wsPutReceived = java.util.concurrent.CountDownLatch(1)
+        val stub = StallingSyncStub(
+            stallSnapshots = 0,
+            rejectWsProvider = { !allowWs.get() },
+            pollBody = """{"notes":[],"seq":10}""",
+            holdPollOnFetch = 2,
+            holdPollBody = holdSecondPoll,
+            putEntered = putEntered,
+            holdPut = releasePreRestorePut,
+            putStatusCode = 200,
+            putBody = """{"accepted":true,"note":{"id":"n1","body":"lost-on-restore","created_at":2,"updated_at":200,"deleted":false,"device":"A","seq":11}}""",
+            // Restored server is genuinely at seq 10 and lacks n1: every WS snapshot reports seq 10 without n1.
+            wsSnapshotPayload = """{"type":"snapshot","notes":[],"seq":10}""",
+            wsUpgradedOnAttempt = 1,
+            wsUpgraded = firstWsUpgraded,
+            holdWsSnapshotOnAttempt = 1,
+            holdWsSnapshot = releaseFirstWsSnapshot,
+            wsPutReceived = wsPutReceived,
+            wsAckPayload = """{"type":"ack","id":"n1","seq":11,"accepted":true}""",
+        )
+        try {
+            val repo = com.charles.bento.core.notes.InMemoryNoteRepository()
+            repo.save(com.charles.bento.core.notes.Note(id = "n0", body = "kept", createdAt = 1, updatedAt = 100, seq = 10, dirty = false))
+            repo.lastSeq = 10L
+            val conn = SyncConnection(
+                com.charles.bento.core.notes.NotesCollectionSync(repo, "A"), http, scope,
+                { SyncEndpoint("http://127.0.0.1:${stub.port}", token) },
+            ).also { connections += it }
+
+            onEngine { conn.start() }
+            waitFor("polling at seq 10", timeoutMs = 20_000) {
+                conn.status.value.state == SyncState.Polling && stub.pollFetches >= 1 && conn.status.value.lastSync != null
+            }
+
+            // Hold pre-restore PUT n1 (seq 11) and start WS probe attempt 1 (helloBaselineSeq = 10).
+            onEngine {
+                repo.save(com.charles.bento.core.notes.Note(id = "n1", body = "lost-on-restore", createdAt = 2, updatedAt = 200, dirty = true))
+                conn.localChange()
+            }
+            assertTrue(putEntered.await(5, TimeUnit.SECONDS), "expected REST PUT n1 in flight")
+            allowWs.set(true)
+            onEngine { conn.syncNow() }
+            assertTrue(firstWsUpgraded.await(10, TimeUnit.SECONDS), "expected WS attempt 1 upgrade")
+
+            // Release the pre-restore REST PUT 200 reply FIRST so n1 becomes clean at seq 11.
+            releasePreRestorePut.countDown()
+            waitFor("pre-restore PUT acked n1 at seq 11", timeoutMs = 10_000) {
+                repo.lastSeq == 11L && repo.note("n1")?.dirty == false
+            }
+
+            // Now release the restored server's seq 10 snapshot: client must revalidate, detect 10 < 11 rollback,
+            // resync from 0, and resend the missing n1 to the restored server.
+            releaseFirstWsSnapshot.countDown()
+            assertTrue(wsPutReceived.await(15, TimeUnit.SECONDS), "restored server must receive resent n1")
+            waitFor("n1 acked on restored server", timeoutMs = 10_000) {
+                conn.status.value.isLive && repo.note("n1")?.dirty == false && stub.wsAttempts >= 3
+            }
+        } finally {
+            holdSecondPoll.countDown()
+            releasePreRestorePut.countDown()
             releaseFirstWsSnapshot.countDown()
             stub.stop()
         }

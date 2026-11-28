@@ -364,7 +364,13 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
             wsInflight.removeAll()
             let notes = (obj["notes"] as? [Any] ?? []).compactMap(NoteWire.decode)
             let seq = (obj["seq"] as? NSNumber)?.int64Value ?? 0
-            if applySnapshotChecked(notes, seq: seq, baselineSeq: helloBaselineSeq) {
+            if helloBaselineSeq > 0 && seq < engine.highWaterSeq && seq >= helloBaselineSeq {
+                // A concurrent REST PUT ack raised highWaterSeq while this hello was in flight;
+                // reconnect so the server confirms whether it is past that seq or rolled back.
+                connect()
+                return
+            }
+            if engine.applySnapshot(notes, seq: seq) {
                 log.info("Server seq went backwards (\(seq)); resyncing from 0")
                 lastPoll = nil
                 resetInflight()
@@ -694,17 +700,7 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
         return r
     }
 
-    private func applySnapshotChecked(_ notes: [Note], seq: Int64, baselineSeq: Int64) -> Bool {
-        // A concurrent REST PUT ack may advance highWaterSeq past this older snapshot's seq while
-        // it was in flight; apply its notes without mistaking that for a server backup restore.
-        if baselineSeq > 0 && seq < engine.highWaterSeq && seq >= baselineSeq {
-            for n in notes.sorted(by: { ($0.seq ?? 0) < ($1.seq ?? 0) }) { engine.applyRemote(n) }
-            return false
-        }
-        return engine.applySnapshot(notes, seq: seq)
-    }
-
-    private func poll() {
+    private func poll(revalidations: Int = 0) {
         let since = engine.repo.lastSeq
         let baseline = engine.highWaterSeq
         let epoch = restEpoch
@@ -720,7 +716,13 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
                 }
                 let notes = (obj["notes"] as? [Any] ?? []).compactMap(NoteWire.decode)
                 let seq = (obj["seq"] as? NSNumber)?.int64Value ?? 0
-                if self.applySnapshotChecked(notes, seq: seq, baselineSeq: baseline) {
+                if baseline > 0 && seq < self.engine.highWaterSeq && seq >= baseline {
+                    // Concurrent REST PUT ack raised highWaterSeq while this poll was in flight:
+                    // revalidate against the server so a real rollback at the old seq isn't hidden.
+                    if revalidations < 2 { self.poll(revalidations: revalidations + 1) }
+                    return
+                }
+                if self.engine.applySnapshot(notes, seq: seq) {
                     self.lastPoll = nil
                     self.resetInflight()
                     if self.task != nil && !self.helloDone { self.connect() }

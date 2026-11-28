@@ -574,4 +574,78 @@ private func makeNotesTokenFile() throws -> URL {
         #expect(repo2.notes["n1"]?.seq == 9)
         #expect(repo2.lastSeq == 9)
     }
+
+    @Test func restoredServerAtOldSeqAfterPreRestorePutReplyStillTriggersRollback() async throws {
+        final class Flag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = false
+            func get() -> Bool { lock.withLock { value } }
+            func set(_ v: Bool) { lock.withLock { value = v } }
+        }
+        let allowWs = Flag()
+        let putEntered = DispatchSemaphore(value: 0)
+        let releasePreRestorePut = DispatchSemaphore(value: 0)
+        let firstWsUpgraded = DispatchSemaphore(value: 0)
+        let releaseFirstWsSnapshot = DispatchSemaphore(value: 0)
+        let wsPutReceived = DispatchSemaphore(value: 0)
+        let stub = try NotesStallingSyncStub(
+            stallSnapshots: 0,
+            rejectWsProvider: { !allowWs.get() },
+            pollBody: #"{"notes":[],"seq":10}"#,
+            putEntered: putEntered,
+            holdPut: releasePreRestorePut,
+            putBody: #"{"accepted":true,"note":{"id":"n1","body":"lost-on-restore","created_at":2,"updated_at":200,"deleted":false,"device":"MacA","seq":11}}"#,
+            wsSnapshotPayload: #"{"type":"snapshot","notes":[],"seq":10}"#,
+            wsUpgradedOnAttempt: 1,
+            wsUpgraded: firstWsUpgraded,
+            holdWsSnapshotOnAttempt: 1,
+            holdWsSnapshot: releaseFirstWsSnapshot,
+            wsPutReceived: wsPutReceived,
+            wsAckPayload: #"{"type":"ack","id":"n1","seq":11,"accepted":true}"#
+        )
+        let tokenURL = try makeNotesTokenFile()
+        let repo = MemoryRepo()
+        repo.save(remote("n0", "kept", updated: 100, seq: 10))
+        repo.lastSeq = 10
+        let client = SyncClient(engine: SyncEngine(repo: repo))
+        defer {
+            releasePreRestorePut.signal()
+            releaseFirstWsSnapshot.signal()
+            client.stop()
+            stub.stop()
+            try? FileManager.default.removeItem(at: tokenURL)
+        }
+
+        client.configure(SyncSettings(enabled: true, server: "http://127.0.0.1:\(stub.port)", tokenFile: tokenURL.path))
+        let polling = await waitUntil(timeout: 15) {
+            client.status.state == .polling && stub.pollFetches >= 1 && client.status.lastSync != nil
+        }
+        #expect(polling)
+
+        repo.save(local("n1", "lost-on-restore", updated: 200, dirty: true))
+        client.localChange()
+        let gotPut = await Task.detached { putEntered.wait(timeout: .now() + 5) == .success }.value
+        #expect(gotPut)
+
+        allowWs.set(true)
+        client.syncNow()
+        let gotFirstWs = await Task.detached { firstWsUpgraded.wait(timeout: .now() + 10) == .success }.value
+        #expect(gotFirstWs)
+
+        // Release the pre-restore REST PUT 200 reply FIRST so n1 becomes clean at seq 11.
+        releasePreRestorePut.signal()
+        let acked = await waitUntil(timeout: 10) {
+            repo.lastSeq == 11 && repo.notes["n1"]?.dirty == false
+        }
+        #expect(acked)
+
+        // Release the restored server's seq 10 snapshot: client must revalidate, detect rollback, and resend n1.
+        releaseFirstWsSnapshot.signal()
+        let resent = await Task.detached { wsPutReceived.wait(timeout: .now() + 15) == .success }.value
+        #expect(resent)
+        let synced = await waitUntil(timeout: 10) {
+            client.status.state == .connected && repo.notes["n1"]?.dirty == false && stub.wsAttempts >= 3
+        }
+        #expect(synced)
+    }
 }
