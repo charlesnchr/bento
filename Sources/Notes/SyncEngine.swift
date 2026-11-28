@@ -412,7 +412,7 @@ final class SyncEngine {
         uncertain.remove(id)
         let waiting = inflight[id] == nil ? deferred.removeValue(forKey: id) : nil
         defer {
-            if let d = waiting, seq.map({ (d.seq ?? 0) > $0 }) ?? true { applyRemote(d) }
+            if let d = waiting, seq.map({ (d.seq ?? 0) > $0 }) ?? true { applyRemote(d, ordered: false) }
             storeSeq()
         }
         guard accepted else { return } // the stored winner follows as a `note` message
@@ -440,7 +440,7 @@ final class SyncEngine {
         // the server kept theirs: a version that waited for this put is ours to merge onto
         if inflight[id] == nil, let d = deferred.removeValue(forKey: id) {
             uncertain.remove(id)
-            applyRemote(d)
+            applyRemote(d, ordered: false)
         }
         storeSeq()
     }
@@ -450,7 +450,7 @@ final class SyncEngine {
         failed[n.id] = n.updatedAt
         // it won't be resent, so nothing will resolve a version waiting for it
         uncertain.remove(n.id)
-        if inflight[n.id] == nil, let d = deferred.removeValue(forKey: n.id) { applyRemote(d) }
+        if inflight[n.id] == nil, let d = deferred.removeValue(forKey: n.id) { applyRemote(d, ordered: false) }
         storeSeq()
     }
 
@@ -541,7 +541,7 @@ final class SyncEngine {
             uncertain.insert(id)
         } else if inflight[id] == nil {
             uncertain.remove(id)
-            if let d = deferred.removeValue(forKey: id) { applyRemote(d) }
+            if let d = deferred.removeValue(forKey: id) { applyRemote(d, ordered: false) }
             storeSeq()
         }
     }

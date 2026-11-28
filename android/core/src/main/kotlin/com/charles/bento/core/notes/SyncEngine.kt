@@ -498,7 +498,7 @@ class SyncEngine(val repo: NoteRepository) {
             resyncing.remove(id)
             repo.save(n)
         } finally {
-            if (waiting != null && (seq?.let { (waiting.seq ?: 0) > it } ?: true)) applyRemote(waiting)
+            if (waiting != null && (seq?.let { (waiting.seq ?: 0) > it } ?: true)) applyRemote(waiting, ordered = false)
             storeSeq()
         }
     }
@@ -511,7 +511,7 @@ class SyncEngine(val repo: NoteRepository) {
             val d = deferred.remove(id)
             if (d != null) {
                 uncertain.remove(id)
-                applyRemote(d)
+                applyRemote(d, ordered = false)
             }
         }
         storeSeq()
@@ -522,7 +522,7 @@ class SyncEngine(val repo: NoteRepository) {
         failedMap[n.id] = n.updatedAt
         // it won't be resent, so nothing will resolve a version waiting for it
         uncertain.remove(n.id)
-        if (inflightMap[n.id] == null) deferred.remove(n.id)?.let { applyRemote(it) }
+        if (inflightMap[n.id] == null) deferred.remove(n.id)?.let { applyRemote(it, ordered = false) }
         storeSeq()
     }
 
@@ -618,7 +618,7 @@ class SyncEngine(val repo: NoteRepository) {
             uncertain.add(id)
         } else if (inflightMap[id] == null) {
             uncertain.remove(id)
-            deferred.remove(id)?.let { applyRemote(it) }
+            deferred.remove(id)?.let { applyRemote(it, ordered = false) }
             storeSeq()
         }
     }

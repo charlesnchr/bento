@@ -1492,6 +1492,104 @@ class SyncConnectionTest {
             stub.stop()
         }
     }
+
+    @Test
+    fun deferredUnorderedPutWinnerReplayDoesNotSkipUnseenNote() = runBlocking {
+        // Case 1 (ack replay + WS takeover before held poll returns): two in-flight edits to note-B,
+        // first rejected with B@13 (deferred behind second), second accepted at B@12, then WS takes over.
+        val allowWs = java.util.concurrent.atomic.AtomicBoolean(false)
+        val poll2Headers = java.util.concurrent.CountDownLatch(1)
+        val holdPoll2 = java.util.concurrent.CountDownLatch(1)
+        val stub = StallingSyncStub(
+            stallSnapshots = 0,
+            rejectWsProvider = { !allowWs.get() },
+            pollBody = """{"notes":[],"seq":10}""",
+            pollHoldProvider = { fetchNum -> if (fetchNum == 2) poll2Headers to holdPoll2 else null },
+            wsSnapshotWithSinceProvider = { _, since ->
+                if (since <= 10L) {
+                    """{"type":"snapshot","notes":[{"id":"note-A","body":"remote-A-11","created_at":3,"updated_at":250,"deleted":false,"device":"Other","seq":11}],"seq":13}"""
+                } else {
+                    """{"type":"snapshot","notes":[],"seq":13}"""
+                }
+            },
+        )
+        try {
+            val repo = com.charles.bento.core.notes.InMemoryNoteRepository()
+            val engine = com.charles.bento.core.notes.SyncEngine(repo).also { it.device = "A" }
+            val baseB = com.charles.bento.core.notes.Note(
+                id = "note-B", body = "base", createdAt = 1, updatedAt = 50, seq = 10, device = "Other",
+                remoteOrigin = "other-install",
+                remoteHeads = mapOf("other-install" to com.charles.bento.core.notes.SyncHead(50, com.charles.bento.core.notes.NoteText.hash("base"))),
+            )
+            onEngine { engine.applyRemote(baseB) }
+            val conn = SyncConnection(
+                com.charles.bento.core.notes.NotesCollectionSync(engine), http, scope,
+                { SyncEndpoint("http://127.0.0.1:${stub.port}", token) },
+            ).also { connections += it }
+
+            onEngine { conn.start() }
+            waitFor("polling at seq 10", timeoutMs = 20_000) {
+                conn.status.value.state == SyncState.Polling && stub.pollFetches >= 1 && conn.status.value.lastSync != null
+            }
+
+            // Hold poll #2 (since=10) while two edits to note-B are in flight.
+            onEngine { conn.syncNow() }
+            assertTrue(poll2Headers.await(5, TimeUnit.SECONDS), "expected poll #2 headers")
+            onEngine {
+                val v1 = repo.note("note-B")!!.copy(body = "edit1", updatedAt = 100, dirty = true)
+                repo.save(v1)
+                engine.markSent(v1)
+                val v2 = repo.note("note-B")!!.copy(body = "edit2", updatedAt = 200, dirty = true)
+                repo.save(v2)
+                engine.markSent(v2)
+
+                // First PUT rejected with unordered winner B@13 -> deferred behind v2; cursor stays 10.
+                engine.ack(id = "note-B", seq = 13, accepted = false, version = 100)
+                val winner13 = com.charles.bento.core.notes.Note(
+                    id = "note-B", body = "other-13", createdAt = 1, updatedAt = 300, seq = 13, device = "Other",
+                    remoteOrigin = "other-install",
+                    remoteHeads = mapOf("other-install" to com.charles.bento.core.notes.SyncHead(300, com.charles.bento.core.notes.NoteText.hash("other-13"))),
+                )
+                engine.applyRemote(winner13, ordered = false)
+                assertEquals(10L, repo.lastSeq)
+
+                // Second PUT accepted at B@12 -> replays deferred B@13 as unordered; cursor must stay 10!
+                engine.ack(id = "note-B", seq = 12, accepted = true, version = 200)
+            }
+            assertEquals(10L, onEngine { repo.lastSeq })
+            assertEquals(10L, onEngine { engine.highWaterSeq })
+
+            // Replacement WS takes over before poll #2 returns: must send since=10 and fetch unseen note-A@11.
+            allowWs.set(true)
+            onEngine { conn.syncNow() }
+            waitFor("WS connected with unseen note-A", timeoutMs = 10_000) { conn.status.value.isLive }
+            assertEquals("remote-A-11", onEngine { repo.note("note-A")?.body })
+            assertEquals(11L, onEngine { repo.note("note-A")?.seq })
+            assertEquals(13L, onEngine { repo.lastSeq })
+
+            // Case 2 (putFailed replay): second in-flight PUT fails with 413; replaying deferred B@12 keeps cursor at 10.
+            val repo2 = com.charles.bento.core.notes.InMemoryNoteRepository()
+            val engine2 = com.charles.bento.core.notes.SyncEngine(repo2).also { it.device = "A" }
+            engine2.applyRemote(baseB)
+            val p1 = repo2.note("note-B")!!.copy(body = "edit1", updatedAt = 100, dirty = true)
+            repo2.save(p1); engine2.markSent(p1)
+            val p2 = repo2.note("note-B")!!.copy(body = "edit2", updatedAt = 200, dirty = true)
+            repo2.save(p2); engine2.markSent(p2)
+            engine2.ack(id = "note-B", seq = 12, accepted = false, version = 100)
+            val winner12 = com.charles.bento.core.notes.Note(
+                id = "note-B", body = "other-12", createdAt = 1, updatedAt = 250, seq = 12, device = "Other",
+                remoteOrigin = "other-install",
+                remoteHeads = mapOf("other-install" to com.charles.bento.core.notes.SyncHead(250, com.charles.bento.core.notes.NoteText.hash("other-12"))),
+            )
+            engine2.applyRemote(winner12, ordered = false)
+            engine2.putFailed(id = "note-B", version = 200)
+            assertEquals(10L, repo2.lastSeq)
+            assertEquals(10L, engine2.highWaterSeq)
+        } finally {
+            holdPoll2.countDown()
+            stub.stop()
+        }
+    }
 }
 
 /** Loopback HTTP/WebSocket stub that can stall upgrades, snapshots, poll bodies, or puts. */

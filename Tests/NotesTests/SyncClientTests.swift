@@ -918,4 +918,97 @@ private func makeNotesTokenFile() throws -> URL {
         #expect(repo.notes["note-B"]?.body == "winner-B-12")
         #expect(repo.lastSeq == 12)
     }
+
+    @Test func deferredUnorderedPutWinnerReplayDoesNotSkipUnseenNote() async throws {
+        // Case 1 (ack replay + WS takeover before held poll returns)
+        final class Flag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = false
+            func get() -> Bool { lock.withLock { value } }
+            func set(_ v: Bool) { lock.withLock { value = v } }
+        }
+        let allowWs = Flag()
+        let poll2Entered = DispatchSemaphore(value: 0)
+        let holdPoll2 = DispatchSemaphore(value: 0)
+        let stub = try NotesStallingSyncStub(
+            stallSnapshots: 0,
+            rejectWsProvider: { !allowWs.get() },
+            pollBody: #"{"notes":[],"seq":10}"#,
+            pollHoldProvider: { fetchNum in fetchNum == 2 ? (poll2Entered, holdPoll2) : nil },
+            wsSnapshotWithSinceProvider: { _, since in
+                if since <= 10 {
+                    return #"{"type":"snapshot","notes":[{"id":"note-A","body":"remote-A-11","created_at":3,"updated_at":250,"deleted":false,"device":"Other","seq":11}],"seq":13}"#
+                } else {
+                    return #"{"type":"snapshot","notes":[],"seq":13}"#
+                }
+            }
+        )
+        let tokenURL = try makeNotesTokenFile()
+        let repo = MemoryRepo()
+        let engine = SyncEngine(repo: repo)
+        var baseB = remote("note-B", "base", updated: 50, seq: 10)
+        baseB.device = "Other"
+        baseB.remoteOrigin = "other-install"
+        baseB.remoteHeads = ["other-install": SyncHead(at: 50, hash: NoteText.hash("base"))]
+        engine.applyRemote(baseB)
+        let client = SyncClient(engine: engine)
+        defer {
+            holdPoll2.signal()
+            client.stop()
+            stub.stop()
+            try? FileManager.default.removeItem(at: tokenURL)
+        }
+
+        client.configure(SyncSettings(enabled: true, server: "http://127.0.0.1:\(stub.port)", tokenFile: tokenURL.path))
+        let polling = await waitUntil(timeout: 15) {
+            client.status.state == .polling && stub.pollFetches >= 1 && client.status.lastSync != nil
+        }
+        #expect(polling)
+
+        client.syncNow()
+        let gotPoll2 = await Task.detached { poll2Entered.wait(timeout: .now() + 5) == .success }.value
+        #expect(gotPoll2)
+
+        var v1 = repo.notes["note-B"]!; v1.body = "edit1"; v1.updatedAt = 100; v1.dirty = true
+        repo.save(v1); engine.markSent(v1)
+        var v2 = repo.notes["note-B"]!; v2.body = "edit2"; v2.updatedAt = 200; v2.dirty = true
+        repo.save(v2); engine.markSent(v2)
+
+        engine.ack(id: "note-B", seq: 13, accepted: false, version: 100)
+        var winner13 = remote("note-B", "other-13", updated: 300, seq: 13)
+        winner13.device = "Other"; winner13.remoteOrigin = "other-install"
+        winner13.remoteHeads = ["other-install": SyncHead(at: 300, hash: NoteText.hash("other-13"))]
+        engine.applyRemote(winner13, ordered: false)
+        #expect(repo.lastSeq == 10)
+
+        engine.ack(id: "note-B", seq: 12, accepted: true, version: 200)
+        #expect(repo.lastSeq == 10)
+        #expect(engine.highWaterSeq == 10)
+
+        allowWs.set(true)
+        client.syncNow()
+        let connected = await waitUntil(timeout: 10) { client.status.state == .connected }
+        #expect(connected)
+        #expect(repo.notes["note-A"]?.body == "remote-A-11")
+        #expect(repo.notes["note-A"]?.seq == 11)
+        #expect(repo.lastSeq == 13)
+
+        // Case 2 (putFailed replay)
+        let repo2 = MemoryRepo()
+        let engine2 = SyncEngine(repo: repo2)
+        engine2.device = "MacA"
+        engine2.applyRemote(baseB)
+        var p1 = repo2.notes["note-B"]!; p1.body = "edit1"; p1.updatedAt = 100; p1.dirty = true
+        repo2.save(p1); engine2.markSent(p1)
+        var p2 = repo2.notes["note-B"]!; p2.body = "edit2"; p2.updatedAt = 200; p2.dirty = true
+        repo2.save(p2); engine2.markSent(p2)
+        engine2.ack(id: "note-B", seq: 12, accepted: false, version: 100)
+        var winner12 = remote("note-B", "other-12", updated: 250, seq: 12)
+        winner12.device = "Other"; winner12.remoteOrigin = "other-install"
+        winner12.remoteHeads = ["other-install": SyncHead(at: 250, hash: NoteText.hash("other-12"))]
+        engine2.applyRemote(winner12, ordered: false)
+        engine2.putFailed(id: "note-B", version: 200)
+        #expect(repo2.lastSeq == 10)
+        #expect(engine2.highWaterSeq == 10)
+    }
 }
