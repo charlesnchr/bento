@@ -1039,8 +1039,11 @@ class SyncConnectionTest {
         assertTrue(engine.applySnapshot(emptyList(), seq = 9))
         assertEquals(0L, repo.lastSeq)
 
+        // Recreate the engine (simulating an app relaunch before the since=0 snapshot arrives).
+        val relaunched = com.charles.bento.core.notes.SyncEngine(repo).also { it.device = "A" }
+
         val tombstone = com.charles.bento.core.notes.Note(id = "n1", body = "", createdAt = 1, updatedAt = 200, deleted = true, seq = 9, device = "B")
-        assertFalse(engine.applySnapshot(listOf(tombstone), seq = 9))
+        assertFalse(relaunched.applySnapshot(listOf(tombstone), seq = 9))
         assertEquals(true, repo.note("n1")?.deleted)
         assertEquals(9L, repo.note("n1")?.seq)
         assertEquals(9L, repo.lastSeq)

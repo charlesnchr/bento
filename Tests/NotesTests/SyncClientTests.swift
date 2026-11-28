@@ -540,9 +540,13 @@ private func makeNotesTokenFile() throws -> URL {
         #expect(engine.applySnapshot([], seq: 9))
         #expect(repo.lastSeq == 0)
 
+        // Recreate the engine (simulating an app relaunch before the since=0 snapshot arrives).
+        let relaunched = SyncEngine(repo: repo)
+        relaunched.device = "MacA"
+
         var tombstone = remote("n1", "", updated: 200, seq: 9)
         tombstone.deleted = true
-        #expect(!engine.applySnapshot([tombstone], seq: 9))
+        #expect(!relaunched.applySnapshot([tombstone], seq: 9))
         #expect(repo.notes["n1"]?.deleted == true)
         #expect(repo.notes["n1"]?.seq == 9)
         #expect(repo.lastSeq == 9)

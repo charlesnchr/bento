@@ -158,8 +158,7 @@ class SyncEngine(val repo: NoteRepository) {
     val failed: Map<String, Long> get() = failedMap
     /** Notes re-sent after the server lost them (seq regression): their base is unknown. */
     private val resyncing = HashSet<String>()
-    /** Set after a confirmed server rollback until the subsequent `since=0` snapshot finishes. */
-    private var awaitingRestoreResync = false
+    /** True while applying a full `since=0` snapshot (including after a rollback and relaunch). */
     private var inRestoreResync = false
 
     /**
@@ -455,14 +454,11 @@ class SyncEngine(val repo: NoteRepository) {
             inflightMap.clear()
             uncertain.clear()
             deferred.clear()
-            awaitingRestoreResync = true
             seenSeq = 0
             repo.lastSeq = 0
             return true
         }
-        val restoring = awaitingRestoreResync
-        awaitingRestoreResync = false
-        inRestoreResync = restoring
+        inRestoreResync = highWaterSeq == 0L
         try {
             for (n in notes.sortedBy { it.seq ?: 0 }) applyRemote(n)
             advanceSeq(seq)

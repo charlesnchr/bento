@@ -110,9 +110,8 @@ final class SyncEngine {
     private(set) var failed: [String: Int64] = [:]
     /// Notes re-sent after the server lost them (seq regression): their base is unknown.
     private var resyncing: Set<String> = []
-    /// Set after a confirmed server rollback until the subsequent `since=0` snapshot finishes,
-    /// so reused sequence numbers from the restored history are not filtered as stale.
-    private var awaitingRestoreResync = false
+    /// True while applying a full `since=0` snapshot (including after a server rollback and
+    /// across an app relaunch while `repo.lastSeq == 0`), so reused sequence numbers are applied.
     private var inRestoreResync = false
     /// Conflicted copies made this session, by "<note id>|<losing device>", so a burst of
     /// concurrent typing updates one copy instead of creating dozens.
@@ -390,14 +389,11 @@ final class SyncEngine {
             inflight.removeAll()
             uncertain.removeAll()
             deferred.removeAll()
-            awaitingRestoreResync = true
             seenSeq = 0
             repo.lastSeq = 0
             return true
         }
-        let restoring = awaitingRestoreResync
-        awaitingRestoreResync = false
-        inRestoreResync = restoring
+        inRestoreResync = highWaterSeq == 0
         defer { inRestoreResync = false }
         for n in notes.sorted(by: { ($0.seq ?? 0) < ($1.seq ?? 0) }) { applyRemote(n) }
         advanceSeq(to: seq)
