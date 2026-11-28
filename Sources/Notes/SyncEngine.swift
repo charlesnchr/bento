@@ -134,10 +134,16 @@ final class SyncEngine {
     /// in memory only, so `lastSeq` stays below it until it's resolved: after a crash the
     /// next hello fetches it again.
     private var deferred: [String: Note] = [:]
-    /// The highest seq applied (`repo.lastSeq` is held below deferred versions).
+    /// The highest contiguous seq applied (`repo.lastSeq` is held below deferred versions).
     private var seenSeq: Int64?
-    /// Highest server seq observed (the threshold `applySnapshot` compares against for rollback).
-    var highWaterSeq: Int64 { seenSeq ?? repo.lastSeq }
+    /// Highest server seq confirmed by any reply (including unordered PUT winners/acks), for rollback detection.
+    private var confirmedSeq: Int64?
+    /// Highest server seq confirmed (the threshold `applySnapshot` compares against for rollback).
+    var highWaterSeq: Int64 {
+        if let confirmedSeq { return confirmedSeq }
+        let noteMax = repo.allNotes(includeTombstones: true).compactMap(\.seq).max() ?? 0
+        return max(repo.lastSeq, noteMax)
+    }
     /// Notes whose put was in flight when the connection dropped: it may still reach the
     /// server, so they wait like an in-flight put until the resent version's ack.
     private var uncertain: Set<String> = []
@@ -158,7 +164,10 @@ final class SyncEngine {
     @discardableResult
     func applyRemote(_ incoming: Note, ordered: Bool = true) -> RemoteResult {
         var r = incoming
-        if let s = r.seq, ordered || s == highWaterSeq + 1 { advanceSeq(to: s) }
+        if let s = r.seq {
+            recordConfirmedSeq(s)
+            if ordered || s == (seenSeq ?? repo.lastSeq) + 1 { advanceSeq(to: s) }
+        }
         // another Mac uses our id (a copied database), or found that and retired it
         if r.remoteOrigin == installID && !r.device.isEmpty && r.device != device || r.remoteRetired.contains(installID) {
             installIDCollision()
@@ -390,15 +399,17 @@ final class SyncEngine {
             uncertain.removeAll()
             deferred.removeAll()
             seenSeq = 0
+            confirmedSeq = nil
             repo.lastSeq = 0
             return true
         }
-        inRestoreResync = highWaterSeq == 0
+        inRestoreResync = (seenSeq ?? repo.lastSeq) == 0
         do {
             defer { inRestoreResync = false }
             for n in notes.sorted(by: { ($0.seq ?? 0) < ($1.seq ?? 0) }) { applyRemote(n) }
         }
-        advanceSeq(to: seq)
+        let maxNoteSeq = notes.compactMap(\.seq).max() ?? 0
+        advanceSeq(to: max(seq, maxNoteSeq))
         return false
     }
 
@@ -418,6 +429,7 @@ final class SyncEngine {
         guard accepted else { return } // the stored winner follows as a `note` message
         guard var n = repo.note(id) else { return }
         if let seq {
+            recordConfirmedSeq(seq)
             if seq == (seenSeq ?? repo.lastSeq) + 1 { advanceSeq(to: seq) }
             if let sent, seq >= (n.seq ?? 0) { n.baseHash = sent.bodyHash }
             n.seq = max(n.seq ?? 0, seq)
@@ -638,9 +650,16 @@ final class SyncEngine {
         return out
     }
 
-    /// Records a seq as applied; `repo.lastSeq` follows, held below any deferred version.
+    private func recordConfirmedSeq(_ s: Int64) {
+        if inRestoreResync { return }
+        confirmedSeq = max(highWaterSeq, s)
+    }
+
+    /// Records a contiguous seq as applied; `repo.lastSeq` follows, held below any deferred version.
     private func advanceSeq(to s: Int64) {
+        if inRestoreResync { return }
         seenSeq = max(seenSeq ?? repo.lastSeq, s)
+        confirmedSeq = max(highWaterSeq, s)
         storeSeq()
     }
 

@@ -1333,7 +1333,8 @@ class SyncConnectionTest {
             }
             assertEquals(10L, onEngine { repo.lastSeq }, "unordered rejected PUT winner must not jump lastSeq over unseen seq 11")
 
-            // Release WS attempt 1 (carrying note-A@11): note-A@11 is applied and cursor advances cleanly to 11.
+            // Release WS attempt 1 (seq 11 < confirmed highWaterSeq 12): revalidates from since=10,
+            // receives both note-A@11 and note-B@12 at seq 12, and connects cleanly.
             releaseFirstWsSnapshot.countDown()
             waitFor("WS connected with note-A", timeoutMs = 10_000) {
                 conn.status.value.isLive && repo.note("note-A")?.body == "remote-A-11"
@@ -1341,7 +1342,7 @@ class SyncConnectionTest {
             assertEquals("remote-A-11", onEngine { repo.note("note-A")?.body })
             assertEquals(11L, onEngine { repo.note("note-A")?.seq })
             assertEquals("winner-B-12", onEngine { repo.note("note-B")?.body })
-            assertEquals(11L, onEngine { repo.lastSeq })
+            assertEquals(12L, onEngine { repo.lastSeq })
         } finally {
             holdSecondPoll.countDown()
             releaseFirstWsSnapshot.countDown()
@@ -1553,13 +1554,14 @@ class SyncConnectionTest {
                 engine.applyRemote(winner13, ordered = false)
                 assertEquals(10L, repo.lastSeq)
 
-                // Second PUT accepted at B@12 -> replays deferred B@13 as unordered; cursor must stay 10!
+                // Second PUT accepted at B@12 -> replays deferred B@13 as unordered; fetch cursor stays 10
+                // while highWaterSeq records 13 so a restore to 10 is still detected.
                 engine.ack(id = "note-B", seq = 12, accepted = true, version = 200)
             }
             assertEquals(10L, onEngine { repo.lastSeq })
-            assertEquals(10L, onEngine { engine.highWaterSeq })
+            assertEquals(13L, onEngine { engine.highWaterSeq })
 
-            // Replacement WS takes over before poll #2 returns: must send since=10 and fetch unseen note-A@11.
+            // Outcome 1 (no restore): replacement WS takes over before poll #2 returns, sends since=10, fetches unseen note-A@11.
             allowWs.set(true)
             onEngine { conn.syncNow() }
             waitFor("WS connected with unseen note-A", timeoutMs = 10_000) { conn.status.value.isLive }
@@ -1567,7 +1569,33 @@ class SyncConnectionTest {
             assertEquals(11L, onEngine { repo.note("note-A")?.seq })
             assertEquals(13L, onEngine { repo.lastSeq })
 
-            // Case 2 (putFailed replay): second in-flight PUT fails with 413; replaying deferred B@12 keeps cursor at 10.
+            // Outcome 2 (server restored to seq 10 after B@13 replay, even across relaunch):
+            // rollback must be detected and B marked dirty so it is resent to the restored server.
+            val repoR = com.charles.bento.core.notes.InMemoryNoteRepository()
+            val engineR = com.charles.bento.core.notes.SyncEngine(repoR).also { it.device = "A" }
+            engineR.applyRemote(baseB)
+            val r1 = repoR.note("note-B")!!.copy(body = "edit1", updatedAt = 100, dirty = true)
+            repoR.save(r1); engineR.markSent(r1)
+            val r2 = repoR.note("note-B")!!.copy(body = "edit2", updatedAt = 200, dirty = true)
+            repoR.save(r2); engineR.markSent(r2)
+            engineR.ack(id = "note-B", seq = 13, accepted = false, version = 100)
+            val winner13R = com.charles.bento.core.notes.Note(
+                id = "note-B", body = "other-13", createdAt = 1, updatedAt = 300, seq = 13, device = "Other",
+                remoteOrigin = "other-install",
+                remoteHeads = mapOf("other-install" to com.charles.bento.core.notes.SyncHead(300, com.charles.bento.core.notes.NoteText.hash("other-13"))),
+            )
+            engineR.applyRemote(winner13R, ordered = false)
+            engineR.ack(id = "note-B", seq = 12, accepted = true, version = 200)
+            assertEquals(10L, repoR.lastSeq)
+            assertEquals(13L, engineR.highWaterSeq)
+            // Restored server returns seq 10: must detect rollback (10 < 13) and queue note-B for resend.
+            assertTrue(engineR.applySnapshot(emptyList(), seq = 10))
+            assertEquals(0L, repoR.lastSeq)
+            assertEquals(true, repoR.note("note-B")?.dirty)
+            assertFalse(engineR.applySnapshot(emptyList(), seq = 10))
+            assertTrue(engineR.notesToSend().any { it.id == "note-B" })
+
+            // Case 2 (putFailed replay): second in-flight PUT fails with 413; fetch cursor stays 10 while highWaterSeq tracks 12.
             val repo2 = com.charles.bento.core.notes.InMemoryNoteRepository()
             val engine2 = com.charles.bento.core.notes.SyncEngine(repo2).also { it.device = "A" }
             engine2.applyRemote(baseB)
@@ -1584,7 +1612,7 @@ class SyncConnectionTest {
             engine2.applyRemote(winner12, ordered = false)
             engine2.putFailed(id = "note-B", version = 200)
             assertEquals(10L, repo2.lastSeq)
-            assertEquals(10L, engine2.highWaterSeq)
+            assertEquals(12L, engine2.highWaterSeq)
         } finally {
             holdPoll2.countDown()
             stub.stop()

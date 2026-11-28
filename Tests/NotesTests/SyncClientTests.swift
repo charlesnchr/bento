@@ -764,7 +764,7 @@ private func makeNotesTokenFile() throws -> URL {
         #expect(repo.notes["note-A"]?.body == "remote-A-11")
         #expect(repo.notes["note-A"]?.seq == 11)
         #expect(repo.notes["note-B"]?.body == "winner-B-12")
-        #expect(repo.lastSeq == 11)
+        #expect(repo.lastSeq == 12)
     }
 
     @Test func wsTakeoverPreservesPendingPollSinceWhileRestRetryIsHeld() async throws {
@@ -983,8 +983,9 @@ private func makeNotesTokenFile() throws -> URL {
 
         engine.ack(id: "note-B", seq: 12, accepted: true, version: 200)
         #expect(repo.lastSeq == 10)
-        #expect(engine.highWaterSeq == 10)
+        #expect(engine.highWaterSeq == 13)
 
+        // Outcome 1 (no restore): WS takes over with since=10 and fetches unseen note-A@11.
         allowWs.set(true)
         client.syncNow()
         let connected = await waitUntil(timeout: 10) { client.status.state == .connected }
@@ -992,6 +993,26 @@ private func makeNotesTokenFile() throws -> URL {
         #expect(repo.notes["note-A"]?.body == "remote-A-11")
         #expect(repo.notes["note-A"]?.seq == 11)
         #expect(repo.lastSeq == 13)
+
+        // Outcome 2 (server restored to seq 10 after B@13 replay): detects rollback (10 < 13) and resends B.
+        let repoR = MemoryRepo()
+        let engineR = SyncEngine(repo: repoR)
+        engineR.device = "MacA"
+        engineR.applyRemote(baseB)
+        var r1 = repoR.notes["note-B"]!; r1.body = "edit1"; r1.updatedAt = 100; r1.dirty = true
+        repoR.save(r1); engineR.markSent(r1)
+        var r2 = repoR.notes["note-B"]!; r2.body = "edit2"; r2.updatedAt = 200; r2.dirty = true
+        repoR.save(r2); engineR.markSent(r2)
+        engineR.ack(id: "note-B", seq: 13, accepted: false, version: 100)
+        engineR.applyRemote(winner13, ordered: false)
+        engineR.ack(id: "note-B", seq: 12, accepted: true, version: 200)
+        #expect(repoR.lastSeq == 10)
+        #expect(engineR.highWaterSeq == 13)
+        #expect(engineR.applySnapshot([], seq: 10))
+        #expect(repoR.lastSeq == 0)
+        #expect(repoR.notes["note-B"]?.dirty == true)
+        #expect(!engineR.applySnapshot([], seq: 10))
+        #expect(engineR.notesToSend().contains(where: { $0.id == "note-B" }))
 
         // Case 2 (putFailed replay)
         let repo2 = MemoryRepo()
@@ -1009,6 +1030,6 @@ private func makeNotesTokenFile() throws -> URL {
         engine2.applyRemote(winner12, ordered: false)
         engine2.putFailed(id: "note-B", version: 200)
         #expect(repo2.lastSeq == 10)
-        #expect(engine2.highWaterSeq == 10)
+        #expect(engine2.highWaterSeq == 12)
     }
 }
