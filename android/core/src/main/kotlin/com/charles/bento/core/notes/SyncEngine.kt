@@ -202,7 +202,7 @@ class SyncEngine(val repo: NoteRepository) {
 
     // MARK: Incoming
 
-    fun applyRemote(incoming: Note): RemoteResult {
+    fun applyRemote(incoming: Note, ordered: Boolean = true): RemoteResult {
         var r = incoming
         r.seq?.let { advanceSeq(it) }
         // another device uses our id (a copied database), or found that and retired it
@@ -227,7 +227,7 @@ class SyncEngine(val repo: NoteRepository) {
             return RemoteResult.Inserted
         }
         val wasResyncing = resyncing.remove(r.id)
-        if (!wasResyncing && !local.dirty && r.seq != null && local.seq != null && r.seq <= local.seq) {
+        if (!ordered && !wasResyncing && !local.dirty && r.seq != null && local.seq != null && r.seq <= local.seq) {
             return RemoteResult.Unchanged
         }
         if (!wasResyncing) threeWay(local, r)?.let { return it }

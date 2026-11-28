@@ -1026,6 +1026,27 @@ class SyncConnectionTest {
     }
 
     @Test
+    fun restoreWithReusedSeqAppliesDeletion() {
+        val repo = com.charles.bento.core.notes.InMemoryNoteRepository()
+        val engine = com.charles.bento.core.notes.SyncEngine(repo).also { it.device = "A" }
+        // Client has clean live note at seq 9 and cursor at 10.
+        engine.applyRemote(com.charles.bento.core.notes.Note(id = "n1", body = "live", createdAt = 1, updatedAt = 100, seq = 9, device = "B"))
+        engine.applyRemote(com.charles.bento.core.notes.Note(id = "n2", body = "other", createdAt = 1, updatedAt = 110, seq = 10, device = "B"))
+        assertEquals(10L, repo.lastSeq)
+        assertEquals(false, repo.note("n1")?.deleted)
+
+        // Restored server reuses seq 9 for n1's deletion: rollback triggers resync from 0.
+        assertTrue(engine.applySnapshot(emptyList(), seq = 9))
+        assertEquals(0L, repo.lastSeq)
+
+        val tombstone = com.charles.bento.core.notes.Note(id = "n1", body = "", createdAt = 1, updatedAt = 200, deleted = true, seq = 9, device = "B")
+        assertFalse(engine.applySnapshot(listOf(tombstone), seq = 9))
+        assertEquals(true, repo.note("n1")?.deleted)
+        assertEquals(9L, repo.note("n1")?.seq)
+        assertEquals(9L, repo.lastSeq)
+    }
+
+    @Test
     fun pollRollbackInvalidatesInFlightWebSocketProbe() = runBlocking {
         val allowWs = java.util.concurrent.atomic.AtomicBoolean(false)
         val firstWsUpgraded = java.util.concurrent.CountDownLatch(1)

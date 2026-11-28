@@ -341,7 +341,7 @@ private func makeNotesTokenFile() throws -> URL {
         engine.applyRemote(r300)
         // Delayed REST PUT v100 returns rejected with older stored winner v150 (seq 1).
         engine.ack(id: "n1", seq: 1, accepted: false, version: 100)
-        #expect(engine.applyRemote(remote("n1", "v150", updated: 150, seq: 1)) == .unchanged)
+        #expect(engine.applyRemote(remote("n1", "v150", updated: 150, seq: 1), ordered: false) == .unchanged)
         #expect(repo.notes["n1"]?.body == "v300")
         #expect(repo.notes["n1"]?.seq == 3)
         #expect(repo.notes["n1"]?.dirty == false)
@@ -524,5 +524,27 @@ private func makeNotesTokenFile() throws -> URL {
         #expect(repo.notes["n1"]?.body == "restored-winner-6")
         #expect(repo.notes["n1"]?.seq == 6)
         #expect(repo.lastSeq == 6)
+    }
+
+    @Test func restoreWithReusedSeqAppliesDeletion() {
+        let repo = MemoryRepo()
+        let engine = SyncEngine(repo: repo)
+        engine.device = "MacA"
+        // Client has clean live note at seq 9 and cursor at 10.
+        engine.applyRemote(remote("n1", "live", updated: 100, seq: 9))
+        engine.applyRemote(remote("n2", "other", updated: 110, seq: 10))
+        #expect(repo.lastSeq == 10)
+        #expect(repo.notes["n1"]?.deleted == false)
+
+        // Restored server reuses seq 9 for n1's deletion: rollback triggers resync from 0.
+        #expect(engine.applySnapshot([], seq: 9))
+        #expect(repo.lastSeq == 0)
+
+        var tombstone = remote("n1", "", updated: 200, seq: 9)
+        tombstone.deleted = true
+        #expect(!engine.applySnapshot([tombstone], seq: 9))
+        #expect(repo.notes["n1"]?.deleted == true)
+        #expect(repo.notes["n1"]?.seq == 9)
+        #expect(repo.lastSeq == 9)
     }
 }
