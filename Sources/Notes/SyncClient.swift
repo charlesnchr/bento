@@ -392,7 +392,7 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
         default:
             break
         }
-        if !engine.hasInflight { ackWatch?.cancel(); ackWatch = nil }
+        if wsInflight.isEmpty { ackWatch?.cancel(); ackWatch = nil }
         // edits made while puts were in flight, conflicted copies, notes to resend after a
         // rejection: all go out with the normal debounce
         if helloDone, sendWork == nil, !engine.notesToSend().isEmpty { scheduleFlush() }
@@ -425,7 +425,7 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
         let w = DispatchWorkItem { [weak self] in
             guard let self, t === self.task else { return }
             self.ackWatch = nil
-            guard self.engine.hasInflight else { return }
+            guard !self.wsInflight.isEmpty else { return }
             if Date().timeIntervalSince(self.lastReceive) >= 20 {
                 self.log.info("No ack for 20 s; reconnecting")
                 self.connectionLost(error: "timeout", wasUpgradeFailure: false)
@@ -731,7 +731,7 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
                 let stored = NoteWire.decode(obj["note"])
                 let accepted = obj["accepted"] as? Bool ?? false
                 self.engine.ack(id: n.id, seq: accepted ? stored?.seq : nil, accepted: accepted, version: n.updatedAt)
-                if !accepted, let stored { self.engine.applyRemote(stored) }
+                if !accepted, let stored, self.status.state != .connected { self.engine.applyRemote(stored) }
                 self.markSynced()
                 self.updatePending()
             }

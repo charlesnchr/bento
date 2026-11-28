@@ -427,7 +427,7 @@ public final class FieldSyncClient: NSObject, URLSessionWebSocketDelegate {
         default:
             break
         }
-        if !engine.hasInflight { ackWatch?.cancel(); ackWatch = nil }
+        if wsInflight.isEmpty { ackWatch?.cancel(); ackWatch = nil }
         // edits made while puts were in flight, merges to resend after a rejection: all go out with the normal debounce
         if helloDone, sendWork == nil, !engine.docsToSend().isEmpty { scheduleFlush() }
         updatePending()
@@ -468,7 +468,7 @@ public final class FieldSyncClient: NSObject, URLSessionWebSocketDelegate {
         let w = DispatchWorkItem { [weak self] in
             guard let self, t === self.task else { return }
             self.ackWatch = nil
-            guard self.engine.hasInflight else { return }
+            guard !self.wsInflight.isEmpty else { return }
             if Date().timeIntervalSince(self.lastReceive) >= 20 {
                 self.log.info("No ack for 20 s; reconnecting")
                 self.connectionLost(error: "timeout", wasUpgradeFailure: false)

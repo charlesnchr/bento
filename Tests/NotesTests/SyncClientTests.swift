@@ -201,4 +201,24 @@ private func makeNotesTokenFile() throws -> URL {
         #expect(repo.notes["n1"]?.dirty == true)
         #expect(engine.hasInflight)
     }
+
+    @Test func lateRestRejectionDoesNotRollBackNewerSyncedNote() {
+        let repo = MemoryRepo()
+        repo.save(local("n1", "v100", updated: 100, dirty: true))
+        let engine = SyncEngine(repo: repo)
+        engine.markSent(repo.notes["n1"]!) // REST PUT v100 in flight
+        // WebSocket connects, sends v200, and acks it at seq 2 before REST v100 returns.
+        repo.save(local("n1", "v200", updated: 200, dirty: true))
+        engine.markSent(repo.notes["n1"]!)
+        engine.ack(id: "n1", seq: 2, accepted: true, version: 200)
+        #expect(repo.notes["n1"]?.body == "v200")
+        #expect(repo.notes["n1"]?.dirty == false)
+        // Delayed REST PUT v100 returns rejected with older stored winner v150 (seq 1).
+        engine.ack(id: "n1", seq: nil, accepted: false, version: 100)
+        #expect(engine.applyRemote(remote("n1", "v150", updated: 150, seq: 1)) == .unchanged)
+        #expect(repo.notes["n1"]?.body == "v200")
+        #expect(repo.notes["n1"]?.seq == 2)
+        #expect(repo.notes["n1"]?.dirty == false)
+        #expect(!engine.hasInflight)
+    }
 }

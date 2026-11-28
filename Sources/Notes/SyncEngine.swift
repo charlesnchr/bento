@@ -180,6 +180,7 @@ final class SyncEngine {
             return .inserted
         }
         let wasResyncing = resyncing.remove(r.id) != nil
+        if !wasResyncing, !local.dirty, let rs = r.seq, let ls = local.seq, rs <= ls { return .unchanged }
         if !wasResyncing, let result = threeWay(local: local, remote: r) { return result }
         defer { settle(local: local, remote: r) }
         if local.dirty {

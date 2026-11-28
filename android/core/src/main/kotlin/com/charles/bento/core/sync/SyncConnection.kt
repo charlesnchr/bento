@@ -337,7 +337,7 @@ class SyncConnection(
                 obj.wireString("id")?.let { id -> popWsInflight(id)?.let { sync.putFailed(id, version = it) } }
             }
         }
-        if (!sync.hasInflight) { ackWatchJob?.cancel(); ackWatchJob = null }
+        if (wsInflight.isEmpty()) { ackWatchJob?.cancel(); ackWatchJob = null }
         // edits made while puts were in flight, conflicted copies, documents to resend after
         // a rejection: all go out with the normal debounce
         if (helloDone && sendJob == null && sync.outgoing().isNotEmpty()) scheduleFlush()
@@ -351,7 +351,7 @@ class SyncConnection(
         ackWatchJob = scope.launch {
             delay(20_000)
             ackWatchJob = null
-            if (socket !== ws || !sync.hasInflight) return@launch
+            if (socket !== ws || wsInflight.isEmpty()) return@launch
             if (now() - lastReceive >= 20_000) {
                 log("${sync.collection}: no ack for 20 s; reconnecting")
                 connectionLost("timeout", wasUpgradeFailure = false)
@@ -636,6 +636,7 @@ class SyncConnection(
     private fun poll() {
         if (status.value.state != SyncState.Polling || pollFetchJob?.isActive == true) return
         pollFetchJob = scope.launch {
+            val self = coroutineContext[Job]
             try {
                 var r = fetchSince(sync.lastSeq)
                 if (status.value.state != SyncState.Polling) return@launch
@@ -654,7 +655,7 @@ class SyncConnection(
                     is Fetch.Failed -> _status.update { it.copy(lastError = r.error) }
                 }
             } finally {
-                pollFetchJob = null
+                if (pollFetchJob === self) pollFetchJob = null
             }
         }
     }
@@ -708,7 +709,7 @@ class SyncConnection(
             val stored = obj[if (notes) "note" else "doc"] as? JsonObject
             val accepted = obj.wireBool("accepted") ?: false
             sync.ack(d.id, if (accepted) stored?.wireLong("seq") else null, accepted, d.updatedAt)
-            if (!accepted && stored != null) sync.applyRemote(stored, ordered = false)
+            if (!accepted && stored != null && status.value.state != SyncState.Connected) sync.applyRemote(stored, ordered = false)
             markSynced()
             updatePending()
             return true

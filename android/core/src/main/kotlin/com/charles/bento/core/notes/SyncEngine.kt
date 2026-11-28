@@ -225,6 +225,9 @@ class SyncEngine(val repo: NoteRepository) {
             return RemoteResult.Inserted
         }
         val wasResyncing = resyncing.remove(r.id)
+        if (!wasResyncing && !local.dirty && r.seq != null && local.seq != null && r.seq <= local.seq) {
+            return RemoteResult.Unchanged
+        }
         if (!wasResyncing) threeWay(local, r)?.let { return it }
         try {
             if (local.dirty) {

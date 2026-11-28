@@ -347,6 +347,74 @@ class SyncConnectionTest {
     }
 
     @Test
+    fun notesLateRestRejectionDoesNotRollBackNewerSyncedNote() = runBlocking {
+        // Seed the real server with v150 from another device so REST PUT v100 is rejected with winner v150.
+        val otherRepo = com.charles.bento.core.notes.InMemoryNoteRepository()
+        val otherSync = com.charles.bento.core.notes.NotesCollectionSync(otherRepo, "Other")
+        val otherConn = connection(otherSync)
+        onEngine {
+            otherConn.start()
+            otherRepo.save(com.charles.bento.core.notes.Note(id = "n-handoff", body = "v150", createdAt = 100, updatedAt = 150, dirty = true))
+            otherConn.localChange()
+        }
+        waitFor("server has v150") { otherConn.status.value.isLive && otherRepo.note("n-handoff")?.dirty == false }
+
+        val allowWs = java.util.concurrent.atomic.AtomicBoolean(false)
+        val restPutEntered = java.util.concurrent.CountDownLatch(1)
+        val releaseRestPut = java.util.concurrent.CountDownLatch(1)
+        val gatedHttp = http.newBuilder().addInterceptor { chain ->
+            val req = chain.request()
+            if (req.url.encodedPath.endsWith("/v1/sync") && !allowWs.get()) {
+                return@addInterceptor Response.Builder().request(req).protocol(Protocol.HTTP_1_1)
+                    .code(403).message("Forbidden").body("blocked".toResponseBody()).build()
+            }
+            if (req.method == "PUT" && req.url.encodedPath.endsWith("/n-handoff")) {
+                // Execute against the server NOW (getting rejected v150), then hold the reply until after WS acks v200.
+                val resp = chain.proceed(req)
+                restPutEntered.countDown()
+                releaseRestPut.await(10, TimeUnit.SECONDS)
+                return@addInterceptor resp
+            }
+            chain.proceed(req)
+        }.build()
+
+        val repo = com.charles.bento.core.notes.InMemoryNoteRepository()
+        val engine = com.charles.bento.core.notes.SyncEngine(repo).also { it.device = "A" }
+        val sync = com.charles.bento.core.notes.NotesCollectionSync(engine)
+        val ca = connection(sync, client = gatedHttp)
+        try {
+            onEngine { ca.start() }
+            waitFor("polling", timeoutMs = 20_000) { ca.status.value.state == SyncState.Polling && ca.status.value.lastSync != null }
+
+            onEngine {
+                repo.save(com.charles.bento.core.notes.Note(id = "n-handoff", body = "v100", createdAt = 100, updatedAt = 100, dirty = true))
+                ca.localChange()
+            }
+            assertTrue(restPutEntered.await(15, TimeUnit.SECONDS), "expected REST PUT v100 response held")
+
+            // Switch to live WebSocket, write v200, and let WS ack it before the delayed REST rejection returns.
+            allowWs.set(true)
+            onEngine { ca.syncNow() }
+            waitFor("live WS", timeoutMs = 10_000) { ca.status.value.isLive }
+
+            onEngine {
+                val cur = repo.note("n-handoff")!!
+                repo.save(cur.copy(body = "v200", updatedAt = 200, dirty = true))
+                ca.localChange()
+            }
+            waitFor("v200 acked over WS", timeoutMs = 10_000) { repo.note("n-handoff")?.let { it.body == "v200" && !it.dirty } == true }
+
+            releaseRestPut.countDown()
+            waitFor("delayed REST rejection drained", timeoutMs = 10_000) { !engine.hasInflight }
+            val finalNote = onEngine { repo.note("n-handoff")!! }
+            assertEquals("v200", finalNote.body)
+            assertFalse(finalNote.dirty)
+        } finally {
+            releaseRestPut.countDown()
+        }
+    }
+
+    @Test
     fun pollingFetchIsSingleFlightAndDoesNotBlockEngine() = runBlocking {
         val releaseBody = java.util.concurrent.CountDownLatch(1)
         val stub = StallingSyncStub(
