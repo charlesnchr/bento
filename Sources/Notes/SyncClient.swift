@@ -794,7 +794,7 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
                 let stored = NoteWire.decode(obj["note"])
                 let accepted = obj["accepted"] as? Bool ?? false
                 self.engine.ack(id: n.id, seq: stored?.seq, accepted: accepted, version: n.updatedAt)
-                if !accepted, let stored { self.engine.applyRemote(stored) }
+                if !accepted, let stored { self.engine.applyRemote(stored, ordered: false) }
                 self.markSynced()
                 self.updatePending()
                 self.flushIfLive()

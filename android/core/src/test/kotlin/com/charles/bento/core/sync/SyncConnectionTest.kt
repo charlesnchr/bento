@@ -1320,7 +1320,7 @@ class SyncConnectionTest {
                 conn.status.value.state == SyncState.Polling && stub.pollFetches >= 1 && conn.status.value.lastSync != null
             }
 
-            // Start WS attempt 1 (since=10, snapshot with note-A@11 held) while a rejected REST PUT for note-B advances lastSeq to 12.
+            // Start WS attempt 1 (since=10, snapshot with note-A@11 held) while a rejected REST PUT for note-B returns winner B@12.
             allowWs.set(true)
             onEngine { conn.syncNow() }
             assertTrue(firstWsUpgraded.await(10, TimeUnit.SECONDS), "expected WS attempt 1 upgrade")
@@ -1328,19 +1328,20 @@ class SyncConnectionTest {
                 repo.save(com.charles.bento.core.notes.Note(id = "note-B", body = "local-B", createdAt = 2, updatedAt = 150, dirty = true))
                 conn.localChange()
             }
-            waitFor("rejected REST PUT applied winner B at seq 12", timeoutMs = 10_000) {
-                repo.lastSeq == 12L && repo.note("note-B")?.body == "winner-B-12"
+            waitFor("rejected REST PUT applied winner B at seq 12 without jumping cursor", timeoutMs = 10_000) {
+                repo.note("note-B")?.body == "winner-B-12" && repo.note("note-B")?.seq == 12L
             }
+            assertEquals(10L, onEngine { repo.lastSeq }, "unordered rejected PUT winner must not jump lastSeq over unseen seq 11")
 
-            // Release WS attempt 1 (seq 11 < 12): revalidation attempt 2 must still send since=10 and receive note-A@11.
+            // Release WS attempt 1 (carrying note-A@11): note-A@11 is applied and cursor advances cleanly to 11.
             releaseFirstWsSnapshot.countDown()
-            waitFor("revalidated WS connected with note-A", timeoutMs = 10_000) {
-                conn.status.value.isLive && stub.wsAttempts >= 2
+            waitFor("WS connected with note-A", timeoutMs = 10_000) {
+                conn.status.value.isLive && repo.note("note-A")?.body == "remote-A-11"
             }
             assertEquals("remote-A-11", onEngine { repo.note("note-A")?.body })
             assertEquals(11L, onEngine { repo.note("note-A")?.seq })
             assertEquals("winner-B-12", onEngine { repo.note("note-B")?.body })
-            assertEquals(12L, onEngine { repo.lastSeq })
+            assertEquals(11L, onEngine { repo.lastSeq })
         } finally {
             holdSecondPoll.countDown()
             releaseFirstWsSnapshot.countDown()
@@ -1361,8 +1362,8 @@ class SyncConnectionTest {
             pollBodyProvider = { fetchNum ->
                 when (fetchNum) {
                     1 -> """{"notes":[],"seq":10}"""
-                    2 -> """{"notes":[{"id":"note-A","body":"remote-A-11","created_at":3,"updated_at":250,"deleted":false,"device":"Other","seq":11}],"seq":11}"""
-                    else -> """{"notes":[{"id":"note-A","body":"remote-A-11","created_at":3,"updated_at":250,"deleted":false,"device":"Other","seq":11},{"id":"note-B","body":"winner-B-12","created_at":2,"updated_at":300,"deleted":false,"device":"Other","seq":12}],"seq":12}"""
+                    2 -> """{"notes":[],"seq":10}"""
+                    else -> """{"notes":[],"seq":11}"""
                 }
             },
             pollHoldProvider = { fetchNum ->
@@ -1373,9 +1374,77 @@ class SyncConnectionTest {
                 }
             },
             putStatusCode = 200,
+            putBody = """{"accepted":true,"note":{"id":"note-B","body":"local-B","created_at":2,"updated_at":150,"deleted":false,"device":"A","seq":11}}""",
+            wsSnapshotWithSinceProvider = { _, since ->
+                if (since <= 10L) {
+                    """{"type":"snapshot","notes":[{"id":"note-A","body":"remote-A-10","created_at":3,"updated_at":250,"deleted":false,"device":"Other","seq":10}],"seq":11}"""
+                } else {
+                    """{"type":"snapshot","notes":[],"seq":11}"""
+                }
+            },
+        )
+        try {
+            val repo = com.charles.bento.core.notes.InMemoryNoteRepository()
+            repo.save(com.charles.bento.core.notes.Note(id = "n0", body = "base", createdAt = 1, updatedAt = 100, seq = 10, dirty = false))
+            repo.lastSeq = 10L
+            val conn = SyncConnection(
+                com.charles.bento.core.notes.NotesCollectionSync(repo, "A"), http, scope,
+                { SyncEndpoint("http://127.0.0.1:${stub.port}", token) },
+            ).also { connections += it }
+
+            onEngine { conn.start() }
+            waitFor("polling at seq 10", timeoutMs = 20_000) {
+                conn.status.value.state == SyncState.Polling && stub.pollFetches >= 1 && conn.status.value.lastSync != null
+            }
+
+            // Hold poll #2 (since=10) while a sequential PUT ack moves lastSeq 10 -> 11.
+            onEngine { conn.syncNow() }
+            assertTrue(poll2Headers.await(5, TimeUnit.SECONDS), "expected poll #2 headers")
+            onEngine {
+                repo.save(com.charles.bento.core.notes.Note(id = "note-B", body = "local-B", createdAt = 2, updatedAt = 150, dirty = true))
+                conn.localChange()
+            }
+            waitFor("PUT ack advanced cursor to 11", timeoutMs = 10_000) {
+                repo.lastSeq == 11L && repo.note("note-B")?.dirty == false
+            }
+
+            // Release poll #2 (seq 10 < 11): records pendingSince=10 and starts REST retry #3 (held).
+            releasePoll2.countDown()
+            assertTrue(poll3Headers.await(5, TimeUnit.SECONDS), "expected REST retry poll #3")
+
+            // While REST retry #3 is held, WS takes over and must honor pendingSince=10.
+            allowWs.set(true)
+            onEngine { conn.syncNow() }
+            waitFor("WS connected", timeoutMs = 10_000) { conn.status.value.isLive }
+            assertEquals("remote-A-10", onEngine { repo.note("note-A")?.body })
+            assertEquals(11L, onEngine { repo.lastSeq })
+        } finally {
+            releasePoll2.countDown()
+            holdPoll3.countDown()
+            stub.stop()
+        }
+    }
+
+    @Test
+    fun wsTakeoverBeforeHeldPollReturnsDoesNotSkipNoteBehindUnorderedPutGap() = runBlocking {
+        val allowWs = java.util.concurrent.atomic.AtomicBoolean(false)
+        val poll2Headers = java.util.concurrent.CountDownLatch(1)
+        val holdPoll2 = java.util.concurrent.CountDownLatch(1)
+        val stub = StallingSyncStub(
+            stallSnapshots = 0,
+            rejectWsProvider = { !allowWs.get() },
+            pollBodyProvider = { fetchNum ->
+                when (fetchNum) {
+                    1 -> """{"notes":[],"seq":10}"""
+                    else -> """{"notes":[{"id":"note-A","body":"remote-A-11","created_at":3,"updated_at":250,"deleted":false,"device":"Other","seq":11}],"seq":11}"""
+                }
+            },
+            pollHoldProvider = { fetchNum ->
+                if (fetchNum == 2) poll2Headers to holdPoll2 else null
+            },
+            putStatusCode = 200,
             putBody = """{"accepted":false,"note":{"id":"note-B","body":"winner-B-12","created_at":2,"updated_at":300,"deleted":false,"device":"Other","seq":12}}""",
             wsSnapshotWithSinceProvider = { _, since ->
-                // Like the real server: only include note-A@11 when hello sends since <= 10.
                 if (since <= 10L) {
                     """{"type":"snapshot","notes":[{"id":"note-A","body":"remote-A-11","created_at":3,"updated_at":250,"deleted":false,"device":"Other","seq":11},{"id":"note-B","body":"winner-B-12","created_at":2,"updated_at":300,"deleted":false,"device":"Other","seq":12}],"seq":12}"""
                 } else {
@@ -1397,23 +1466,20 @@ class SyncConnectionTest {
                 conn.status.value.state == SyncState.Polling && stub.pollFetches >= 1 && conn.status.value.lastSync != null
             }
 
-            // Start poll #2 (since=10, carrying note-A@11), hold it while rejected PUT note-B jumps lastSeq to 12.
+            // Hold poll #2 (since=10) permanently while a rejected REST PUT applies winner B@12.
             onEngine { conn.syncNow() }
             assertTrue(poll2Headers.await(5, TimeUnit.SECONDS), "expected poll #2 headers")
             onEngine {
                 repo.save(com.charles.bento.core.notes.Note(id = "note-B", body = "local-B", createdAt = 2, updatedAt = 150, dirty = true))
                 conn.localChange()
             }
-            waitFor("rejected PUT applied winner B at seq 12", timeoutMs = 10_000) {
-                repo.lastSeq == 12L && repo.note("note-B")?.body == "winner-B-12"
+            waitFor("rejected PUT applied winner B@12", timeoutMs = 10_000) {
+                repo.note("note-B")?.body == "winner-B-12" && repo.note("note-B")?.seq == 12L
             }
+            assertEquals(10L, onEngine { repo.lastSeq }, "cursor must stay behind the seq 11 gap")
 
-            // Release poll #2: it records pendingSince=10 and starts REST retry #3 (held).
-            releasePoll2.countDown()
-            assertTrue(poll3Headers.await(5, TimeUnit.SECONDS), "expected REST retry poll #3")
-
-            // While REST retry #3 is still held, Sync Now opens a WebSocket that wins takeover.
-            // The WebSocket must use pendingSince=10 so note-A@11 is not lost when REST retry #3 is cancelled.
+            // Before poll #2 ever returns, a replacement WebSocket wins takeover (cancelling poll #2).
+            // Because lastSeq stayed at 10, the WebSocket sends since=10 and receives note-A@11.
             allowWs.set(true)
             onEngine { conn.syncNow() }
             waitFor("WS connected", timeoutMs = 10_000) { conn.status.value.isLive }
@@ -1422,8 +1488,7 @@ class SyncConnectionTest {
             assertEquals("winner-B-12", onEngine { repo.note("note-B")?.body })
             assertEquals(12L, onEngine { repo.lastSeq })
         } finally {
-            releasePoll2.countDown()
-            holdPoll3.countDown()
+            holdPoll2.countDown()
             stub.stop()
         }
     }

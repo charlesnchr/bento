@@ -751,19 +751,20 @@ private func makeNotesTokenFile() throws -> URL {
         repo.save(local("note-B", "local-B", updated: 150, dirty: true))
         client.localChange()
         let gotWinner = await waitUntil(timeout: 10) {
-            repo.lastSeq == 12 && repo.notes["note-B"]?.body == "winner-B-12"
+            repo.notes["note-B"]?.body == "winner-B-12" && repo.notes["note-B"]?.seq == 12
         }
         #expect(gotWinner)
+        #expect(repo.lastSeq == 10)
 
         releaseFirstWsSnapshot.signal()
         let connected = await waitUntil(timeout: 10) {
-            client.status.state == .connected && stub.wsAttempts >= 2
+            client.status.state == .connected && repo.notes["note-A"]?.body == "remote-A-11"
         }
         #expect(connected)
         #expect(repo.notes["note-A"]?.body == "remote-A-11")
         #expect(repo.notes["note-A"]?.seq == 11)
         #expect(repo.notes["note-B"]?.body == "winner-B-12")
-        #expect(repo.lastSeq == 12)
+        #expect(repo.lastSeq == 11)
     }
 
     @Test func wsTakeoverPreservesPendingPollSinceWhileRestRetryIsHeld() async throws {
@@ -783,9 +784,8 @@ private func makeNotesTokenFile() throws -> URL {
             rejectWsProvider: { !allowWs.get() },
             pollBodyProvider: { fetchNum in
                 switch fetchNum {
-                case 1: return #"{"notes":[],"seq":10}"#
-                case 2: return #"{"notes":[{"id":"note-A","body":"remote-A-11","created_at":3,"updated_at":250,"deleted":false,"device":"Other","seq":11}],"seq":11}"#
-                default: return #"{"notes":[{"id":"note-A","body":"remote-A-11","created_at":3,"updated_at":250,"deleted":false,"device":"Other","seq":11},{"id":"note-B","body":"winner-B-12","created_at":2,"updated_at":300,"deleted":false,"device":"Other","seq":12}],"seq":12}"#
+                case 1, 2: return #"{"notes":[],"seq":10}"#
+                default: return #"{"notes":[],"seq":11}"#
                 }
             },
             pollHoldProvider: { fetchNum in
@@ -795,12 +795,12 @@ private func makeNotesTokenFile() throws -> URL {
                 default: return nil
                 }
             },
-            putBody: #"{"accepted":false,"note":{"id":"note-B","body":"winner-B-12","created_at":2,"updated_at":300,"deleted":false,"device":"Other","seq":12}}"#,
+            putBody: #"{"accepted":true,"note":{"id":"note-B","body":"local-B","created_at":2,"updated_at":150,"deleted":false,"device":"MacA","seq":11}}"#,
             wsSnapshotWithSinceProvider: { _, since in
                 if since <= 10 {
-                    return #"{"type":"snapshot","notes":[{"id":"note-A","body":"remote-A-11","created_at":3,"updated_at":250,"deleted":false,"device":"Other","seq":11},{"id":"note-B","body":"winner-B-12","created_at":2,"updated_at":300,"deleted":false,"device":"Other","seq":12}],"seq":12}"#
+                    return #"{"type":"snapshot","notes":[{"id":"note-A","body":"remote-A-10","created_at":3,"updated_at":250,"deleted":false,"device":"Other","seq":10}],"seq":11}"#
                 } else {
-                    return #"{"type":"snapshot","notes":[],"seq":12}"#
+                    return #"{"type":"snapshot","notes":[],"seq":11}"#
                 }
             }
         )
@@ -829,17 +829,86 @@ private func makeNotesTokenFile() throws -> URL {
 
         repo.save(local("note-B", "local-B", updated: 150, dirty: true))
         client.localChange()
-        let gotWinner = await waitUntil(timeout: 10) {
-            repo.lastSeq == 12 && repo.notes["note-B"]?.body == "winner-B-12"
+        let acked = await waitUntil(timeout: 10) {
+            repo.lastSeq == 11 && repo.notes["note-B"]?.dirty == false
         }
-        #expect(gotWinner)
+        #expect(acked)
 
-        // Release poll #2: records pendingSince=10 and starts REST retry #3 (held).
+        // Release poll #2 (seq 10 < 11): records pendingSince=10 and starts REST retry #3 (held).
         releasePoll2.signal()
         let gotPoll3 = await Task.detached { poll3Entered.wait(timeout: .now() + 5) == .success }.value
         #expect(gotPoll3)
 
         // While REST retry #3 is held, Sync Now opens a WebSocket that wins takeover using pendingSince=10.
+        allowWs.set(true)
+        client.syncNow()
+        let connected = await waitUntil(timeout: 10) { client.status.state == .connected }
+        #expect(connected)
+        #expect(repo.notes["note-A"]?.body == "remote-A-10")
+        #expect(repo.lastSeq == 11)
+    }
+
+    @Test func wsTakeoverBeforeHeldPollReturnsDoesNotSkipNoteBehindUnorderedPutGap() async throws {
+        final class Flag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = false
+            func get() -> Bool { lock.withLock { value } }
+            func set(_ v: Bool) { lock.withLock { value = v } }
+        }
+        let allowWs = Flag()
+        let poll2Entered = DispatchSemaphore(value: 0)
+        let holdPoll2 = DispatchSemaphore(value: 0)
+        let stub = try NotesStallingSyncStub(
+            stallSnapshots: 0,
+            rejectWsProvider: { !allowWs.get() },
+            pollBodyProvider: { fetchNum in
+                if fetchNum == 1 { return #"{"notes":[],"seq":10}"# }
+                return #"{"notes":[{"id":"note-A","body":"remote-A-11","created_at":3,"updated_at":250,"deleted":false,"device":"Other","seq":11}],"seq":11}"#
+            },
+            pollHoldProvider: { fetchNum in
+                fetchNum == 2 ? (poll2Entered, holdPoll2) : nil
+            },
+            putBody: #"{"accepted":false,"note":{"id":"note-B","body":"winner-B-12","created_at":2,"updated_at":300,"deleted":false,"device":"Other","seq":12}}"#,
+            wsSnapshotWithSinceProvider: { _, since in
+                if since <= 10 {
+                    return #"{"type":"snapshot","notes":[{"id":"note-A","body":"remote-A-11","created_at":3,"updated_at":250,"deleted":false,"device":"Other","seq":11},{"id":"note-B","body":"winner-B-12","created_at":2,"updated_at":300,"deleted":false,"device":"Other","seq":12}],"seq":12}"#
+                } else {
+                    return #"{"type":"snapshot","notes":[],"seq":12}"#
+                }
+            }
+        )
+        let tokenURL = try makeNotesTokenFile()
+        let repo = MemoryRepo()
+        repo.save(remote("n0", "base", updated: 100, seq: 10))
+        repo.lastSeq = 10
+        let client = SyncClient(engine: SyncEngine(repo: repo))
+        defer {
+            holdPoll2.signal()
+            client.stop()
+            stub.stop()
+            try? FileManager.default.removeItem(at: tokenURL)
+        }
+
+        client.configure(SyncSettings(enabled: true, server: "http://127.0.0.1:\(stub.port)", tokenFile: tokenURL.path))
+        let polling = await waitUntil(timeout: 15) {
+            client.status.state == .polling && stub.pollFetches >= 1 && client.status.lastSync != nil
+        }
+        #expect(polling)
+
+        // Hold poll #2 (since=10) while a rejected REST PUT applies winner B@12.
+        client.syncNow()
+        let gotPoll2 = await Task.detached { poll2Entered.wait(timeout: .now() + 5) == .success }.value
+        #expect(gotPoll2)
+
+        repo.save(local("note-B", "local-B", updated: 150, dirty: true))
+        client.localChange()
+        let gotWinner = await waitUntil(timeout: 10) {
+            repo.notes["note-B"]?.body == "winner-B-12" && repo.notes["note-B"]?.seq == 12
+        }
+        #expect(gotWinner)
+        #expect(repo.lastSeq == 10)
+
+        // Before poll #2 ever returns, a replacement WebSocket wins takeover and sends since=10.
         allowWs.set(true)
         client.syncNow()
         let connected = await waitUntil(timeout: 10) { client.status.state == .connected }

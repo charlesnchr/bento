@@ -204,9 +204,9 @@ class SyncEngine(val repo: NoteRepository) {
 
     // MARK: Incoming
 
-    fun applyRemote(incoming: Note): RemoteResult {
+    fun applyRemote(incoming: Note, ordered: Boolean = true): RemoteResult {
         var r = incoming
-        r.seq?.let { advanceSeq(it) }
+        r.seq?.let { if (ordered || it == highWaterSeq + 1) advanceSeq(it) }
         // another device uses our id (a copied database), or found that and retired it
         if (r.remoteOrigin == installID && r.device.isNotEmpty() && r.device != device || r.remoteRetired.contains(installID)) {
             installIDCollision()

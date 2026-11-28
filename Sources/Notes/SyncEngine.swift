@@ -156,9 +156,9 @@ final class SyncEngine {
     // MARK: Incoming
 
     @discardableResult
-    func applyRemote(_ incoming: Note) -> RemoteResult {
+    func applyRemote(_ incoming: Note, ordered: Bool = true) -> RemoteResult {
         var r = incoming
-        if let s = r.seq { advanceSeq(to: s) }
+        if let s = r.seq, ordered || s == highWaterSeq + 1 { advanceSeq(to: s) }
         // another Mac uses our id (a copied database), or found that and retired it
         if r.remoteOrigin == installID && !r.device.isEmpty && r.device != device || r.remoteRetired.contains(installID) {
             installIDCollision()
