@@ -730,6 +730,8 @@ class SyncConnection(
             return false
         } catch (e: CancellationException) {
             sync.cancelSent(d.id, d.updatedAt) // stopped mid-put (background work cancelled): it goes out again next time
+            updatePending()
+            flushIfLive()
             throw e
         }
     }

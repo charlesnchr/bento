@@ -228,4 +228,26 @@ private func makeNotesTokenFile() throws -> URL {
         #expect(repo.notes["n1"]?.dirty == false)
         #expect(!engine.hasInflight)
     }
+
+    @Test func cancelSentDrainsDeferredUpdateWhenNoteIsAlreadyClean() {
+        let repo = MemoryRepo()
+        repo.save(local("n1", "v100", updated: 100, dirty: true))
+        let engine = SyncEngine(repo: repo)
+        engine.device = "MacA"
+        engine.markSent(repo.notes["n1"]!) // REST PUT v100 in flight
+        repo.save(local("n1", "v200", updated: 200, dirty: true))
+        engine.markSent(repo.notes["n1"]!) // WS PUT v200
+        engine.ack(id: "n1", seq: 2, accepted: true, version: 200)
+        var r300 = remote("n1", "v300", updated: 300, seq: 3)
+        r300.device = "MacB"
+        r300.remoteOrigin = "other-install"
+        r300.remoteHeads = ["other-install": SyncHead(at: 300, hash: NoteText.hash("v300"))]
+        engine.applyRemote(r300) // deferred behind REST v100
+        // REST v100 fails with 503: note is already clean at v200, so deferred v300 must apply immediately.
+        engine.cancelSent(id: "n1", version: 100)
+        #expect(repo.notes["n1"]?.body == "v300")
+        #expect(repo.notes["n1"]?.seq == 3)
+        #expect(repo.lastSeq == 3)
+        #expect(!engine.hasInflight)
+    }
 }

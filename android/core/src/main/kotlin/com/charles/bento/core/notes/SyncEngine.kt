@@ -600,7 +600,14 @@ class SyncEngine(val repo: NoteRepository) {
 
     /** One put failed transiently (e.g. REST timeout/503): drop only its in-flight entry so it can be resent. */
     fun cancelSent(id: String, version: Long) {
-        if (popInflight(id, version) != null) uncertain.add(id)
+        if (popInflight(id, version) == null) return
+        if (repo.note(id)?.dirty == true) {
+            uncertain.add(id)
+        } else if (inflightMap[id] == null) {
+            uncertain.remove(id)
+            deferred.remove(id)?.let { applyRemote(it) }
+            storeSeq()
+        }
     }
 
     val pendingCount: Int get() = repo.allNotes(includeTombstones = true).count { it.dirty }

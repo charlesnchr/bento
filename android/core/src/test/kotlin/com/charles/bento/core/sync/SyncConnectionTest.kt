@@ -491,6 +491,30 @@ class SyncConnectionTest {
     }
 
     @Test
+    fun notesCancelSentDrainsDeferredUpdateWhenNoteIsAlreadyClean() {
+        val repo = com.charles.bento.core.notes.InMemoryNoteRepository()
+        val engine = com.charles.bento.core.notes.SyncEngine(repo).also { it.device = "A" }
+        val v100 = com.charles.bento.core.notes.Note(id = "n1", body = "v100", createdAt = 100, updatedAt = 100, dirty = true)
+        repo.save(v100)
+        engine.markSent(v100) // REST v100
+        val v200 = v100.copy(body = "v200", updatedAt = 200, dirty = true)
+        repo.save(v200)
+        engine.markSent(v200) // WS v200
+        engine.ack(id = "n1", seq = 2, accepted = true, version = 200)
+        val r300 = com.charles.bento.core.notes.Note(
+            id = "n1", body = "v300", createdAt = 100, updatedAt = 300, seq = 3, device = "B",
+            remoteOrigin = "other-install",
+            remoteHeads = mapOf("other-install" to com.charles.bento.core.notes.SyncHead(at = 300, hash = com.charles.bento.core.notes.NoteText.hash("v300"))),
+        )
+        engine.applyRemote(r300) // deferred behind REST v100
+        engine.cancelSent("n1", 100)
+        assertEquals("v300", repo.note("n1")?.body)
+        assertEquals(3L, repo.note("n1")?.seq)
+        assertEquals(3L, repo.lastSeq)
+        assertFalse(engine.hasInflight)
+    }
+
+    @Test
     fun pollingFetchIsSingleFlightAndDoesNotBlockEngine() = runBlocking {
         val releaseBody = java.util.concurrent.CountDownLatch(1)
         val stub = StallingSyncStub(

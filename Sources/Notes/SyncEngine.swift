@@ -523,7 +523,14 @@ final class SyncEngine {
 
     /// One put failed transiently (e.g. REST timeout/503): drop only its in-flight entry so it can be resent.
     func cancelSent(id: String, version: Int64) {
-        if popInflight(id, version: version) != nil { uncertain.insert(id) }
+        guard popInflight(id, version: version) != nil else { return }
+        if repo.note(id)?.dirty == true {
+            uncertain.insert(id)
+        } else if inflight[id] == nil {
+            uncertain.remove(id)
+            if let d = deferred.removeValue(forKey: id) { applyRemote(d) }
+            storeSeq()
+        }
     }
 
     var pendingCount: Int { repo.allNotes(includeTombstones: true).filter(\.dirty).count }
