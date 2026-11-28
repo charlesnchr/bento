@@ -133,6 +133,8 @@ final class SyncEngine {
     private var deferred: [String: Note] = [:]
     /// The highest seq applied (`repo.lastSeq` is held below deferred versions).
     private var seenSeq: Int64?
+    /// Highest server seq observed (the threshold `applySnapshot` compares against for rollback).
+    var highWaterSeq: Int64 { seenSeq ?? repo.lastSeq }
     /// Notes whose put was in flight when the connection dropped: it may still reach the
     /// server, so they wait like an in-flight put until the resent version's ack.
     private var uncertain: Set<String> = []
@@ -368,7 +370,7 @@ final class SyncEngine {
     /// backwards (backup restore) and a full resync is needed.
     @discardableResult
     func applySnapshot(_ notes: [Note], seq: Int64) -> Bool {
-        if seq < (seenSeq ?? repo.lastSeq) {
+        if seq < highWaterSeq {
             // Server restored from a backup: everything we have that it lost must be resent.
             onServerReset?()
             for var n in repo.allNotes(includeTombstones: true) where (n.seq ?? 0) > seq || n.seq == nil {

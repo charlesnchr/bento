@@ -164,6 +164,8 @@ public final class FieldSyncClient: NSObject, URLSessionWebSocketDelegate {
     /// a REST put that is still in flight from polling fallback.
     private var wsInflight: [String: [Int64]] = [:]
     private var generation = 0
+    /// Incremented whenever `engine.reset()` clears in-flight writes, invalidating late REST PUT replies.
+    private var restEpoch = 0
     private var retryWork: DispatchWorkItem?
     private var sendWork: DispatchWorkItem?
     private var pollTimer: Timer?
@@ -246,11 +248,16 @@ public final class FieldSyncClient: NSObject, URLSessionWebSocketDelegate {
         helloDone = false
         helloTimeouts = 0
         wsInflight.removeAll()
-        engine.reset()
+        resetInflight()
         pathMonitor?.cancel(); pathMonitor = nil
         pathInitialized = false
         if let o = wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(o) }
         wakeObserver = nil
+    }
+
+    private func resetInflight() {
+        restEpoch += 1
+        engine.reset()
     }
 
     public func restart() {
@@ -312,7 +319,7 @@ public final class FieldSyncClient: NSObject, URLSessionWebSocketDelegate {
             task = nil
             old.cancel(with: .goingAway, reason: nil)
             wsInflight.removeAll()
-            if !preserveRestInflight { engine.reset() }
+            if !preserveRestInflight { resetInflight() }
         }
         helloDone = false
         generation += 1
@@ -514,7 +521,7 @@ public final class FieldSyncClient: NSObject, URLSessionWebSocketDelegate {
         task = nil
         helloDone = false
         wsInflight.removeAll()
-        if !preserveRestInflight { engine.reset() }
+        if !preserveRestInflight { resetInflight() }
         status.lastError = error
         let gen = generation
         guard wasUpgradeFailure else {
@@ -594,7 +601,7 @@ public final class FieldSyncClient: NSObject, URLSessionWebSocketDelegate {
         helloDone = false
         helloTimeouts = 0
         wsInflight.removeAll()
-        if !preserveRestInflight { engine.reset() }
+        if !preserveRestInflight { resetInflight() }
         // The token may have been rotated: re-read the file and retry (slowly).
         let fresh = loadToken()
         if fresh != nil, fresh != token {
@@ -783,10 +790,11 @@ public final class FieldSyncClient: NSObject, URLSessionWebSocketDelegate {
         guard let body = try? JSONSerialization.data(withJSONObject: wire.encode(n, device: device)),
               let id = n.id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
               let req = request("/v1/c/\(wire.collection)/\(id)", method: "PUT", body: body) else { return }
+        let epoch = restEpoch
         engine.markSent(n)
         session.dataTask(with: req) { [weak self] data, resp, err in
             DispatchQueue.main.async {
-                guard let self else { return }
+                guard let self, epoch == self.restEpoch else { return }
                 let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
                 guard err == nil, let data, let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                     self.engine.cancelSent(id: n.id, version: n.updatedAt)

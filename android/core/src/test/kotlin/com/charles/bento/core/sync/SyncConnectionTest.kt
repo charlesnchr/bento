@@ -909,6 +909,77 @@ class SyncConnectionTest {
             wsStub.stop()
         }
     }
+
+    @Test
+    fun confirmedServerRollbackInvalidatesPreRestoreRestPut() = runBlocking {
+        val allowWs = java.util.concurrent.atomic.AtomicBoolean(false)
+        val putEntered = java.util.concurrent.CountDownLatch(1)
+        val releasePreRestorePut = java.util.concurrent.CountDownLatch(1)
+        val secondWsUpgraded = java.util.concurrent.CountDownLatch(1)
+        val releaseSecondWsSnapshot = java.util.concurrent.CountDownLatch(1)
+        val wsPutReceived = java.util.concurrent.CountDownLatch(1)
+        val stub = StallingSyncStub(
+            stallSnapshots = 0,
+            rejectWsProvider = { !allowWs.get() },
+            pollBody = """{"notes":[],"seq":10}""",
+            putEntered = putEntered,
+            holdPut = releasePreRestorePut,
+            putStatusCode = 200,
+            putBody = """{"accepted":true,"note":{"id":"n1","body":"local-edit","created_at":1,"updated_at":200,"deleted":false,"device":"A","seq":11}}""",
+            wsSnapshotPayload = """{"type":"snapshot","notes":[],"seq":5}""",
+            wsUpgradedOnAttempt = 2,
+            wsUpgraded = secondWsUpgraded,
+            holdWsSnapshotOnAttempt = 2,
+            holdWsSnapshot = releaseSecondWsSnapshot,
+            wsPutReceived = wsPutReceived,
+            wsAckPayload = """{"type":"ack","id":"n1","seq":6,"accepted":true}""",
+        )
+        try {
+            val repo = com.charles.bento.core.notes.InMemoryNoteRepository()
+            repo.save(com.charles.bento.core.notes.Note(id = "n1", body = "base", createdAt = 1, updatedAt = 100, seq = 10, dirty = false))
+            repo.lastSeq = 10L
+            val engine = com.charles.bento.core.notes.SyncEngine(repo).also { it.device = "A" }
+            val notesSync = com.charles.bento.core.notes.NotesCollectionSync(engine)
+            val conn = SyncConnection(
+                notesSync, http, scope,
+                { SyncEndpoint("http://127.0.0.1:${stub.port}", token) },
+            ).also { connections += it }
+
+            onEngine { conn.start() }
+            waitFor("polling at seq 10", timeoutMs = 20_000) {
+                conn.status.value.state == SyncState.Polling && stub.pollFetches >= 1 && conn.status.value.lastSync != null
+            }
+
+            // Send REST PUT for n1 and hold its pre-restore 200 (seq 11) reply.
+            onEngine {
+                repo.save(repo.note("n1")!!.copy(body = "local-edit", updatedAt = 200, dirty = true))
+                conn.localChange()
+            }
+            assertTrue(putEntered.await(5, TimeUnit.SECONDS), "expected REST PUT n1 in flight")
+
+            // WebSocket attempt 1 reports a confirmed server rollback to seq 5 and reconnects for since=0 (attempt 2).
+            allowWs.set(true)
+            onEngine { conn.syncNow() }
+            assertTrue(secondWsUpgraded.await(10, TimeUnit.SECONDS), "expected resync WS attempt 2 after rollback")
+
+            // Release the pre-restore REST PUT 200 reply BEFORE the since=0 snapshot arrives: it must be discarded.
+            releasePreRestorePut.countDown()
+            delay(300)
+            assertTrue(onEngine { repo.note("n1")?.dirty == true }, "pre-restore PUT reply must not mark n1 clean")
+            assertEquals(0L, onEngine { repo.lastSeq })
+
+            // Now deliver the empty since=0 snapshot from the restored server: n1 must still be resent over WS.
+            releaseSecondWsSnapshot.countDown()
+            assertTrue(wsPutReceived.await(10, TimeUnit.SECONDS), "restored server must receive resent n1")
+            waitFor("n1 acked on restored server", timeoutMs = 10_000) {
+                conn.status.value.isLive && repo.note("n1")?.dirty == false && repo.lastSeq == 6L
+            }
+        } finally {
+            releasePreRestorePut.countDown()
+            releaseSecondWsSnapshot.countDown()
+            stub.stop()
+        }
+    }
 }
 
 /** Loopback HTTP/WebSocket stub that can stall upgrades, snapshots, poll bodies, or puts. */
@@ -929,7 +1000,9 @@ private class StallingSyncStub(
     private val putStatusCode: Int = 200,
     private val putBody: String = """{"accepted":true}""",
     private val wsSnapshotPayload: String = """{"type":"snapshot","notes":[],"seq":1}""",
+    private val wsUpgradedOnAttempt: Int = 1,
     private val wsUpgraded: java.util.concurrent.CountDownLatch? = null,
+    private val holdWsSnapshotOnAttempt: Int = 1,
     private val holdWsSnapshot: java.util.concurrent.CountDownLatch? = null,
     private val wsPutReceived: java.util.concurrent.CountDownLatch? = null,
     private val holdWsAck: java.util.concurrent.CountDownLatch? = null,
@@ -1118,8 +1191,8 @@ private class StallingSyncStub(
                         return if ((b0 and 0x0f) == 0x1) String(data, Charsets.UTF_8) else ""
                     }
                     if (snapshotDelayMs > 0) Thread.sleep(snapshotDelayMs)
-                    wsUpgraded?.countDown()
-                    holdWsSnapshot?.await(10, TimeUnit.SECONDS)
+                    if (attempt == wsUpgradedOnAttempt) wsUpgraded?.countDown()
+                    if (attempt == holdWsSnapshotOnAttempt) holdWsSnapshot?.await(10, TimeUnit.SECONDS)
                     writeWsText(wsSnapshotPayload)
                     while (!stopped) {
                         val msg = readWsText() ?: break

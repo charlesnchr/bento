@@ -326,6 +326,9 @@ class SyncConnection(
                 val seq = obj.wireLong("seq") ?: 0
                 if (applySnapshotChecked(docs, seq, helloBaselineSeq)) {
                     log("${sync.collection}: server seq went backwards ($seq); resyncing from 0")
+                    pollFetchJob?.cancel(); pollFetchJob = null
+                    lastPoll = null
+                    resetInflight()
                     connect()
                     return
                 }
@@ -672,6 +675,8 @@ class SyncConnection(
                 var r = fetchSince(since)
                 if (status.value.state != SyncState.Polling) return@launch
                 if (r is Fetch.Ok && applySnapshotChecked(r.docs, r.seq, baseline)) {
+                    lastPoll = null
+                    resetInflight()
                     r = fetchSince(0) // resync from 0
                     if (status.value.state != SyncState.Polling) return@launch
                     if (r is Fetch.Ok) applySnapshotChecked(r.docs, r.seq, 0)
@@ -792,6 +797,7 @@ class SyncConnection(
         var fetched = fetchSince(sync.lastSeq)
         if (superseded()) return true
         if (fetched is Fetch.Ok && sync.applySnapshot(fetched.docs, fetched.seq)) {
+            resetInflight()
             // the server lost data (restored backup): everything it lacks is dirty again, fetch it all
             fetched = fetchSince(0)
             if (superseded()) return true

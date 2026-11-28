@@ -4,20 +4,60 @@ import Network
 import Testing
 @testable import Notes
 
-/// Loopback HTTP + WebSocket stub that drops the initial `snapshot` on the first N upgrades.
+/// Loopback HTTP + WebSocket stub that can drop snapshots, reject upgrades, hold puts, or simulate rollbacks.
 private final class NotesStallingSyncStub: @unchecked Sendable {
     private let queue = DispatchQueue(label: "test.notes-stalling-sync-stub")
     private let lock = NSLock()
     private let listener: NWListener
     private let stallSnapshots: Int
+    private let rejectWsProvider: (@Sendable () -> Bool)?
+    private let pollBody: String
+    private let putEntered: DispatchSemaphore?
+    private let holdPut: DispatchSemaphore?
+    private let putBody: String
+    private let wsSnapshotPayload: String
+    private let wsUpgradedOnAttempt: Int
+    private let wsUpgraded: DispatchSemaphore?
+    private let holdWsSnapshotOnAttempt: Int
+    private let holdWsSnapshot: DispatchSemaphore?
+    private let wsPutReceived: DispatchSemaphore?
+    private let wsAckPayload: String?
     private var connections: [NWConnection] = []
     private var _wsAttempts = 0
+    private var _pollFetches = 0
 
     private(set) var port: UInt16 = 0
     var wsAttempts: Int { lock.withLock { _wsAttempts } }
+    var pollFetches: Int { lock.withLock { _pollFetches } }
 
-    init(stallSnapshots: Int) throws {
+    init(
+        stallSnapshots: Int,
+        rejectWsProvider: (@Sendable () -> Bool)? = nil,
+        pollBody: String = #"{"notes":[],"seq":1}"#,
+        putEntered: DispatchSemaphore? = nil,
+        holdPut: DispatchSemaphore? = nil,
+        putBody: String = #"{"accepted":true}"#,
+        wsSnapshotPayload: String = #"{"type":"snapshot","notes":[],"seq":1}"#,
+        wsUpgradedOnAttempt: Int = 1,
+        wsUpgraded: DispatchSemaphore? = nil,
+        holdWsSnapshotOnAttempt: Int = 0,
+        holdWsSnapshot: DispatchSemaphore? = nil,
+        wsPutReceived: DispatchSemaphore? = nil,
+        wsAckPayload: String? = nil
+    ) throws {
         self.stallSnapshots = stallSnapshots
+        self.rejectWsProvider = rejectWsProvider
+        self.pollBody = pollBody
+        self.putEntered = putEntered
+        self.holdPut = holdPut
+        self.putBody = putBody
+        self.wsSnapshotPayload = wsSnapshotPayload
+        self.wsUpgradedOnAttempt = wsUpgradedOnAttempt
+        self.wsUpgraded = wsUpgraded
+        self.holdWsSnapshotOnAttempt = holdWsSnapshotOnAttempt
+        self.holdWsSnapshot = holdWsSnapshot
+        self.wsPutReceived = wsPutReceived
+        self.wsAckPayload = wsAckPayload
         let params = NWParameters.tcp
         params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
         listener = try NWListener(using: params)
@@ -86,6 +126,24 @@ private final class NotesStallingSyncStub: @unchecked Sendable {
             conn.send(content: Data(resp.utf8) + body, completion: .contentProcessed { _ in conn.cancel() })
             return
         }
+        if reqLine.hasPrefix("GET /v1/notes") {
+            lock.withLock { _pollFetches += 1 }
+            let body = Data(pollBody.utf8)
+            let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+            conn.send(content: Data(resp.utf8) + body, completion: .contentProcessed { _ in conn.cancel() })
+            return
+        }
+        if reqLine.hasPrefix("PUT /v1/notes/") {
+            putEntered?.signal()
+            let hold = holdPut
+            let replyBody = Data(putBody.utf8)
+            DispatchQueue.global().async {
+                _ = hold?.wait(timeout: .now() + 10)
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(replyBody.count)\r\nConnection: close\r\n\r\n"
+                conn.send(content: Data(resp.utf8) + replyBody, completion: .contentProcessed { _ in conn.cancel() })
+            }
+            return
+        }
         var wsKey: String?
         for line in lines.dropFirst() {
             if line.lowercased().hasPrefix("sec-websocket-key:") {
@@ -93,26 +151,87 @@ private final class NotesStallingSyncStub: @unchecked Sendable {
             }
         }
         guard let wsKey else { conn.cancel(); return }
+        if rejectWsProvider?() == true {
+            let body = Data("blocked".utf8)
+            let resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+            conn.send(content: Data(resp.utf8) + body, completion: .contentProcessed { _ in conn.cancel() })
+            return
+        }
         let digest = Insecure.SHA1.hash(data: Data((wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").utf8))
         let accept = Data(digest).base64EncodedString()
         let upgrade = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: \(accept)\r\n\r\n"
         let attempt = lock.withLock { _wsAttempts += 1; return _wsAttempts }
         conn.send(content: Data(upgrade.utf8), completion: .contentProcessed { [weak self] err in
             guard let self, err == nil else { conn.cancel(); return }
+            if attempt == self.wsUpgradedOnAttempt { self.wsUpgraded?.signal() }
             if attempt > self.stallSnapshots {
-                let payload = Data(#"{"type":"snapshot","notes":[],"seq":1}"#.utf8)
-                var frame = Data([0x81, UInt8(payload.count)])
-                frame.append(payload)
-                conn.send(content: frame, completion: .contentProcessed { _ in })
+                let sendSnap = { [weak self] in
+                    guard let self else { return }
+                    self.sendWsText(conn, self.wsSnapshotPayload)
+                }
+                if attempt == self.holdWsSnapshotOnAttempt, let sem = self.holdWsSnapshot {
+                    DispatchQueue.global().async {
+                        _ = sem.wait(timeout: .now() + 10)
+                        sendSnap()
+                    }
+                } else {
+                    sendSnap()
+                }
             }
-            self.drain(conn)
+            self.readWsFrames(conn, buffer: Data())
         })
     }
 
-    private func drain(_ conn: NWConnection) {
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [weak self] _, _, isComplete, err in
-            if isComplete || err != nil { conn.cancel(); return }
-            self?.drain(conn)
+    private func sendWsText(_ conn: NWConnection, _ text: String) {
+        let payload = Data(text.utf8)
+        var frame = Data([0x81])
+        if payload.count < 126 {
+            frame.append(UInt8(payload.count))
+        } else {
+            frame.append(126)
+            frame.append(UInt8((payload.count >> 8) & 0xff))
+            frame.append(UInt8(payload.count & 0xff))
+        }
+        frame.append(payload)
+        conn.send(content: frame, completion: .contentProcessed { _ in })
+    }
+
+    private func readWsFrames(_ conn: NWConnection, buffer: Data) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 16 * 1024) { [weak self] data, _, isComplete, err in
+            guard let self, err == nil else { conn.cancel(); return }
+            var buf = buffer
+            if let data { buf.append(data) }
+            while buf.count >= 2 {
+                let opcode = buf[0] & 0x0f
+                let masked = (buf[1] & 0x80) != 0
+                var len = Int(buf[1] & 0x7f)
+                var headerLen = 2
+                if len == 126 {
+                    guard buf.count >= 4 else { break }
+                    len = (Int(buf[2]) << 8) | Int(buf[3])
+                    headerLen = 4
+                } else if len == 127 {
+                    guard buf.count >= 10 else { break }
+                    len = 0
+                    for i in 2..<10 { len = (len << 8) | Int(buf[i]) }
+                    headerLen = 10
+                }
+                let maskLen = masked ? 4 : 0
+                let total = headerLen + maskLen + len
+                guard buf.count >= total else { break }
+                var payload = Data(buf[(headerLen + maskLen)..<total])
+                if masked {
+                    let mask = Array(buf[headerLen..<(headerLen + 4)])
+                    for i in 0..<payload.count { payload[i] ^= mask[i % 4] }
+                }
+                buf.removeFirst(total)
+                if opcode == 0x1, let text = String(data: payload, encoding: .utf8), text.contains("\"type\":\"put\"") {
+                    self.wsPutReceived?.signal()
+                    if let ack = self.wsAckPayload { self.sendWsText(conn, ack) }
+                }
+            }
+            if isComplete { conn.cancel(); return }
+            self.readWsFrames(conn, buffer: buf)
         }
     }
 }
@@ -286,5 +405,82 @@ private func makeNotesTokenFile() throws -> URL {
         engine2.cancelSent(id: "n1", version: 100)
         #expect(repo2.lastSeq == 3)
         #expect(!engine2.hasInflight)
+    }
+
+    @Test func confirmedServerRollbackInvalidatesPreRestoreRestPut() async throws {
+        final class Flag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = false
+            func get() -> Bool { lock.withLock { value } }
+            func set(_ v: Bool) { lock.withLock { value = v } }
+        }
+        let allowWs = Flag()
+        let putEntered = DispatchSemaphore(value: 0)
+        let releasePreRestorePut = DispatchSemaphore(value: 0)
+        let secondWsUpgraded = DispatchSemaphore(value: 0)
+        let releaseSecondWsSnapshot = DispatchSemaphore(value: 0)
+        let wsPutReceived = DispatchSemaphore(value: 0)
+        let stub = try NotesStallingSyncStub(
+            stallSnapshots: 0,
+            rejectWsProvider: { !allowWs.get() },
+            pollBody: #"{"notes":[],"seq":10}"#,
+            putEntered: putEntered,
+            holdPut: releasePreRestorePut,
+            putBody: #"{"accepted":true,"note":{"id":"n1","body":"local-edit","created_at":1,"updated_at":200,"deleted":false,"device":"MacA","seq":11}}"#,
+            wsSnapshotPayload: #"{"type":"snapshot","notes":[],"seq":5}"#,
+            wsUpgradedOnAttempt: 2,
+            wsUpgraded: secondWsUpgraded,
+            holdWsSnapshotOnAttempt: 2,
+            holdWsSnapshot: releaseSecondWsSnapshot,
+            wsPutReceived: wsPutReceived,
+            wsAckPayload: #"{"type":"ack","id":"n1","seq":6,"accepted":true}"#
+        )
+        let tokenURL = try makeNotesTokenFile()
+        let repo = MemoryRepo()
+        repo.save(remote("n1", "base", updated: 100, seq: 10))
+        repo.lastSeq = 10
+        let engine = SyncEngine(repo: repo)
+        let client = SyncClient(engine: engine)
+        defer {
+            releasePreRestorePut.signal()
+            releaseSecondWsSnapshot.signal()
+            client.stop()
+            stub.stop()
+            try? FileManager.default.removeItem(at: tokenURL)
+        }
+
+        client.configure(SyncSettings(enabled: true, server: "http://127.0.0.1:\(stub.port)", tokenFile: tokenURL.path))
+        let polling = await waitUntil(timeout: 15) {
+            client.status.state == .polling && stub.pollFetches >= 1 && client.status.lastSync != nil
+        }
+        #expect(polling)
+
+        var edited = repo.notes["n1"]!
+        edited.body = "local-edit"; edited.updatedAt = 200; edited.dirty = true
+        repo.save(edited)
+        client.localChange()
+        let gotPut = await Task.detached { putEntered.wait(timeout: .now() + 5) == .success }.value
+        #expect(gotPut)
+
+        // WebSocket attempt 1 reports a confirmed server rollback to seq 5 and reconnects for since=0 (attempt 2).
+        allowWs.set(true)
+        client.syncNow()
+        let gotSecondWs = await Task.detached { secondWsUpgraded.wait(timeout: .now() + 10) == .success }.value
+        #expect(gotSecondWs)
+
+        // Release the pre-restore REST PUT 200 reply before the since=0 snapshot arrives: it must be discarded.
+        releasePreRestorePut.signal()
+        try? await Task.sleep(for: .milliseconds(300))
+        #expect(repo.notes["n1"]?.dirty == true)
+        #expect(repo.lastSeq == 0)
+
+        // Deliver the empty since=0 snapshot from the restored server: n1 must still be resent over WS.
+        releaseSecondWsSnapshot.signal()
+        let resent = await Task.detached { wsPutReceived.wait(timeout: .now() + 10) == .success }.value
+        #expect(resent)
+        let synced = await waitUntil(timeout: 10) {
+            client.status.state == .connected && repo.notes["n1"]?.dirty == false && repo.lastSeq == 6
+        }
+        #expect(synced)
     }
 }
