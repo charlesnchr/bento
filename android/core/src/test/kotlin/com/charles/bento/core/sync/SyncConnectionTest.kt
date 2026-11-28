@@ -666,20 +666,142 @@ class SyncConnectionTest {
             stub.stop()
         }
     }
+
+    @Test
+    fun pollingSnapshotBehindConcurrentPutAckDoesNotTriggerReset() = runBlocking {
+        val secondPollHeaders = java.util.concurrent.CountDownLatch(1)
+        val releaseSecondPoll = java.util.concurrent.CountDownLatch(1)
+        val stub = StallingSyncStub(
+            stallSnapshots = 0,
+            rejectWs = true,
+            pollBody = """{"notes":[],"seq":10}""",
+            holdPollOnFetch = 2,
+            pollHeadersSent = secondPollHeaders,
+            holdPollBody = releaseSecondPoll,
+            putStatusCode = 200,
+            putBody = """{"accepted":true,"note":{"id":"n2","body":"saved","created_at":2,"updated_at":200,"deleted":false,"device":"A","seq":11}}""",
+        )
+        try {
+            val repo = com.charles.bento.core.notes.InMemoryNoteRepository()
+            repo.save(com.charles.bento.core.notes.Note(id = "n1", body = "existing", createdAt = 1, updatedAt = 100, seq = 10, dirty = false))
+            repo.lastSeq = 10L
+            val notesSync = com.charles.bento.core.notes.NotesCollectionSync(repo, "A")
+            val conn = SyncConnection(
+                notesSync, http, scope,
+                { SyncEndpoint("http://127.0.0.1:${stub.port}", token) },
+            ).also { connections += it }
+
+            onEngine { conn.start() }
+            waitFor("polling after initial poll", timeoutMs = 20_000) {
+                conn.status.value.state == SyncState.Polling && stub.pollFetches >= 1 && conn.status.value.lastSync != null
+            }
+
+            // Start a second poll at seq 10 whose body is held, then immediately send a REST PUT that acks seq 11.
+            onEngine { conn.syncNow() }
+            assertTrue(secondPollHeaders.await(5, TimeUnit.SECONDS), "expected second poll headers")
+            onEngine {
+                repo.save(com.charles.bento.core.notes.Note(id = "n2", body = "saved", createdAt = 2, updatedAt = 200, dirty = true))
+                conn.localChange()
+            }
+            waitFor("PUT ack advanced cursor to 11", timeoutMs = 10_000) {
+                repo.lastSeq == 11L && repo.note("n2")?.dirty == false
+            }
+
+            // Releasing the older seq-10 poll body must not treat 10 < 11 as a server backup restore.
+            releaseSecondPoll.countDown()
+            delay(400)
+            assertEquals(11L, onEngine { repo.lastSeq })
+            assertFalse(onEngine { repo.note("n1")?.dirty == true })
+            assertFalse(onEngine { repo.note("n2")?.dirty == true })
+            assertEquals(2, stub.pollFetches)
+        } finally {
+            releaseSecondPoll.countDown()
+            stub.stop()
+        }
+    }
+
+    @Test
+    fun lateRest409AfterRestartDoesNotClobberReplacementSocketInflight() = runBlocking {
+        val oldPutEntered = java.util.concurrent.CountDownLatch(1)
+        val releaseOld409 = java.util.concurrent.CountDownLatch(1)
+        val oldServer = StallingSyncStub(
+            stallSnapshots = 0,
+            pollBody = """{"notes":[],"seq":0}""",
+            putEntered = oldPutEntered,
+            holdPut = releaseOld409,
+            putStatusCode = 409,
+            putBody = """{"error":"conflict on old server"}""",
+        )
+        val newWsPutReceived = java.util.concurrent.CountDownLatch(1)
+        val releaseNewWsAck = java.util.concurrent.CountDownLatch(1)
+        val newServer = StallingSyncStub(
+            stallSnapshots = 0,
+            wsSnapshotPayload = """{"type":"snapshot","notes":[],"seq":0}""",
+            wsPutReceived = newWsPutReceived,
+            holdWsAck = releaseNewWsAck,
+            wsAckPayload = """{"type":"ack","id":"n1","seq":1,"accepted":true}""",
+        )
+        try {
+            val repo = com.charles.bento.core.notes.InMemoryNoteRepository()
+            repo.save(com.charles.bento.core.notes.Note(id = "n1", body = "v100", createdAt = 1, updatedAt = 100, dirty = true))
+            val engine = com.charles.bento.core.notes.SyncEngine(repo).also { it.device = "A" }
+            val notesSync = com.charles.bento.core.notes.NotesCollectionSync(engine)
+            var currentPort = oldServer.port
+            val conn = SyncConnection(
+                notesSync, http, scope,
+                { SyncEndpoint("http://127.0.0.1:$currentPort", token) },
+            ).also { connections += it }
+
+            val onceJob = scope.async { conn.syncOnce() }
+            assertTrue(oldPutEntered.await(5, TimeUnit.SECONDS), "expected old server REST PUT in flight")
+
+            // Re-pair to the new server while the old server's PUT is still pending.
+            currentPort = newServer.port
+            onEngine { conn.restart() }
+            assertTrue(newWsPutReceived.await(10, TimeUnit.SECONDS), "expected replacement WS to send n1 v100")
+
+            // Let the old server return 409 while the replacement socket still awaits its ack.
+            releaseOld409.countDown()
+            assertTrue(withTimeout(5_000) { onceJob.await() })
+            assertTrue(onEngine { engine.blockedNotes.isEmpty() }, "old 409 must not block the replacement write")
+            assertTrue(onEngine { engine.hasInflight }, "replacement socket write must remain in flight")
+
+            // Now let the new server acknowledge n1: it must clear dirty cleanly.
+            releaseNewWsAck.countDown()
+            waitFor("replacement WS ack cleared dirty", timeoutMs = 10_000) {
+                repo.note("n1")?.dirty == false && repo.lastSeq == 1L
+            }
+            assertTrue(onEngine { engine.blockedNotes.isEmpty() })
+            assertFalse(onEngine { engine.hasInflight })
+        } finally {
+            releaseOld409.countDown()
+            releaseNewWsAck.countDown()
+            oldServer.stop()
+            newServer.stop()
+        }
+    }
 }
 
-/** Loopback HTTP/WebSocket stub that can stall upgrades, snapshots, or poll bodies. */
+/** Loopback HTTP/WebSocket stub that can stall upgrades, snapshots, poll bodies, or puts. */
 private class StallingSyncStub(
     private val stallSnapshots: Int,
     private val stallUpgrade: Int = 0,
     private val snapshotDelayMs: Long = 0L,
     private val rejectWs: Boolean = false,
     private val holdPollBody: java.util.concurrent.CountDownLatch? = null,
+    private val holdPollOnFetch: Int = 1,
     private val pollHeadersSent: java.util.concurrent.CountDownLatch? = null,
     private val pollBody: String = """{"docs":[],"seq":1}""",
     private val pollChunks: Int = 1,
     private val pollChunkDelayMs: Long = 0L,
+    private val putEntered: java.util.concurrent.CountDownLatch? = null,
+    private val holdPut: java.util.concurrent.CountDownLatch? = null,
+    private val putStatusCode: Int = 200,
+    private val putBody: String = """{"accepted":true}""",
     private val wsSnapshotPayload: String = """{"type":"snapshot","notes":[],"seq":1}""",
+    private val wsPutReceived: java.util.concurrent.CountDownLatch? = null,
+    private val holdWsAck: java.util.concurrent.CountDownLatch? = null,
+    private val wsAckPayload: String? = null,
 ) {
     private val server = ServerSocket(0)
     val port: Int = server.localPort
@@ -703,14 +825,41 @@ private class StallingSyncStub(
 
     private fun handle(s: java.net.Socket) {
         try {
-            val reader = s.getInputStream().bufferedReader()
-            val reqLine = reader.readLine() ?: return
+            val rawIn = s.getInputStream()
+            fun readHeaderLine(): String? {
+                val buf = java.io.ByteArrayOutputStream()
+                var prev = -1
+                while (true) {
+                    val b = rawIn.read()
+                    if (b == -1) return if (buf.size() == 0) null else buf.toString(Charsets.UTF_8)
+                    if (b == '\n'.code) {
+                        val bytes = buf.toByteArray()
+                        val end = if (bytes.isNotEmpty() && bytes.last() == '\r'.code.toByte()) bytes.size - 1 else bytes.size
+                        return String(bytes, 0, end, Charsets.UTF_8)
+                    }
+                    buf.write(b)
+                    prev = b
+                }
+            }
+            val reqLine = readHeaderLine() ?: return
             var wsKey: String? = null
+            var contentLength = 0
             while (true) {
-                val line = reader.readLine() ?: break
+                val line = readHeaderLine() ?: break
                 if (line.isEmpty()) break
                 if (line.startsWith("Sec-WebSocket-Key:", ignoreCase = true)) {
                     wsKey = line.substringAfter(':').trim()
+                } else if (line.startsWith("Content-Length:", ignoreCase = true)) {
+                    contentLength = line.substringAfter(':').trim().toIntOrNull() ?: 0
+                }
+            }
+            if (contentLength > 0) {
+                var remaining = contentLength
+                val sink = ByteArray(1024)
+                while (remaining > 0) {
+                    val n = rawIn.read(sink, 0, minOf(sink.size, remaining))
+                    if (n <= 0) break
+                    remaining -= n
                 }
             }
             val out = s.getOutputStream()
@@ -722,14 +871,26 @@ private class StallingSyncStub(
                 s.close()
                 return
             }
+            if (reqLine.startsWith("PUT /v1/")) {
+                putEntered?.countDown()
+                holdPut?.await(10, TimeUnit.SECONDS)
+                val body = putBody.toByteArray()
+                out.write(("HTTP/1.1 $putStatusCode OK\r\nContent-Type: application/json\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n").toByteArray())
+                out.write(body)
+                out.flush()
+                s.close()
+                return
+            }
             if (reqLine.startsWith("GET /v1/c/") || reqLine.startsWith("GET /v1/notes")) {
-                synchronized(this) { pollFetches++ }
+                val fetchNum = synchronized(this) { ++pollFetches }
                 val body = pollBody.toByteArray()
                 // Send headers immediately, then hold or drip the body stream.
                 out.write(("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n").toByteArray())
                 out.flush()
-                pollHeadersSent?.countDown()
-                holdPollBody?.await(10, TimeUnit.SECONDS)
+                if (fetchNum == holdPollOnFetch) {
+                    pollHeadersSent?.countDown()
+                    holdPollBody?.await(10, TimeUnit.SECONDS)
+                }
                 if (pollChunks <= 1 || pollChunkDelayMs <= 0L) {
                     out.write(body)
                     out.flush()
@@ -765,7 +926,7 @@ private class StallingSyncStub(
                 if (shouldStallUpgrade) {
                     // Withhold the HTTP 101 response and wait for the client to drop the TCP socket.
                     runCatching {
-                        while (!stopped && s.getInputStream().read() != -1) { /* wait */ }
+                        while (!stopped && rawIn.read() != -1) { /* wait */ }
                     }
                     if (!stopped) firstStalledSawEof = true
                     return
@@ -778,19 +939,62 @@ private class StallingSyncStub(
                 val attempt = synchronized(this) { ++wsAttempts }
                 if (attempt <= stallSnapshots) {
                     // Stay open without sending a snapshot until closed or stopped.
-                    while (!stopped && s.getInputStream().read() != -1) { /* drain */ }
+                    while (!stopped && rawIn.read() != -1) { /* drain */ }
                 } else {
-                    if (snapshotDelayMs > 0) Thread.sleep(snapshotDelayMs)
-                    val payload = wsSnapshotPayload.toByteArray()
-                    val header = if (payload.size < 126) {
-                        byteArrayOf(0x81.toByte(), payload.size.toByte())
-                    } else {
-                        byteArrayOf(0x81.toByte(), 126, (payload.size shr 8).toByte(), (payload.size and 0xff).toByte())
+                    fun writeWsText(text: String) {
+                        val payload = text.toByteArray()
+                        val header = if (payload.size < 126) {
+                            byteArrayOf(0x81.toByte(), payload.size.toByte())
+                        } else {
+                            byteArrayOf(0x81.toByte(), 126, (payload.size shr 8).toByte(), (payload.size and 0xff).toByte())
+                        }
+                        out.write(header)
+                        out.write(payload)
+                        out.flush()
                     }
-                    out.write(header)
-                    out.write(payload)
-                    out.flush()
-                    while (!stopped && s.getInputStream().read() != -1) { /* keep alive */ }
+                    fun readWsText(): String? {
+                        val b0 = rawIn.read()
+                        if (b0 == -1) return null
+                        val b1 = rawIn.read()
+                        if (b1 == -1) return null
+                        val masked = (b1 and 0x80) != 0
+                        var len = b1 and 0x7f
+                        if (len == 126) {
+                            val hi = rawIn.read(); val lo = rawIn.read()
+                            if (hi == -1 || lo == -1) return null
+                            len = (hi shl 8) or lo
+                        } else if (len == 127) {
+                            var v = 0L
+                            repeat(8) {
+                                val x = rawIn.read()
+                                if (x == -1) return null
+                                v = (v shl 8) or x.toLong()
+                            }
+                            len = v.toInt()
+                        }
+                        val mask = if (masked) ByteArray(4) { rawIn.read().also { if (it == -1) return null }.toByte() } else null
+                        val data = ByteArray(len)
+                        var off = 0
+                        while (off < len) {
+                            val n = rawIn.read(data, off, len - off)
+                            if (n <= 0) return null
+                            off += n
+                        }
+                        if (mask != null) {
+                            for (i in 0 until len) data[i] = (data[i].toInt() xor mask[i % 4].toInt()).toByte()
+                        }
+                        return if ((b0 and 0x0f) == 0x1) String(data, Charsets.UTF_8) else ""
+                    }
+                    if (snapshotDelayMs > 0) Thread.sleep(snapshotDelayMs)
+                    writeWsText(wsSnapshotPayload)
+                    while (!stopped) {
+                        val msg = readWsText() ?: break
+                        if (msg.contains("\"type\":\"put\"") && wsAckPayload != null) {
+                            wsPutReceived?.countDown()
+                            holdWsAck?.await(10, TimeUnit.SECONDS)
+                            writeWsText(wsAckPayload)
+                        }
+                    }
                 }
             }
         } catch (_: Exception) {

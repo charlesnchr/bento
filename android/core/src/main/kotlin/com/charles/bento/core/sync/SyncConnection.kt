@@ -114,6 +114,8 @@ class SyncConnection(
     /** Versions sent over the current WebSocket, per doc id, so WS acks/errors never consume a pending REST write. */
     private val wsInflight = mutableMapOf<String, ArrayDeque<Long>>()
     private var generation = 0
+    /** Incremented whenever [sync.reset] clears in-flight writes, invalidating late REST PUT replies. */
+    private var restEpoch = 0
     private var running = false
     private var token: String? = null
     private var base: HttpUrl? = null
@@ -162,8 +164,13 @@ class SyncConnection(
         helloTimeouts = 0
         wsInflight.clear()
         collectionsOK = false
-        sync.reset()
+        resetInflight()
         if (endpoint() == null) setState(SyncState.Disabled)
+    }
+
+    private fun resetInflight() {
+        restEpoch++
+        sync.reset()
     }
 
     /**
@@ -233,7 +240,7 @@ class SyncConnection(
             ws = null
             if (helloDone) old.close(1001, null) else old.cancel()
             wsInflight.clear()
-            if (!preserveRestInflight) sync.reset()
+            if (!preserveRestInflight) resetInflight()
         }
         helloDone = false
         generation++
@@ -246,12 +253,14 @@ class SyncConnection(
             scheduleRetry(maxDelay = 60.0, reason = "no token")
             return
         }
+        val prevBase = base
         base = baseUrl(e.server)
         val b = base
         if (b == null) {
             setState(SyncState.Offline, reason = "bad server URL")
             return
         }
+        if (prevBase != null && b != prevBase) resetInflight()
         if (sync.needsCollections && !collectionsOK) { verifyCollections(gen); return }
         val url = b.newBuilder().addPathSegments("v1/sync").build().toString()
             .replaceFirst("https://", "wss://").replaceFirst("http://", "ws://")
@@ -399,7 +408,7 @@ class SyncConnection(
         ws = null
         helloDone = false
         wsInflight.clear()
-        if (!preserveRestInflight) sync.reset()
+        if (!preserveRestInflight) resetInflight()
         collectionsOK = false // the server may have been replaced (e.g. rolled back): check again
         _status.update { it.copy(lastError = error) }
         val gen = generation
@@ -469,7 +478,7 @@ class SyncConnection(
         helloDone = false
         helloTimeouts = 0
         wsInflight.clear()
-        if (!preserveRestInflight) sync.reset()
+        if (!preserveRestInflight) resetInflight()
         // The token may have been replaced (re-paired): retry quickly if it changed.
         val fresh = endpoint()?.token?.trim()?.takeIf { it.isNotEmpty() }
         if (fresh != null && fresh != token) {
@@ -644,13 +653,23 @@ class SyncConnection(
         if (status.value.state != SyncState.Polling || pollFetchJob?.isActive == true) return
         pollFetchJob = scope.launch {
             val self = coroutineContext[Job]
+            fun applyPoll(ok: Fetch.Ok, since: Long): Boolean {
+                // A concurrent REST PUT ack may advance lastSeq past this older poll's seq while
+                // its body is being read; apply its docs without mistaking that for a server reset.
+                if (ok.seq < sync.lastSeq && ok.seq >= since) {
+                    ok.docs.sortedBy { it.wireLong("seq") ?: 0L }.forEach { sync.applyRemote(it, ordered = false) }
+                    return false
+                }
+                return sync.applySnapshot(ok.docs, ok.seq)
+            }
             try {
-                var r = fetchSince(sync.lastSeq)
+                val since = sync.lastSeq
+                var r = fetchSince(since)
                 if (status.value.state != SyncState.Polling) return@launch
-                if (r is Fetch.Ok && sync.applySnapshot(r.docs, r.seq)) {
+                if (r is Fetch.Ok && applyPoll(r, since)) {
                     r = fetchSince(0) // resync from 0
                     if (status.value.state != SyncState.Polling) return@launch
-                    if (r is Fetch.Ok) sync.applySnapshot(r.docs, r.seq)
+                    if (r is Fetch.Ok) applyPoll(r, 0)
                 }
                 when (r) {
                     is Fetch.Ok -> {
@@ -703,10 +722,12 @@ class SyncConnection(
     /** One REST put, handled like a WebSocket ack. False when it didn't get an answer. */
     private suspend fun restPutNow(d: Outgoing): Boolean {
         val url = putUrl(d.id) ?: return false
+        val epoch = restEpoch
         sync.markSent(d)
         val req = authed(url).put(d.doc.toString().toRequestBody(JSON_TYPE)).build()
         try {
             val r = http.newCall(req).awaitBody()
+            if (epoch != restEpoch) return false
             val obj = runCatching { json.parseToJsonElement(r.body) as? JsonObject }.getOrNull()
             if (r.code == 413 || r.code == 400 || r.code == 409) {
                 sync.putFailed(d.id, d.updatedAt)
@@ -730,15 +751,18 @@ class SyncConnection(
             flushIfLive()
             return true
         } catch (e: IOException) {
+            if (epoch != restEpoch) return false
             sync.cancelSent(d.id, d.updatedAt)
             _status.update { it.copy(lastError = e.message) }
             updatePending()
             flushIfLive()
             return false
         } catch (e: CancellationException) {
-            sync.cancelSent(d.id, d.updatedAt) // stopped mid-put (background work cancelled): it goes out again next time
-            updatePending()
-            flushIfLive()
+            if (epoch == restEpoch) {
+                sync.cancelSent(d.id, d.updatedAt) // stopped mid-put (background work cancelled): it goes out again next time
+                updatePending()
+                flushIfLive()
+            }
             throw e
         }
     }
