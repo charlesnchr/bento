@@ -24,6 +24,12 @@ interface CollectionSync {
      */
     val lastSeq: Long
 
+    /**
+     * Highest server seq observed by the engine. Matches [lastSeq] except for notes when a
+     * deferred remote version holds the fetch cursor behind `seenSeq`.
+     */
+    val highWaterSeq: Long get() = lastSeq
+
     /** This device's name, carried by puts. */
     var device: String
 

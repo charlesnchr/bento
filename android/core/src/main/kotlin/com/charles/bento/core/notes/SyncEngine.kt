@@ -183,6 +183,8 @@ class SyncEngine(val repo: NoteRepository) {
     private val deferred = HashMap<String, Note>()
     /** The highest seq applied (`repo.lastSeq` is held below deferred versions). */
     private var seenSeq: Long? = null
+    /** Highest server seq observed (the threshold [applySnapshot] compares against for rollback). */
+    val highWaterSeq: Long get() = seenSeq ?: repo.lastSeq
     /**
      * Notes whose put was in flight when the connection dropped: it may still reach the
      * server, so they wait like an in-flight put until the resent version's ack.
@@ -436,7 +438,7 @@ class SyncEngine(val repo: NoteRepository) {
      * backwards (backup restore) and a full resync is needed.
      */
     fun applySnapshot(notes: List<Note>, seq: Long): Boolean {
-        if (seq < (seenSeq ?: repo.lastSeq)) {
+        if (seq < highWaterSeq) {
             // Server restored from a backup: everything we have that it lost must be resent.
             onServerReset?.invoke()
             for (n in repo.allNotes(includeTombstones = true)) {

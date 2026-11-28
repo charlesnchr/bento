@@ -23,6 +23,7 @@ class NotesCollectionSync(val engine: SyncEngine) : CollectionSync {
     override val needsCollections: Boolean = false
 
     override val lastSeq: Long get() = engine.repo.lastSeq
+    override val highWaterSeq: Long get() = engine.highWaterSeq
 
     override var device: String
         get() = engine.device

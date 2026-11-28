@@ -111,6 +111,8 @@ class SyncConnection(
 
     private var ws: WebSocket? = null
     private var helloDone = false
+    /** Engine high-water seq when the current WebSocket sent `hello`, to separate concurrent PUT acks from server resets. */
+    private var helloBaselineSeq = 0L
     /** Versions sent over the current WebSocket, per doc id, so WS acks/errors never consume a pending REST write. */
     private val wsInflight = mutableMapOf<String, ArrayDeque<Long>>()
     private var generation = 0
@@ -271,6 +273,7 @@ class SyncConnection(
             .build()
         val socket = http.newWebSocket(req, Listener(gen))
         ws = socket
+        helloBaselineSeq = sync.highWaterSeq
         val hello = buildJsonObject {
             put("type", "hello")
             put("since", sync.lastSeq)
@@ -321,7 +324,7 @@ class SyncConnection(
                 wsInflight.clear()
                 val docs = (obj["notes"] as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }
                 val seq = obj.wireLong("seq") ?: 0
-                if (sync.applySnapshot(docs, seq)) {
+                if (applySnapshotChecked(docs, seq, helloBaselineSeq)) {
                     log("${sync.collection}: server seq went backwards ($seq); resyncing from 0")
                     connect()
                     return
@@ -649,27 +652,29 @@ class SyncConnection(
         .header("Authorization", "Bearer ${token.orEmpty()}")
         .header("User-Agent", userAgent)
 
+    private fun applySnapshotChecked(docs: List<JsonObject>, seq: Long, baselineSeq: Long): Boolean {
+        // A concurrent REST PUT ack may advance highWaterSeq past this older snapshot's seq while
+        // it was in flight; apply its docs without mistaking that for a server backup restore.
+        if (seq < sync.highWaterSeq && seq >= baselineSeq) {
+            docs.sortedBy { it.wireLong("seq") ?: 0L }.forEach { sync.applyRemote(it, ordered = false) }
+            return false
+        }
+        return sync.applySnapshot(docs, seq)
+    }
+
     private fun poll() {
         if (status.value.state != SyncState.Polling || pollFetchJob?.isActive == true) return
         pollFetchJob = scope.launch {
             val self = coroutineContext[Job]
-            fun applyPoll(ok: Fetch.Ok, since: Long): Boolean {
-                // A concurrent REST PUT ack may advance lastSeq past this older poll's seq while
-                // its body is being read; apply its docs without mistaking that for a server reset.
-                if (ok.seq < sync.lastSeq && ok.seq >= since) {
-                    ok.docs.sortedBy { it.wireLong("seq") ?: 0L }.forEach { sync.applyRemote(it, ordered = false) }
-                    return false
-                }
-                return sync.applySnapshot(ok.docs, ok.seq)
-            }
             try {
                 val since = sync.lastSeq
+                val baseline = sync.highWaterSeq
                 var r = fetchSince(since)
                 if (status.value.state != SyncState.Polling) return@launch
-                if (r is Fetch.Ok && applyPoll(r, since)) {
+                if (r is Fetch.Ok && applySnapshotChecked(r.docs, r.seq, baseline)) {
                     r = fetchSince(0) // resync from 0
                     if (status.value.state != SyncState.Polling) return@launch
-                    if (r is Fetch.Ok) applyPoll(r, 0)
+                    if (r is Fetch.Ok) applySnapshotChecked(r.docs, r.seq, 0)
                 }
                 when (r) {
                     is Fetch.Ok -> {

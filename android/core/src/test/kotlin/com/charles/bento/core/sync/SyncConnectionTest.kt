@@ -780,6 +780,135 @@ class SyncConnectionTest {
             newServer.stop()
         }
     }
+
+    @Test
+    fun deferredNoteAndConcurrentPutAckDoNotResetOnDelayedPollOrWsSnapshot() = runBlocking {
+        // Part 1: delayed REST poll with a deferred edit holding lastSeq=10 while seenSeq advances 11 -> 12.
+        val secondPollHeaders = java.util.concurrent.CountDownLatch(1)
+        val releaseSecondPoll = java.util.concurrent.CountDownLatch(1)
+        val pollStub = StallingSyncStub(
+            stallSnapshots = 0,
+            rejectWs = true,
+            pollBody = """{"notes":[],"seq":11}""",
+            holdPollOnFetch = 2,
+            pollHeadersSent = secondPollHeaders,
+            holdPollBody = releaseSecondPoll,
+            putStatusCode = 200,
+            putBody = """{"accepted":true,"note":{"id":"n2","body":"saved","created_at":2,"updated_at":200,"deleted":false,"device":"A","seq":12}}""",
+        )
+        // Part 2: delayed WS snapshot at seq 11 arriving after a REST PUT ack advanced seenSeq to 12.
+        val allowWs = java.util.concurrent.atomic.AtomicBoolean(false)
+        val wsHandshakeDone = java.util.concurrent.CountDownLatch(1)
+        val releaseWsSnapshot = java.util.concurrent.CountDownLatch(1)
+        val wsStub = StallingSyncStub(
+            stallSnapshots = 0,
+            rejectWsProvider = { !allowWs.get() },
+            pollBody = """{"notes":[],"seq":11}""",
+            putStatusCode = 200,
+            putBody = """{"accepted":true,"note":{"id":"n2","body":"saved","created_at":2,"updated_at":200,"deleted":false,"device":"A","seq":12}}""",
+            wsSnapshotPayload = """{"type":"snapshot","notes":[],"seq":11}""",
+            wsUpgraded = wsHandshakeDone,
+            holdWsSnapshot = releaseWsSnapshot,
+        )
+        try {
+            fun initRepo(): Triple<com.charles.bento.core.notes.InMemoryNoteRepository, com.charles.bento.core.notes.SyncEngine, com.charles.bento.core.notes.NotesCollectionSync> {
+                val repo = com.charles.bento.core.notes.InMemoryNoteRepository()
+                val base = com.charles.bento.core.notes.Note(
+                    id = "n1", body = "base", createdAt = 1, updatedAt = 50, seq = 10, device = "B",
+                    remoteOrigin = "other",
+                    remoteHeads = mapOf("other" to com.charles.bento.core.notes.SyncHead(50, com.charles.bento.core.notes.NoteText.hash("base"))),
+                )
+                val engine = com.charles.bento.core.notes.SyncEngine(repo).also { it.device = "A" }
+                engine.applyRemote(base)
+                return Triple(repo, engine, com.charles.bento.core.notes.NotesCollectionSync(engine))
+            }
+
+            fun deferRemote11(repo: com.charles.bento.core.notes.InMemoryNoteRepository, engine: com.charles.bento.core.notes.SyncEngine) {
+                // Put n1 in flight, then defer a remote n1 at seq 11 so lastSeq stays 10 while highWaterSeq is 11.
+                val local1 = repo.note("n1")!!.copy(body = "local", updatedAt = 100, dirty = true)
+                repo.save(local1)
+                engine.markSent(local1)
+                engine.applyRemote(
+                    com.charles.bento.core.notes.Note(
+                        id = "n1", body = "remote11", createdAt = 1, updatedAt = 150, seq = 11, device = "B",
+                        remoteOrigin = "other",
+                        remoteHeads = mapOf("other" to com.charles.bento.core.notes.SyncHead(150, com.charles.bento.core.notes.NoteText.hash("remote11"))),
+                    ),
+                )
+            }
+
+            // Part 1: REST poll
+            val (repo1, engine1, sync1) = onEngine { initRepo() }
+            val conn1 = SyncConnection(
+                sync1, http, scope,
+                { SyncEndpoint("http://127.0.0.1:${pollStub.port}", token) },
+            ).also { connections += it }
+            onEngine { conn1.start() }
+            waitFor("part 1 polling", timeoutMs = 20_000) {
+                conn1.status.value.state == SyncState.Polling && pollStub.pollFetches >= 1 && conn1.status.value.lastSync != null
+            }
+            onEngine {
+                repo1.lastSeq = 10L
+                deferRemote11(repo1, engine1)
+            }
+            assertEquals(10L, onEngine { repo1.lastSeq })
+            assertEquals(11L, onEngine { engine1.highWaterSeq })
+            onEngine { conn1.syncNow() }
+            assertTrue(secondPollHeaders.await(5, TimeUnit.SECONDS), "expected second poll headers")
+            onEngine {
+                repo1.save(com.charles.bento.core.notes.Note(id = "n2", body = "saved", createdAt = 2, updatedAt = 200, dirty = true))
+                conn1.localChange()
+            }
+            waitFor("part 1 PUT ack advanced seenSeq to 12", timeoutMs = 10_000) {
+                engine1.highWaterSeq == 12L && repo1.note("n2")?.dirty == false
+            }
+            releaseSecondPoll.countDown()
+            delay(400)
+            assertEquals(10L, onEngine { repo1.lastSeq })
+            assertEquals(12L, onEngine { engine1.highWaterSeq })
+            assertFalse(onEngine { repo1.note("n2")?.dirty == true })
+            assertEquals(2, pollStub.pollFetches)
+
+            // Part 2: WS snapshot
+            val (repo2, engine2, sync2) = onEngine { initRepo() }
+            val conn2 = SyncConnection(
+                sync2, http, scope,
+                { SyncEndpoint("http://127.0.0.1:${wsStub.port}", token) },
+            ).also { connections += it }
+            onEngine { conn2.start() }
+            waitFor("part 2 polling", timeoutMs = 20_000) {
+                conn2.status.value.state == SyncState.Polling && wsStub.pollFetches >= 1 && conn2.status.value.lastSync != null
+            }
+            onEngine {
+                repo2.lastSeq = 10L
+                deferRemote11(repo2, engine2)
+            }
+            assertEquals(10L, onEngine { repo2.lastSeq })
+            assertEquals(11L, onEngine { engine2.highWaterSeq })
+            // Start WS upgrade (hello baseline = 11), hold WS snapshot at seq 11 while REST PUT acks seq 12.
+            allowWs.set(true)
+            onEngine { conn2.syncNow() }
+            assertTrue(wsHandshakeDone.await(5, TimeUnit.SECONDS), "expected WS upgrade")
+            onEngine {
+                repo2.save(com.charles.bento.core.notes.Note(id = "n2", body = "saved", createdAt = 2, updatedAt = 200, dirty = true))
+                conn2.localChange()
+            }
+            waitFor("part 2 PUT ack advanced seenSeq to 12", timeoutMs = 10_000) {
+                engine2.highWaterSeq == 12L && repo2.note("n2")?.dirty == false
+            }
+            releaseWsSnapshot.countDown()
+            waitFor("part 2 WS connected without reset", timeoutMs = 10_000) { conn2.status.value.isLive }
+            assertEquals(10L, onEngine { repo2.lastSeq })
+            assertEquals(12L, onEngine { engine2.highWaterSeq })
+            assertFalse(onEngine { repo2.note("n2")?.dirty == true })
+            assertEquals(1, wsStub.wsAttempts)
+        } finally {
+            releaseSecondPoll.countDown()
+            releaseWsSnapshot.countDown()
+            pollStub.stop()
+            wsStub.stop()
+        }
+    }
 }
 
 /** Loopback HTTP/WebSocket stub that can stall upgrades, snapshots, poll bodies, or puts. */
@@ -788,6 +917,7 @@ private class StallingSyncStub(
     private val stallUpgrade: Int = 0,
     private val snapshotDelayMs: Long = 0L,
     private val rejectWs: Boolean = false,
+    private val rejectWsProvider: (() -> Boolean)? = null,
     private val holdPollBody: java.util.concurrent.CountDownLatch? = null,
     private val holdPollOnFetch: Int = 1,
     private val pollHeadersSent: java.util.concurrent.CountDownLatch? = null,
@@ -799,6 +929,8 @@ private class StallingSyncStub(
     private val putStatusCode: Int = 200,
     private val putBody: String = """{"accepted":true}""",
     private val wsSnapshotPayload: String = """{"type":"snapshot","notes":[],"seq":1}""",
+    private val wsUpgraded: java.util.concurrent.CountDownLatch? = null,
+    private val holdWsSnapshot: java.util.concurrent.CountDownLatch? = null,
     private val wsPutReceived: java.util.concurrent.CountDownLatch? = null,
     private val holdWsAck: java.util.concurrent.CountDownLatch? = null,
     private val wsAckPayload: String? = null,
@@ -909,7 +1041,7 @@ private class StallingSyncStub(
                 return
             }
             if (wsKey != null) {
-                if (rejectWs) {
+                if (rejectWsProvider?.invoke() ?: rejectWs) {
                     val body = "blocked".toByteArray()
                     out.write(("HTTP/1.1 403 Forbidden\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n").toByteArray())
                     out.write(body)
@@ -986,6 +1118,8 @@ private class StallingSyncStub(
                         return if ((b0 and 0x0f) == 0x1) String(data, Charsets.UTF_8) else ""
                     }
                     if (snapshotDelayMs > 0) Thread.sleep(snapshotDelayMs)
+                    wsUpgraded?.countDown()
+                    holdWsSnapshot?.await(10, TimeUnit.SECONDS)
                     writeWsText(wsSnapshotPayload)
                     while (!stopped) {
                         val msg = readWsText() ?: break
