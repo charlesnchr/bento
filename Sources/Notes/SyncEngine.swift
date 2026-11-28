@@ -524,7 +524,8 @@ final class SyncEngine {
     /// One put failed transiently (e.g. REST timeout/503): drop only its in-flight entry so it can be resent.
     func cancelSent(id: String, version: Int64) {
         guard popInflight(id, version: version) != nil else { return }
-        if repo.note(id)?.dirty == true {
+        let retryable = repo.note(id).map { $0.dirty && failed[id] != $0.updatedAt } ?? false
+        if retryable {
             uncertain.insert(id)
         } else if inflight[id] == nil {
             uncertain.remove(id)

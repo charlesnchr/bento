@@ -491,27 +491,56 @@ class SyncConnectionTest {
     }
 
     @Test
-    fun notesCancelSentDrainsDeferredUpdateWhenNoteIsAlreadyClean() {
-        val repo = com.charles.bento.core.notes.InMemoryNoteRepository()
-        val engine = com.charles.bento.core.notes.SyncEngine(repo).also { it.device = "A" }
-        val v100 = com.charles.bento.core.notes.Note(id = "n1", body = "v100", createdAt = 100, updatedAt = 100, dirty = true)
-        repo.save(v100)
-        engine.markSent(v100) // REST v100
-        val v200 = v100.copy(body = "v200", updatedAt = 200, dirty = true)
-        repo.save(v200)
-        engine.markSent(v200) // WS v200
-        engine.ack(id = "n1", seq = 2, accepted = true, version = 200)
+    fun notesCancelSentDrainsDeferredUpdateWhenNoteIsCleanOrBlocked() {
+        val base = com.charles.bento.core.notes.Note(
+            id = "n1", body = "base", createdAt = 50, updatedAt = 50, seq = 1, device = "B",
+            remoteOrigin = "other-install",
+            remoteHeads = mapOf("other-install" to com.charles.bento.core.notes.SyncHead(at = 50, hash = com.charles.bento.core.notes.NoteText.hash("base"))),
+        )
         val r300 = com.charles.bento.core.notes.Note(
-            id = "n1", body = "v300", createdAt = 100, updatedAt = 300, seq = 3, device = "B",
+            id = "n1", body = "v300", createdAt = 50, updatedAt = 300, seq = 3, device = "B",
             remoteOrigin = "other-install",
             remoteHeads = mapOf("other-install" to com.charles.bento.core.notes.SyncHead(at = 300, hash = com.charles.bento.core.notes.NoteText.hash("v300"))),
         )
-        engine.applyRemote(r300) // deferred behind REST v100
+
+        // Case 1: clean note after WS acked v200 while REST v100 was still in flight.
+        val repo = com.charles.bento.core.notes.InMemoryNoteRepository()
+        val engine = com.charles.bento.core.notes.SyncEngine(repo).also { it.device = "A" }
+        engine.applyRemote(base)
+        val v100 = repo.note("n1")!!.copy(body = "v100", updatedAt = 100, dirty = true)
+        repo.save(v100)
+        engine.markSent(v100) // REST v100
+        val v200 = repo.note("n1")!!.copy(body = "v200", updatedAt = 200, dirty = true)
+        repo.save(v200)
+        engine.markSent(v200) // WS v200
+        engine.ack(id = "n1", seq = 2, accepted = true, version = 200)
+        engine.applyRemote(r300) // must defer behind REST v100
+        assertEquals("v200", repo.note("n1")?.body)
+        assertTrue(repo.lastSeq < 3L)
+
         engine.cancelSent("n1", 100)
         assertEquals("v300", repo.note("n1")?.body)
         assertEquals(3L, repo.note("n1")?.seq)
         assertEquals(3L, repo.lastSeq)
         assertFalse(engine.hasInflight)
+
+        // Case 2: blocked dirty note v200 while REST v100 fails.
+        val repo2 = com.charles.bento.core.notes.InMemoryNoteRepository()
+        val engine2 = com.charles.bento.core.notes.SyncEngine(repo2).also { it.device = "A" }
+        engine2.applyRemote(base)
+        val b100 = repo2.note("n1")!!.copy(body = "v100", updatedAt = 100, dirty = true)
+        repo2.save(b100)
+        engine2.markSent(b100)
+        val b200 = repo2.note("n1")!!.copy(body = "v200-oversized", updatedAt = 200, dirty = true)
+        repo2.save(b200)
+        engine2.markUnsendable(b200)
+        engine2.applyRemote(r300) // must defer behind REST v100
+        assertEquals("v200-oversized", repo2.note("n1")?.body)
+        assertTrue(repo2.lastSeq < 3L)
+
+        engine2.cancelSent("n1", 100)
+        assertEquals(3L, repo2.lastSeq)
+        assertFalse(engine2.hasInflight)
     }
 
     @Test

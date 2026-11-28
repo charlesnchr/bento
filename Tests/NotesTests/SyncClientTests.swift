@@ -229,25 +229,62 @@ private func makeNotesTokenFile() throws -> URL {
         #expect(!engine.hasInflight)
     }
 
-    @Test func cancelSentDrainsDeferredUpdateWhenNoteIsAlreadyClean() {
+    @Test func cancelSentDrainsDeferredUpdateWhenNoteIsCleanOrBlocked() {
+        // Case 1: clean note after WS acked v200 while REST v100 was still in flight.
         let repo = MemoryRepo()
-        repo.save(local("n1", "v100", updated: 100, dirty: true))
         let engine = SyncEngine(repo: repo)
         engine.device = "MacA"
-        engine.markSent(repo.notes["n1"]!) // REST PUT v100 in flight
-        repo.save(local("n1", "v200", updated: 200, dirty: true))
-        engine.markSent(repo.notes["n1"]!) // WS PUT v200
+        var base = remote("n1", "base", updated: 50, seq: 1)
+        base.device = "MacB"
+        base.remoteOrigin = "other-install"
+        base.remoteHeads = ["other-install": SyncHead(at: 50, hash: NoteText.hash("base"))]
+        engine.applyRemote(base)
+
+        var v100 = repo.notes["n1"]!
+        v100.body = "v100"; v100.updatedAt = 100; v100.dirty = true
+        repo.save(v100)
+        engine.markSent(v100) // REST PUT v100 in flight
+
+        var v200 = repo.notes["n1"]!
+        v200.body = "v200"; v200.updatedAt = 200; v200.dirty = true
+        repo.save(v200)
+        engine.markSent(v200) // WS PUT v200
         engine.ack(id: "n1", seq: 2, accepted: true, version: 200)
+        #expect(repo.notes["n1"]?.syncHeads != nil)
+
         var r300 = remote("n1", "v300", updated: 300, seq: 3)
         r300.device = "MacB"
         r300.remoteOrigin = "other-install"
         r300.remoteHeads = ["other-install": SyncHead(at: 300, hash: NoteText.hash("v300"))]
-        engine.applyRemote(r300) // deferred behind REST v100
-        // REST v100 fails with 503: note is already clean at v200, so deferred v300 must apply immediately.
+        engine.applyRemote(r300) // must defer behind REST v100
+        #expect(repo.notes["n1"]?.body == "v200")
+        #expect(repo.lastSeq < 3)
+
         engine.cancelSent(id: "n1", version: 100)
         #expect(repo.notes["n1"]?.body == "v300")
         #expect(repo.notes["n1"]?.seq == 3)
         #expect(repo.lastSeq == 3)
         #expect(!engine.hasInflight)
+
+        // Case 2: dirty note whose current version is blocked (unsendable) while REST v100 fails.
+        let repo2 = MemoryRepo()
+        let engine2 = SyncEngine(repo: repo2)
+        engine2.device = "MacA"
+        engine2.applyRemote(base)
+        var b100 = repo2.notes["n1"]!
+        b100.body = "v100"; b100.updatedAt = 100; b100.dirty = true
+        repo2.save(b100)
+        engine2.markSent(b100) // REST PUT v100 in flight
+        var b200 = repo2.notes["n1"]!
+        b200.body = "v200-oversized"; b200.updatedAt = 200; b200.dirty = true
+        repo2.save(b200)
+        engine2.markUnsendable(b200)
+        engine2.applyRemote(r300) // must defer behind REST v100
+        #expect(repo2.notes["n1"]?.body == "v200-oversized")
+        #expect(repo2.lastSeq < 3)
+
+        engine2.cancelSent(id: "n1", version: 100)
+        #expect(repo2.lastSeq == 3)
+        #expect(!engine2.hasInflight)
     }
 }

@@ -601,7 +601,8 @@ class SyncEngine(val repo: NoteRepository) {
     /** One put failed transiently (e.g. REST timeout/503): drop only its in-flight entry so it can be resent. */
     fun cancelSent(id: String, version: Long) {
         if (popInflight(id, version) == null) return
-        if (repo.note(id)?.dirty == true) {
+        val retryable = repo.note(id)?.let { it.dirty && failedMap[id] != it.updatedAt } ?: false
+        if (retryable) {
             uncertain.add(id)
         } else if (inflightMap[id] == null) {
             uncertain.remove(id)
