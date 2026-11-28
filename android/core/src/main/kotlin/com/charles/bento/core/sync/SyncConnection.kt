@@ -677,6 +677,7 @@ class SyncConnection(
                 if (r is Fetch.Ok && applySnapshotChecked(r.docs, r.seq, baseline)) {
                     lastPoll = null
                     resetInflight()
+                    if (ws != null && !helloDone) connect() // old probe sent pre-rollback `since`; reopen from 0
                     r = fetchSince(0) // resync from 0
                     if (status.value.state != SyncState.Polling) return@launch
                     if (r is Fetch.Ok) applySnapshotChecked(r.docs, r.seq, 0)

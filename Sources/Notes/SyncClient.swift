@@ -723,6 +723,7 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
                 if self.applySnapshotChecked(notes, seq: seq, baselineSeq: baseline) {
                     self.lastPoll = nil
                     self.resetInflight()
+                    if self.task != nil && !self.helloDone { self.connect() }
                     self.poll() // resync from 0
                     return
                 }

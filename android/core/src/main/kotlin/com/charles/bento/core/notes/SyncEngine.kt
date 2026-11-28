@@ -449,6 +449,9 @@ class SyncEngine(val repo: NoteRepository) {
                 repo.save(n.copy(dirty = true, seq = null, baseHash = null))
                 resyncing.add(n.id)
             }
+            inflightMap.clear()
+            uncertain.clear()
+            deferred.clear()
             seenSeq = 0
             repo.lastSeq = 0
             return true

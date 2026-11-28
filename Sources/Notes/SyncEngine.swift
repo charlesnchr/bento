@@ -383,6 +383,9 @@ final class SyncEngine {
                 repo.save(n)
                 resyncing.insert(n.id)
             }
+            inflight.removeAll()
+            uncertain.removeAll()
+            deferred.removeAll()
             seenSeq = 0
             repo.lastSeq = 0
             return true

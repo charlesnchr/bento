@@ -980,6 +980,113 @@ class SyncConnectionTest {
             stub.stop()
         }
     }
+
+    @Test
+    fun rollbackClearsDeferredUpdatesSoRejectedAckAppliesRestoredWinner() {
+        val repo = com.charles.bento.core.notes.InMemoryNoteRepository()
+        val engine = com.charles.bento.core.notes.SyncEngine(repo).also { it.device = "A" }
+        val base = com.charles.bento.core.notes.Note(
+            id = "n1", body = "base", createdAt = 1, updatedAt = 50, seq = 10, device = "B",
+            remoteOrigin = "other",
+            remoteHeads = mapOf("other" to com.charles.bento.core.notes.SyncHead(50, com.charles.bento.core.notes.NoteText.hash("base"))),
+        )
+        engine.applyRemote(base)
+        val localEdit = repo.note("n1")!!.copy(body = "local100", updatedAt = 100, dirty = true)
+        repo.save(localEdit)
+        engine.markSent(localEdit)
+        // Defer a pre-restore remote update at seq 11.
+        engine.applyRemote(
+            com.charles.bento.core.notes.Note(
+                id = "n1", body = "pre-restore-11", createdAt = 1, updatedAt = 150, seq = 11, device = "B",
+                remoteOrigin = "other",
+                remoteHeads = mapOf("other" to com.charles.bento.core.notes.SyncHead(150, com.charles.bento.core.notes.NoteText.hash("pre-restore-11"))),
+            ),
+        )
+        assertEquals(11L, engine.highWaterSeq)
+
+        // Confirmed rollback to seq 5 must clear deferred updates as well as cursor and in-flight state.
+        assertTrue(engine.applySnapshot(emptyList(), seq = 5))
+        assertEquals(0L, repo.lastSeq)
+        assertFalse(engine.hasInflight)
+
+        // Resync from 0 on restored server (seq 5), resend n1, and receive a rejected ack with restored winner at seq 6.
+        assertFalse(engine.applySnapshot(emptyList(), seq = 5))
+        val resent = repo.note("n1")!!
+        engine.markSent(resent)
+        engine.ack(id = "n1", seq = 6, accepted = false, version = resent.updatedAt)
+        val winner6 = com.charles.bento.core.notes.Note(
+            id = "n1", body = "restored-winner-6", createdAt = 1, updatedAt = 200, seq = 6, device = "C",
+            remoteOrigin = "third",
+            remoteHeads = mapOf("third" to com.charles.bento.core.notes.SyncHead(200, com.charles.bento.core.notes.NoteText.hash("restored-winner-6"))),
+        )
+        engine.applyRemote(winner6)
+        assertEquals("restored-winner-6", repo.note("n1")?.body)
+        assertEquals(6L, repo.note("n1")?.seq)
+        assertEquals(6L, repo.lastSeq)
+    }
+
+    @Test
+    fun pollRollbackInvalidatesInFlightWebSocketProbe() = runBlocking {
+        val allowWs = java.util.concurrent.atomic.AtomicBoolean(false)
+        val firstWsUpgraded = java.util.concurrent.CountDownLatch(1)
+        val releaseFirstWsSnapshot = java.util.concurrent.CountDownLatch(1)
+        val releaseRollbackPoll = java.util.concurrent.CountDownLatch(1)
+        val stub = StallingSyncStub(
+            stallSnapshots = 0,
+            rejectWsProvider = { !allowWs.get() },
+            pollBodyProvider = { fetchNum ->
+                when (fetchNum) {
+                    1 -> """{"notes":[],"seq":10}"""
+                    2 -> """{"notes":[],"seq":5}""" // rollback detected by poll
+                    else -> """{"notes":[{"id":"n2","body":"from-restored","created_at":2,"updated_at":200,"deleted":false,"device":"B","seq":5}],"seq":5}"""
+                }
+            },
+            holdPollOnFetch = 2,
+            holdPollBody = releaseRollbackPoll,
+            wsSnapshotProvider = { attempt ->
+                if (attempt == 1) """{"type":"snapshot","notes":[],"seq":5}""" // stale probe (sent since=10)
+                else """{"type":"snapshot","notes":[{"id":"n2","body":"from-restored","created_at":2,"updated_at":200,"deleted":false,"device":"B","seq":5}],"seq":5}"""
+            },
+            wsUpgradedOnAttempt = 1,
+            wsUpgraded = firstWsUpgraded,
+            holdWsSnapshotOnAttempt = 1,
+            holdWsSnapshot = releaseFirstWsSnapshot,
+        )
+        try {
+            val repo = com.charles.bento.core.notes.InMemoryNoteRepository()
+            repo.save(com.charles.bento.core.notes.Note(id = "n1", body = "base", createdAt = 1, updatedAt = 100, seq = 10, dirty = false))
+            repo.lastSeq = 10L
+            val conn = SyncConnection(
+                com.charles.bento.core.notes.NotesCollectionSync(repo, "A"), http, scope,
+                { SyncEndpoint("http://127.0.0.1:${stub.port}", token) },
+            ).also { connections += it }
+
+            onEngine { conn.start() }
+            waitFor("polling at seq 10", timeoutMs = 20_000) {
+                conn.status.value.state == SyncState.Polling && stub.pollFetches >= 1 && conn.status.value.lastSync != null
+            }
+
+            // Start both a poll (held on fetch #2) and a WS probe (attempt 1, sent since=10, snapshot held).
+            allowWs.set(true)
+            onEngine { conn.syncNow() }
+            assertTrue(firstWsUpgraded.await(10, TimeUnit.SECONDS), "expected WS probe attempt 1")
+
+            // Let fetch #2 report rollback to seq 5 before WS attempt 1 answers: attempt 1 must be invalidated.
+            releaseRollbackPoll.countDown()
+            waitFor("restored server note n2 fetched after invalidating stale probe", timeoutMs = 10_000) {
+                repo.note("n2")?.body == "from-restored" && stub.wsAttempts >= 2
+            }
+            // Releasing the invalidated attempt-1 empty snapshot afterwards must not harm state.
+            releaseFirstWsSnapshot.countDown()
+            delay(200)
+            assertEquals("from-restored", onEngine { repo.note("n2")?.body })
+            assertEquals(5L, onEngine { repo.lastSeq })
+        } finally {
+            releaseRollbackPoll.countDown()
+            releaseFirstWsSnapshot.countDown()
+            stub.stop()
+        }
+    }
 }
 
 /** Loopback HTTP/WebSocket stub that can stall upgrades, snapshots, poll bodies, or puts. */
@@ -993,6 +1100,7 @@ private class StallingSyncStub(
     private val holdPollOnFetch: Int = 1,
     private val pollHeadersSent: java.util.concurrent.CountDownLatch? = null,
     private val pollBody: String = """{"docs":[],"seq":1}""",
+    private val pollBodyProvider: ((Int) -> String)? = null,
     private val pollChunks: Int = 1,
     private val pollChunkDelayMs: Long = 0L,
     private val putEntered: java.util.concurrent.CountDownLatch? = null,
@@ -1000,6 +1108,7 @@ private class StallingSyncStub(
     private val putStatusCode: Int = 200,
     private val putBody: String = """{"accepted":true}""",
     private val wsSnapshotPayload: String = """{"type":"snapshot","notes":[],"seq":1}""",
+    private val wsSnapshotProvider: ((Int) -> String)? = null,
     private val wsUpgradedOnAttempt: Int = 1,
     private val wsUpgraded: java.util.concurrent.CountDownLatch? = null,
     private val holdWsSnapshotOnAttempt: Int = 1,
@@ -1088,7 +1197,7 @@ private class StallingSyncStub(
             }
             if (reqLine.startsWith("GET /v1/c/") || reqLine.startsWith("GET /v1/notes")) {
                 val fetchNum = synchronized(this) { ++pollFetches }
-                val body = pollBody.toByteArray()
+                val body = (pollBodyProvider?.invoke(fetchNum) ?: pollBody).toByteArray()
                 // Send headers immediately, then hold or drip the body stream.
                 out.write(("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n").toByteArray())
                 out.flush()
@@ -1193,7 +1302,7 @@ private class StallingSyncStub(
                     if (snapshotDelayMs > 0) Thread.sleep(snapshotDelayMs)
                     if (attempt == wsUpgradedOnAttempt) wsUpgraded?.countDown()
                     if (attempt == holdWsSnapshotOnAttempt) holdWsSnapshot?.await(10, TimeUnit.SECONDS)
-                    writeWsText(wsSnapshotPayload)
+                    writeWsText(wsSnapshotProvider?.invoke(attempt) ?: wsSnapshotPayload)
                     while (!stopped) {
                         val msg = readWsText() ?: break
                         if (msg.contains("\"type\":\"put\"") && wsAckPayload != null) {

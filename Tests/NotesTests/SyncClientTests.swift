@@ -483,4 +483,46 @@ private func makeNotesTokenFile() throws -> URL {
         }
         #expect(synced)
     }
+
+    @Test func rollbackClearsDeferredUpdatesSoRejectedAckAppliesRestoredWinner() {
+        let repo = MemoryRepo()
+        let engine = SyncEngine(repo: repo)
+        engine.device = "MacA"
+        var base = remote("n1", "base", updated: 50, seq: 10)
+        base.device = "MacB"
+        base.remoteOrigin = "other"
+        base.remoteHeads = ["other": SyncHead(at: 50, hash: NoteText.hash("base"))]
+        engine.applyRemote(base)
+
+        var localEdit = repo.notes["n1"]!
+        localEdit.body = "local100"; localEdit.updatedAt = 100; localEdit.dirty = true
+        repo.save(localEdit)
+        engine.markSent(localEdit)
+
+        var preRestore11 = remote("n1", "pre-restore-11", updated: 150, seq: 11)
+        preRestore11.device = "MacB"
+        preRestore11.remoteOrigin = "other"
+        preRestore11.remoteHeads = ["other": SyncHead(at: 150, hash: NoteText.hash("pre-restore-11"))]
+        engine.applyRemote(preRestore11)
+        #expect(engine.highWaterSeq == 11)
+
+        // Confirmed rollback to seq 5 must clear deferred updates, cursor, and in-flight state.
+        #expect(engine.applySnapshot([], seq: 5))
+        #expect(repo.lastSeq == 0)
+        #expect(!engine.hasInflight)
+
+        // Resync from 0 on restored server (seq 5), resend n1, and get a rejected ack with winner at seq 6.
+        #expect(!engine.applySnapshot([], seq: 5))
+        let resent = repo.notes["n1"]!
+        engine.markSent(resent)
+        engine.ack(id: "n1", seq: 6, accepted: false, version: resent.updatedAt)
+        var winner6 = remote("n1", "restored-winner-6", updated: 200, seq: 6)
+        winner6.device = "MacC"
+        winner6.remoteOrigin = "third"
+        winner6.remoteHeads = ["third": SyncHead(at: 200, hash: NoteText.hash("restored-winner-6"))]
+        engine.applyRemote(winner6)
+        #expect(repo.notes["n1"]?.body == "restored-winner-6")
+        #expect(repo.notes["n1"]?.seq == 6)
+        #expect(repo.lastSeq == 6)
+    }
 }
