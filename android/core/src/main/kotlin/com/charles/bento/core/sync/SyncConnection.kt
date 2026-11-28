@@ -658,7 +658,7 @@ class SyncConnection(
     private fun applySnapshotChecked(docs: List<JsonObject>, seq: Long, baselineSeq: Long): Boolean {
         // A concurrent REST PUT ack may advance highWaterSeq past this older snapshot's seq while
         // it was in flight; apply its docs without mistaking that for a server backup restore.
-        if (seq < sync.highWaterSeq && seq >= baselineSeq) {
+        if (baselineSeq > 0L && seq < sync.highWaterSeq && seq >= baselineSeq) {
             docs.sortedBy { it.wireLong("seq") ?: 0L }.forEach { sync.applyRemote(it, ordered = false) }
             return false
         }

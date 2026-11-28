@@ -37,9 +37,9 @@ class NotesCollectionSync(val engine: SyncEngine) : CollectionSync {
     override fun applySnapshot(docs: List<JsonObject>, seq: Long): Boolean =
         engine.applySnapshot(docs.mapNotNull(NoteWire::decode), seq)
 
-    /** `ordered` is false for out-of-order REST replies (rejected put winners, delayed polls). */
+    /** `ordered` doesn't matter to notes: stale-seq filtering is scoped by `inRestoreResync`. */
     override fun applyRemote(doc: JsonObject, ordered: Boolean) {
-        NoteWire.decode(doc)?.let { engine.applyRemote(it, ordered = ordered) }
+        NoteWire.decode(doc)?.let { engine.applyRemote(it) }
     }
 
     override fun ack(id: String, seq: Long?, accepted: Boolean, version: Long?, ordered: Boolean) {

@@ -697,8 +697,8 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
     private func applySnapshotChecked(_ notes: [Note], seq: Int64, baselineSeq: Int64) -> Bool {
         // A concurrent REST PUT ack may advance highWaterSeq past this older snapshot's seq while
         // it was in flight; apply its notes without mistaking that for a server backup restore.
-        if seq < engine.highWaterSeq && seq >= baselineSeq {
-            for n in notes.sorted(by: { ($0.seq ?? 0) < ($1.seq ?? 0) }) { engine.applyRemote(n, ordered: false) }
+        if baselineSeq > 0 && seq < engine.highWaterSeq && seq >= baselineSeq {
+            for n in notes.sorted(by: { ($0.seq ?? 0) < ($1.seq ?? 0) }) { engine.applyRemote(n) }
             return false
         }
         return engine.applySnapshot(notes, seq: seq)
@@ -774,7 +774,7 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
                 let stored = NoteWire.decode(obj["note"])
                 let accepted = obj["accepted"] as? Bool ?? false
                 self.engine.ack(id: n.id, seq: stored?.seq, accepted: accepted, version: n.updatedAt)
-                if !accepted, let stored { self.engine.applyRemote(stored, ordered: false) }
+                if !accepted, let stored { self.engine.applyRemote(stored) }
                 self.markSynced()
                 self.updatePending()
                 self.flushIfLive()

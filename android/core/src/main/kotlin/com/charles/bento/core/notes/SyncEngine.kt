@@ -158,6 +158,9 @@ class SyncEngine(val repo: NoteRepository) {
     val failed: Map<String, Long> get() = failedMap
     /** Notes re-sent after the server lost them (seq regression): their base is unknown. */
     private val resyncing = HashSet<String>()
+    /** Set after a confirmed server rollback until the subsequent `since=0` snapshot finishes. */
+    private var awaitingRestoreResync = false
+    private var inRestoreResync = false
 
     /**
      * Conflicted copies made this session, by "<note id>|<losing device>", so a burst of
@@ -202,7 +205,7 @@ class SyncEngine(val repo: NoteRepository) {
 
     // MARK: Incoming
 
-    fun applyRemote(incoming: Note, ordered: Boolean = true): RemoteResult {
+    fun applyRemote(incoming: Note): RemoteResult {
         var r = incoming
         r.seq?.let { advanceSeq(it) }
         // another device uses our id (a copied database), or found that and retired it
@@ -227,7 +230,7 @@ class SyncEngine(val repo: NoteRepository) {
             return RemoteResult.Inserted
         }
         val wasResyncing = resyncing.remove(r.id)
-        if (!ordered && !wasResyncing && !local.dirty && r.seq != null && local.seq != null && r.seq <= local.seq) {
+        if (!inRestoreResync && !wasResyncing && !local.dirty && r.seq != null && local.seq != null && r.seq <= local.seq) {
             return RemoteResult.Unchanged
         }
         if (!wasResyncing) threeWay(local, r)?.let { return it }
@@ -332,7 +335,7 @@ class SyncEngine(val repo: NoteRepository) {
         if (r.body == local.body) return null // heads settle afterwards
         val rs = r.seq
         val ls = local.seq
-        if (rs != null && ls != null && rs <= ls) return RemoteResult.Unchanged // older than what we have
+        if (!inRestoreResync && rs != null && ls != null && rs <= ls) return RemoteResult.Unchanged // older than what we have
         // what the local text contains (sent, adopted or merged; unsent typing on top)
         val mine = local.syncHeads ?: return null
         if (!local.dirty) uncertain.remove(r.id) // nothing of ours left to resend
@@ -452,12 +455,20 @@ class SyncEngine(val repo: NoteRepository) {
             inflightMap.clear()
             uncertain.clear()
             deferred.clear()
+            awaitingRestoreResync = true
             seenSeq = 0
             repo.lastSeq = 0
             return true
         }
-        for (n in notes.sortedBy { it.seq ?: 0 }) applyRemote(n)
-        advanceSeq(seq)
+        val restoring = awaitingRestoreResync
+        awaitingRestoreResync = false
+        inRestoreResync = restoring
+        try {
+            for (n in notes.sortedBy { it.seq ?: 0 }) applyRemote(n)
+            advanceSeq(seq)
+        } finally {
+            inRestoreResync = false
+        }
         return false
     }
 

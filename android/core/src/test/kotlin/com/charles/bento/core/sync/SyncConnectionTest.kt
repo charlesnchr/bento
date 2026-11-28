@@ -1108,6 +1108,81 @@ class SyncConnectionTest {
             stub.stop()
         }
     }
+
+    @Test
+    fun delayedWsCatchUpDoesNotOverwriteNewerCleanNoteWithOlderDeletion() = runBlocking {
+        val allowWs = java.util.concurrent.atomic.AtomicBoolean(false)
+        val firstWsUpgraded = java.util.concurrent.CountDownLatch(1)
+        val releaseFirstWsSnapshot = java.util.concurrent.CountDownLatch(1)
+        val stub = StallingSyncStub(
+            stallSnapshots = 0,
+            rejectWsProvider = { !allowWs.get() },
+            pollBodyProvider = { fetchNum ->
+                when (fetchNum) {
+                    1 -> """{"notes":[{"id":"n1","body":"v8","created_at":1,"updated_at":80,"deleted":false,"device":"B","seq":8}],"seq":8}"""
+                    else -> """{"notes":[{"id":"n1","body":"","created_at":1,"updated_at":90,"deleted":true,"device":"B","seq":9}],"seq":9}"""
+                }
+            },
+            putStatusCode = 200,
+            putBody = """{"accepted":true,"note":{"id":"n1","body":"live-v10","created_at":1,"updated_at":100,"deleted":false,"device":"A","seq":10}}""",
+            wsSnapshotProvider = { attempt ->
+                if (attempt == 1) """{"type":"snapshot","notes":[],"seq":8}"""
+                else """{"type":"snapshot","notes":[],"seq":10}"""
+            },
+            wsAfterSnapshotFrames = { attempt ->
+                // Replay the older seq 9 deletion and disconnect BEFORE delivering seq 10.
+                if (attempt == 1) listOf("""{"type":"note","note":{"id":"n1","body":"","created_at":1,"updated_at":90,"deleted":true,"device":"B","seq":9}}""")
+                else emptyList()
+            },
+            wsCloseAfterFramesOnAttempt = 1,
+            wsUpgradedOnAttempt = 1,
+            wsUpgraded = firstWsUpgraded,
+            holdWsSnapshotOnAttempt = 1,
+            holdWsSnapshot = releaseFirstWsSnapshot,
+        )
+        try {
+            val repo = com.charles.bento.core.notes.InMemoryNoteRepository()
+            val conn = SyncConnection(
+                com.charles.bento.core.notes.NotesCollectionSync(repo, "A"), http, scope,
+                { SyncEndpoint("http://127.0.0.1:${stub.port}", token) },
+            ).also { connections += it }
+
+            onEngine { conn.start() }
+            waitFor("polling at seq 8", timeoutMs = 20_000) {
+                conn.status.value.state == SyncState.Polling && repo.lastSeq == 8L && repo.note("n1")?.body == "v8"
+            }
+
+            // Open WS attempt 1 (hello baseline = 8, snapshot at seq 8 held) while REST advances to seq 9 deletion + seq 10 live edit.
+            allowWs.set(true)
+            onEngine { conn.syncNow() }
+            assertTrue(firstWsUpgraded.await(10, TimeUnit.SECONDS), "expected WS attempt 1 upgrade")
+            waitFor("REST poll applied seq 9 deletion", timeoutMs = 10_000) {
+                repo.lastSeq == 9L && repo.note("n1")?.deleted == true
+            }
+            onEngine {
+                val revived = repo.note("n1")!!.copy(body = "live-v10", deleted = false, updatedAt = 100, dirty = true)
+                repo.save(revived)
+                conn.localChange()
+            }
+            waitFor("REST PUT acked live edit at seq 10", timeoutMs = 10_000) {
+                repo.lastSeq == 10L && repo.note("n1")?.deleted == false && repo.note("n1")?.dirty == false
+            }
+
+            // Release WS attempt 1: sends seq 8 snapshot, replays stale seq 9 deletion, and drops before seq 10.
+            // Reconnect (attempt 2, since=10) gets an empty snapshot at seq 10. n1 must stay live!
+            releaseFirstWsSnapshot.countDown()
+            waitFor("reconnected on attempt 2 after attempt 1 dropped", timeoutMs = 15_000) {
+                stub.wsAttempts >= 2 && conn.status.value.isLive
+            }
+            assertEquals(false, onEngine { repo.note("n1")?.deleted })
+            assertEquals("live-v10", onEngine { repo.note("n1")?.body })
+            assertEquals(10L, onEngine { repo.note("n1")?.seq })
+            assertEquals(10L, onEngine { repo.lastSeq })
+        } finally {
+            releaseFirstWsSnapshot.countDown()
+            stub.stop()
+        }
+    }
 }
 
 /** Loopback HTTP/WebSocket stub that can stall upgrades, snapshots, poll bodies, or puts. */
@@ -1130,6 +1205,8 @@ private class StallingSyncStub(
     private val putBody: String = """{"accepted":true}""",
     private val wsSnapshotPayload: String = """{"type":"snapshot","notes":[],"seq":1}""",
     private val wsSnapshotProvider: ((Int) -> String)? = null,
+    private val wsAfterSnapshotFrames: ((Int) -> List<String>)? = null,
+    private val wsCloseAfterFramesOnAttempt: Int = 0,
     private val wsUpgradedOnAttempt: Int = 1,
     private val wsUpgraded: java.util.concurrent.CountDownLatch? = null,
     private val holdWsSnapshotOnAttempt: Int = 1,
@@ -1324,6 +1401,12 @@ private class StallingSyncStub(
                     if (attempt == wsUpgradedOnAttempt) wsUpgraded?.countDown()
                     if (attempt == holdWsSnapshotOnAttempt) holdWsSnapshot?.await(10, TimeUnit.SECONDS)
                     writeWsText(wsSnapshotProvider?.invoke(attempt) ?: wsSnapshotPayload)
+                    wsAfterSnapshotFrames?.invoke(attempt)?.forEach { writeWsText(it) }
+                    if (attempt == wsCloseAfterFramesOnAttempt) {
+                        Thread.sleep(100)
+                        s.close()
+                        return
+                    }
                     while (!stopped) {
                         val msg = readWsText() ?: break
                         if (msg.contains("\"type\":\"put\"") && wsAckPayload != null) {

@@ -341,7 +341,7 @@ private func makeNotesTokenFile() throws -> URL {
         engine.applyRemote(r300)
         // Delayed REST PUT v100 returns rejected with older stored winner v150 (seq 1).
         engine.ack(id: "n1", seq: 1, accepted: false, version: 100)
-        #expect(engine.applyRemote(remote("n1", "v150", updated: 150, seq: 1), ordered: false) == .unchanged)
+        #expect(engine.applyRemote(remote("n1", "v150", updated: 150, seq: 1)) == .unchanged)
         #expect(repo.notes["n1"]?.body == "v300")
         #expect(repo.notes["n1"]?.seq == 3)
         #expect(repo.notes["n1"]?.dirty == false)

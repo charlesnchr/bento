@@ -110,6 +110,10 @@ final class SyncEngine {
     private(set) var failed: [String: Int64] = [:]
     /// Notes re-sent after the server lost them (seq regression): their base is unknown.
     private var resyncing: Set<String> = []
+    /// Set after a confirmed server rollback until the subsequent `since=0` snapshot finishes,
+    /// so reused sequence numbers from the restored history are not filtered as stale.
+    private var awaitingRestoreResync = false
+    private var inRestoreResync = false
     /// Conflicted copies made this session, by "<note id>|<losing device>", so a burst of
     /// concurrent typing updates one copy instead of creating dozens.
     private var conflictCopies: [String: (id: String, updatedAt: Int64, created: Int64)] = [:]
@@ -153,7 +157,7 @@ final class SyncEngine {
     // MARK: Incoming
 
     @discardableResult
-    func applyRemote(_ incoming: Note, ordered: Bool = true) -> RemoteResult {
+    func applyRemote(_ incoming: Note) -> RemoteResult {
         var r = incoming
         if let s = r.seq { advanceSeq(to: s) }
         // another Mac uses our id (a copied database), or found that and retired it
@@ -182,7 +186,7 @@ final class SyncEngine {
             return .inserted
         }
         let wasResyncing = resyncing.remove(r.id) != nil
-        if !ordered, !wasResyncing, !local.dirty, let rs = r.seq, let ls = local.seq, rs <= ls { return .unchanged }
+        if !inRestoreResync, !wasResyncing, !local.dirty, let rs = r.seq, let ls = local.seq, rs <= ls { return .unchanged }
         if !wasResyncing, let result = threeWay(local: local, remote: r) { return result }
         defer { settle(local: local, remote: r) }
         if local.dirty {
@@ -275,7 +279,7 @@ final class SyncEngine {
         guard let theirs = r.remoteHeads, !r.deleted, !local.deleted else { return nil }
         record(r.id, theirs, r.body, r.meta)
         guard r.body != local.body else { return nil } // heads settle afterwards
-        if let rs = r.seq, let ls = local.seq, rs <= ls { return .unchanged } // older than what we have
+        if !inRestoreResync, let rs = r.seq, let ls = local.seq, rs <= ls { return .unchanged } // older than what we have
         // what the local text contains (sent, adopted or merged; unsent typing on top)
         guard let mine = local.syncHeads else { return nil }
         if !local.dirty { uncertain.remove(r.id) } // nothing of ours left to resend
@@ -386,10 +390,15 @@ final class SyncEngine {
             inflight.removeAll()
             uncertain.removeAll()
             deferred.removeAll()
+            awaitingRestoreResync = true
             seenSeq = 0
             repo.lastSeq = 0
             return true
         }
+        let restoring = awaitingRestoreResync
+        awaitingRestoreResync = false
+        inRestoreResync = restoring
+        defer { inRestoreResync = false }
         for n in notes.sorted(by: { ($0.seq ?? 0) < ($1.seq ?? 0) }) { applyRemote(n) }
         advanceSeq(to: seq)
         return false
