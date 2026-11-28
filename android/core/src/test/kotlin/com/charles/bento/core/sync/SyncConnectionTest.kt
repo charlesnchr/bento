@@ -582,6 +582,48 @@ class SyncConnectionTest {
             stub.stop()
         }
     }
+
+    @Test
+    fun restSnapshotUsesInactivityTimeoutNotTotalDeadline() = runBlocking {
+        val payload = """{"docs":[{"id":"t-slow","body":"{\"title\":\"slow\"}","created_at":1,"updated_at":100,"deleted":false,"device":"B","meta":{},"collection":"todos","seq":5}],"seq":5}"""
+        val slowStub = StallingSyncStub(
+            stallSnapshots = 0,
+            pollBody = payload,
+            pollChunks = 8,
+            pollChunkDelayMs = 100L, // ~700 ms total, well above the 350 ms per-read timeout
+        )
+        val stalledLatch = java.util.concurrent.CountDownLatch(1)
+        val stalledStub = StallingSyncStub(
+            stallSnapshots = 0,
+            holdPollBody = stalledLatch,
+        )
+        try {
+            val slowSync = TestSync("todos", "A")
+            val slowConn = SyncConnection(
+                slowSync, http, scope,
+                { SyncEndpoint("http://127.0.0.1:${slowStub.port}", token) },
+                snapshotReadTimeoutMs = 350L,
+            ).also { connections += it }
+            val ok = withContext(dispatcher) { slowConn.syncOnce() }
+            assertTrue(ok, "progressing snapshot exceeding one read timeout must still complete")
+            assertEquals(5L, onEngine { slowSync.lastSeq })
+            assertEquals("""{"title":"slow"}""", onEngine { slowSync.body("t-slow") })
+
+            val stalledSync = TestSync("todos", "A")
+            val stalledConn = SyncConnection(
+                stalledSync, http, scope,
+                { SyncEndpoint("http://127.0.0.1:${stalledStub.port}", token) },
+                snapshotReadTimeoutMs = 250L,
+            ).also { connections += it }
+            val stalledOk = withTimeout(5_000) { withContext(dispatcher) { stalledConn.syncOnce() } }
+            assertFalse(stalledOk, "truly stalled snapshot must time out on inactivity")
+            assertTrue(stalledConn.status.value.lastError != null)
+        } finally {
+            stalledLatch.countDown()
+            slowStub.stop()
+            stalledStub.stop()
+        }
+    }
 }
 
 /** Loopback HTTP/WebSocket stub that can stall upgrades, snapshots, or poll bodies. */
@@ -591,6 +633,9 @@ private class StallingSyncStub(
     private val snapshotDelayMs: Long = 0L,
     private val rejectWs: Boolean = false,
     private val holdPollBody: java.util.concurrent.CountDownLatch? = null,
+    private val pollBody: String = """{"docs":[],"seq":1}""",
+    private val pollChunks: Int = 1,
+    private val pollChunkDelayMs: Long = 0L,
 ) {
     private val server = ServerSocket(0)
     val port: Int = server.localPort
@@ -635,13 +680,25 @@ private class StallingSyncStub(
             }
             if (reqLine.startsWith("GET /v1/c/")) {
                 synchronized(this) { pollFetches++ }
-                val body = """{"docs":[],"seq":1}""".toByteArray()
-                // Send headers immediately, then hold the body stream open to test non-blocking reads.
+                val body = pollBody.toByteArray()
+                // Send headers immediately, then hold or drip the body stream.
                 out.write(("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n").toByteArray())
                 out.flush()
                 holdPollBody?.await(10, TimeUnit.SECONDS)
-                out.write(body)
-                out.flush()
+                if (pollChunks <= 1 || pollChunkDelayMs <= 0L) {
+                    out.write(body)
+                    out.flush()
+                } else {
+                    val step = maxOf(1, (body.size + pollChunks - 1) / pollChunks)
+                    var offset = 0
+                    while (offset < body.size && !stopped) {
+                        val len = minOf(step, body.size - offset)
+                        out.write(body, offset, len)
+                        out.flush()
+                        offset += len
+                        if (offset < body.size) Thread.sleep(pollChunkDelayMs)
+                    }
+                }
                 s.close()
                 return
             }

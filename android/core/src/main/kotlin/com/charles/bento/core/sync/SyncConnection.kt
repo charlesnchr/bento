@@ -98,9 +98,16 @@ class SyncConnection(
     private val now: () -> Long = System::currentTimeMillis,
     private val helloTimeoutMs: Long = 20_000L,
     private val maxHelloTimeoutMs: Long = 120_000L,
+    private val snapshotReadTimeoutMs: Long = 30_000L,
 ) {
     private val _status = MutableStateFlow(SyncStatus())
     val status: StateFlow<SyncStatus> = _status.asStateFlow()
+
+    /** Derived client for REST snapshots: per-read inactivity timeout, no total transfer deadline. */
+    private val snapshotHttp: OkHttpClient = http.newBuilder()
+        .callTimeout(0, TimeUnit.MILLISECONDS)
+        .readTimeout(snapshotReadTimeoutMs, TimeUnit.MILLISECONDS)
+        .build()
 
     private var ws: WebSocket? = null
     private var helloDone = false
@@ -669,7 +676,7 @@ class SyncConnection(
     private suspend fun fetchSince(since: Long): Fetch {
         val url = listUrl(since) ?: return Fetch.Failed("bad server URL")
         return try {
-            val r = http.newCall(authed(url).build()).awaitBody(timeoutSeconds = 120)
+            val r = snapshotHttp.newCall(authed(url).build()).awaitBody(timeoutSeconds = null)
             if (r.code == 401) return Fetch.Unauthorized
             if (r.code != 200) return Fetch.Failed("HTTP ${r.code}")
             withContext(Dispatchers.Default) {
@@ -782,9 +789,13 @@ class SyncConnection(
 
 internal data class HttpReply(val code: Int, val body: String)
 
-/** Suspends until the full body is read off the caller's thread ([timeoutSeconds] s at most). */
-internal suspend fun Call.awaitBody(timeoutSeconds: Long = 30): HttpReply = suspendCancellableCoroutine { cont ->
-    timeout().timeout(timeoutSeconds, TimeUnit.SECONDS) // the client has no read timeout, for the WebSocket
+/**
+ * Suspends until the full body is read off the caller's thread.
+ * When [timeoutSeconds] is non-null, bounds the whole call to that many seconds;
+ * when null, leaves the timeout to the client (for example a per-read inactivity timeout).
+ */
+internal suspend fun Call.awaitBody(timeoutSeconds: Long? = 30): HttpReply = suspendCancellableCoroutine { cont ->
+    if (timeoutSeconds != null) timeout().timeout(timeoutSeconds, TimeUnit.SECONDS) // the shared client has no read timeout, for the WebSocket
     enqueue(object : Callback {
         override fun onFailure(call: Call, e: IOException) {
             if (!cont.isCancelled) cont.resumeWithException(e)
