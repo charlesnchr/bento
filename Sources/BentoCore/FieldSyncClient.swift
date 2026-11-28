@@ -795,10 +795,13 @@ public final class FieldSyncClient: NSObject, URLSessionWebSocketDelegate {
                 guard code == 200 else { self.engine.reset(); self.status.lastError = obj["error"] as? String ?? "HTTP \(code)"; return }
                 let stored = self.wire.decode(obj["doc"])
                 let accepted = obj["accepted"] as? Bool ?? false
-                self.engine.ack(id: n.id, seq: accepted ? stored?.seq : nil, accepted: accepted, version: n.updatedAt)
+                self.engine.ack(id: n.id, seq: stored?.seq, accepted: accepted, version: n.updatedAt)
                 if !accepted, let stored { self.engine.applyRemote(stored) }
                 self.markSynced()
                 self.updatePending()
+                if self.helloDone, self.status.state == .connected, self.sendWork == nil, !self.engine.docsToSend().isEmpty {
+                    self.scheduleFlush()
+                }
             }
         }.resume()
     }

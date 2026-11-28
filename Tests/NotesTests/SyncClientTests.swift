@@ -202,10 +202,11 @@ private func makeNotesTokenFile() throws -> URL {
         #expect(engine.hasInflight)
     }
 
-    @Test func lateRestRejectionDoesNotRollBackNewerSyncedNote() {
+    @Test func lateRestRejectionDoesNotRollBackOrDropNewerWebSocketUpdate() {
         let repo = MemoryRepo()
         repo.save(local("n1", "v100", updated: 100, dirty: true))
         let engine = SyncEngine(repo: repo)
+        engine.device = "MacA"
         engine.markSent(repo.notes["n1"]!) // REST PUT v100 in flight
         // WebSocket connects, sends v200, and acks it at seq 2 before REST v100 returns.
         repo.save(local("n1", "v200", updated: 200, dirty: true))
@@ -213,11 +214,17 @@ private func makeNotesTokenFile() throws -> URL {
         engine.ack(id: "n1", seq: 2, accepted: true, version: 200)
         #expect(repo.notes["n1"]?.body == "v200")
         #expect(repo.notes["n1"]?.dirty == false)
+        // A newer remote update v300 (seq 3, with heads) arrives over WebSocket while REST v100 is still in flight.
+        var r300 = remote("n1", "v300", updated: 300, seq: 3)
+        r300.device = "MacB"
+        r300.remoteOrigin = "other-install"
+        r300.remoteHeads = ["other-install": SyncHead(at: 300, hash: NoteText.hash("v300"))]
+        engine.applyRemote(r300)
         // Delayed REST PUT v100 returns rejected with older stored winner v150 (seq 1).
-        engine.ack(id: "n1", seq: nil, accepted: false, version: 100)
+        engine.ack(id: "n1", seq: 1, accepted: false, version: 100)
         #expect(engine.applyRemote(remote("n1", "v150", updated: 150, seq: 1)) == .unchanged)
-        #expect(repo.notes["n1"]?.body == "v200")
-        #expect(repo.notes["n1"]?.seq == 2)
+        #expect(repo.notes["n1"]?.body == "v300")
+        #expect(repo.notes["n1"]?.seq == 3)
         #expect(repo.notes["n1"]?.dirty == false)
         #expect(!engine.hasInflight)
     }

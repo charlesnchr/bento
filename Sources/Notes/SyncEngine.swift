@@ -400,7 +400,7 @@ final class SyncEngine {
         uncertain.remove(id)
         let waiting = inflight[id] == nil ? deferred.removeValue(forKey: id) : nil
         defer {
-            if let d = waiting, accepted, seq.map({ (d.seq ?? 0) > $0 }) ?? true { applyRemote(d) }
+            if let d = waiting, seq.map({ (d.seq ?? 0) > $0 }) ?? true { applyRemote(d) }
             storeSeq()
         }
         guard accepted else { return } // the stored winner follows as a `note` message

@@ -486,7 +486,7 @@ class SyncEngine(val repo: NoteRepository) {
             resyncing.remove(id)
             repo.save(n)
         } finally {
-            if (waiting != null && accepted && (seq?.let { (waiting.seq ?: 0) > it } ?: true)) applyRemote(waiting)
+            if (waiting != null && (seq?.let { (waiting.seq ?: 0) > it } ?: true)) applyRemote(waiting)
             storeSeq()
         }
     }

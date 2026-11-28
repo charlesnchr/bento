@@ -404,10 +404,22 @@ class SyncConnectionTest {
             }
             waitFor("v200 acked over WS", timeoutMs = 10_000) { repo.note("n-handoff")?.let { it.body == "v200" && !it.dirty } == true }
 
+            // Another device publishes v300 over WS while REST PUT v100 is still pending;
+            // the engine defers v300 until v100 finishes, and must apply v300 (not drop it or roll back to v150).
+            onEngine {
+                val otherCur = otherRepo.note("n-handoff")!!
+                otherRepo.save(otherCur.copy(body = "v300", updatedAt = 300, dirty = true))
+                otherConn.localChange()
+            }
+            waitFor("other published v300", timeoutMs = 10_000) { otherRepo.note("n-handoff")?.let { it.body == "v300" && !it.dirty } == true }
+            delay(300) // give A's WS time to receive and defer v300 before REST v100 returns
+
             releaseRestPut.countDown()
-            waitFor("delayed REST rejection drained", timeoutMs = 10_000) { !engine.hasInflight }
+            waitFor("delayed REST rejection drained and v300 applied", timeoutMs = 10_000) {
+                !engine.hasInflight && repo.note("n-handoff")?.body == "v300"
+            }
             val finalNote = onEngine { repo.note("n-handoff")!! }
-            assertEquals("v200", finalNote.body)
+            assertEquals("v300", finalNote.body)
             assertFalse(finalNote.dirty)
         } finally {
             releaseRestPut.countDown()

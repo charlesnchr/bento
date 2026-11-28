@@ -708,10 +708,13 @@ class SyncConnection(
             }
             val stored = obj[if (notes) "note" else "doc"] as? JsonObject
             val accepted = obj.wireBool("accepted") ?: false
-            sync.ack(d.id, if (accepted) stored?.wireLong("seq") else null, accepted, d.updatedAt)
-            if (!accepted && stored != null && status.value.state != SyncState.Connected) sync.applyRemote(stored, ordered = false)
+            sync.ack(d.id, stored?.wireLong("seq"), accepted, d.updatedAt)
+            if (!accepted && stored != null) sync.applyRemote(stored, ordered = false)
             markSynced()
             updatePending()
+            if (helloDone && status.value.state == SyncState.Connected && sendJob == null && sync.outgoing().isNotEmpty()) {
+                scheduleFlush()
+            }
             return true
         } catch (e: IOException) {
             sync.reset()
