@@ -6,6 +6,7 @@ import com.charles.bento.core.json.wireString
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
@@ -624,6 +625,47 @@ class SyncConnectionTest {
             stalledStub.stop()
         }
     }
+
+    @Test
+    fun syncOnceDiscardsStaleSnapshotAfterWebSocketTakesOver() = runBlocking {
+        val headersSent = java.util.concurrent.CountDownLatch(1)
+        val releaseRestBody = java.util.concurrent.CountDownLatch(1)
+        val stub = StallingSyncStub(
+            stallSnapshots = 0,
+            pollHeadersSent = headersSent,
+            holdPollBody = releaseRestBody,
+            pollBody = """{"notes":[{"id":"n1","body":"v10","created_at":1,"updated_at":100,"deleted":false,"device":"B","seq":10}],"seq":10}""",
+            wsSnapshotPayload = """{"type":"snapshot","notes":[{"id":"n1","body":"v11","created_at":1,"updated_at":200,"deleted":false,"device":"B","seq":11}],"seq":11}""",
+        )
+        try {
+            val repo = com.charles.bento.core.notes.InMemoryNoteRepository()
+            val notesSync = com.charles.bento.core.notes.NotesCollectionSync(repo, "A")
+            val conn = SyncConnection(
+                notesSync, http, scope,
+                { SyncEndpoint("http://127.0.0.1:${stub.port}", token) },
+            ).also { connections += it }
+
+            val onceJob = scope.async { conn.syncOnce() }
+            assertTrue(headersSent.await(5, TimeUnit.SECONDS), "expected REST snapshot headers")
+
+            // Foreground the app while the REST body is still in flight; WS advances the cursor to seq 11.
+            onEngine { conn.onForeground() }
+            waitFor("WS snapshot applied", timeoutMs = 10_000) {
+                conn.status.value.isLive && repo.lastSeq == 11L && repo.note("n1")?.body == "v11"
+            }
+
+            // Releasing the stale seq 10 REST body must not trigger a backup-restore resync.
+            releaseRestBody.countDown()
+            assertTrue(withTimeout(5_000) { onceJob.await() })
+            assertEquals(11L, onEngine { repo.lastSeq })
+            assertEquals("v11", onEngine { repo.note("n1")?.body })
+            assertFalse(onEngine { repo.note("n1")?.dirty == true })
+            assertEquals(1, stub.pollFetches)
+        } finally {
+            releaseRestBody.countDown()
+            stub.stop()
+        }
+    }
 }
 
 /** Loopback HTTP/WebSocket stub that can stall upgrades, snapshots, or poll bodies. */
@@ -633,9 +675,11 @@ private class StallingSyncStub(
     private val snapshotDelayMs: Long = 0L,
     private val rejectWs: Boolean = false,
     private val holdPollBody: java.util.concurrent.CountDownLatch? = null,
+    private val pollHeadersSent: java.util.concurrent.CountDownLatch? = null,
     private val pollBody: String = """{"docs":[],"seq":1}""",
     private val pollChunks: Int = 1,
     private val pollChunkDelayMs: Long = 0L,
+    private val wsSnapshotPayload: String = """{"type":"snapshot","notes":[],"seq":1}""",
 ) {
     private val server = ServerSocket(0)
     val port: Int = server.localPort
@@ -678,12 +722,13 @@ private class StallingSyncStub(
                 s.close()
                 return
             }
-            if (reqLine.startsWith("GET /v1/c/")) {
+            if (reqLine.startsWith("GET /v1/c/") || reqLine.startsWith("GET /v1/notes")) {
                 synchronized(this) { pollFetches++ }
                 val body = pollBody.toByteArray()
                 // Send headers immediately, then hold or drip the body stream.
                 out.write(("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n").toByteArray())
                 out.flush()
+                pollHeadersSent?.countDown()
                 holdPollBody?.await(10, TimeUnit.SECONDS)
                 if (pollChunks <= 1 || pollChunkDelayMs <= 0L) {
                     out.write(body)
@@ -736,8 +781,13 @@ private class StallingSyncStub(
                     while (!stopped && s.getInputStream().read() != -1) { /* drain */ }
                 } else {
                     if (snapshotDelayMs > 0) Thread.sleep(snapshotDelayMs)
-                    val payload = """{"type":"snapshot","notes":[],"seq":1}""".toByteArray()
-                    out.write(byteArrayOf(0x81.toByte(), payload.size.toByte()))
+                    val payload = wsSnapshotPayload.toByteArray()
+                    val header = if (payload.size < 126) {
+                        byteArrayOf(0x81.toByte(), payload.size.toByte())
+                    } else {
+                        byteArrayOf(0x81.toByte(), 126, (payload.size shr 8).toByte(), (payload.size and 0xff).toByte())
+                    }
+                    out.write(header)
                     out.write(payload)
                     out.flush()
                     while (!stopped && s.getInputStream().read() != -1) { /* keep alive */ }

@@ -749,15 +749,23 @@ class SyncConnection(
      * Returns true when the server answered. Does nothing while the WebSocket is live.
      */
     suspend fun syncOnce(): Boolean {
-        if (running && status.value.state == SyncState.Connected) return true
+        if (running && status.value.state != SyncState.Offline) return true
+        val startGen = generation
+        fun superseded() = generation != startGen || (running && status.value.state != SyncState.Offline)
         val e = endpoint() ?: return false
         token = e.token?.trim()?.takeIf { it.isNotEmpty() } ?: return false
         base = baseUrl(e.server) ?: return false
-        if (sync.needsCollections && health()?.wireBool("collections") != true) return false
+        if (sync.needsCollections) {
+            val h = health()
+            if (superseded()) return true
+            if (h?.wireBool("collections") != true) return false
+        }
         var fetched = fetchSince(sync.lastSeq)
+        if (superseded()) return true
         if (fetched is Fetch.Ok && sync.applySnapshot(fetched.docs, fetched.seq)) {
             // the server lost data (restored backup): everything it lacks is dirty again, fetch it all
             fetched = fetchSince(0)
+            if (superseded()) return true
             if (fetched is Fetch.Ok) sync.applySnapshot(fetched.docs, fetched.seq)
         }
         when (fetched) {
@@ -767,8 +775,10 @@ class SyncConnection(
         }
         sync.connectionOpened()
         for (d in sync.outgoing().filter(::sendable)) {
-            if (!restPutNow(d)) return false
+            if (superseded()) return true
+            if (!restPutNow(d)) return superseded()
         }
+        if (superseded()) return true
         markSynced()
         updatePending()
         return true
