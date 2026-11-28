@@ -540,15 +540,38 @@ private func makeNotesTokenFile() throws -> URL {
         #expect(engine.applySnapshot([], seq: 9))
         #expect(repo.lastSeq == 0)
 
-        // Recreate the engine (simulating an app relaunch before the since=0 snapshot arrives).
-        let relaunched = SyncEngine(repo: repo)
-        relaunched.device = "MacA"
-
+        // During the since=0 snapshot, saving an earlier note (seq 1) must not commit lastSeq off 0
+        // before the full snapshot finishes, so a crash/relaunch mid-snapshot stays in restore mode.
+        let firstNote = remote("n-first", "first", updated: 150, seq: 1)
         var tombstone = remote("n1", "", updated: 200, seq: 9)
         tombstone.deleted = true
-        #expect(!relaunched.applySnapshot([tombstone], seq: 9))
+        var lastSeqAfterFirstNote: Int64?
+        let relaunched1 = SyncEngine(repo: repo)
+        relaunched1.device = "MacA"
+        relaunched1.onRemoteChange = { note, _ in
+            if note.id == "n-first" { lastSeqAfterFirstNote = repo.lastSeq }
+        }
+        #expect(!relaunched1.applySnapshot([firstNote, tombstone], seq: 9))
+        #expect(lastSeqAfterFirstNote == 0)
+        #expect(repo.notes["n-first"]?.seq == 1)
         #expect(repo.notes["n1"]?.deleted == true)
         #expect(repo.notes["n1"]?.seq == 9)
         #expect(repo.lastSeq == 9)
+
+        // Also simulate an interrupted restore where firstNote was already saved while lastSeq stayed 0.
+        let repo2 = MemoryRepo()
+        let e2 = SyncEngine(repo: repo2)
+        e2.device = "MacA"
+        e2.applyRemote(remote("n1", "live", updated: 100, seq: 9))
+        e2.applyRemote(remote("n2", "other", updated: 110, seq: 10))
+        #expect(e2.applySnapshot([], seq: 9))
+        repo2.save(firstNote)
+        #expect(repo2.lastSeq == 0)
+        let relaunched2 = SyncEngine(repo: repo2)
+        relaunched2.device = "MacA"
+        #expect(!relaunched2.applySnapshot([firstNote, tombstone], seq: 9))
+        #expect(repo2.notes["n1"]?.deleted == true)
+        #expect(repo2.notes["n1"]?.seq == 9)
+        #expect(repo2.lastSeq == 9)
     }
 }

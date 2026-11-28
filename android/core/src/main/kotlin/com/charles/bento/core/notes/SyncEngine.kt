@@ -461,10 +461,10 @@ class SyncEngine(val repo: NoteRepository) {
         inRestoreResync = highWaterSeq == 0L
         try {
             for (n in notes.sortedBy { it.seq ?: 0 }) applyRemote(n)
-            advanceSeq(seq)
         } finally {
             inRestoreResync = false
         }
+        advanceSeq(seq)
         return false
     }
 
@@ -706,6 +706,7 @@ class SyncEngine(val repo: NoteRepository) {
     }
 
     private fun storeSeq() {
+        if (inRestoreResync) return
         val seen = seenSeq ?: repo.lastSeq
         val held = deferred.values.mapNotNull { it.seq }.minOrNull()?.let { min(seen, it - 1) } ?: seen
         if (repo.lastSeq != held) repo.lastSeq = held

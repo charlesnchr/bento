@@ -394,8 +394,10 @@ final class SyncEngine {
             return true
         }
         inRestoreResync = highWaterSeq == 0
-        defer { inRestoreResync = false }
-        for n in notes.sorted(by: { ($0.seq ?? 0) < ($1.seq ?? 0) }) { applyRemote(n) }
+        do {
+            defer { inRestoreResync = false }
+            for n in notes.sorted(by: { ($0.seq ?? 0) < ($1.seq ?? 0) }) { applyRemote(n) }
+        }
         advanceSeq(to: seq)
         return false
     }
@@ -643,6 +645,7 @@ final class SyncEngine {
     }
 
     private func storeSeq() {
+        if inRestoreResync { return }
         let seen = seenSeq ?? repo.lastSeq
         let held = deferred.values.compactMap(\.seq).min().map { min(seen, $0 - 1) } ?? seen
         if repo.lastSeq != held { repo.lastSeq = held }

@@ -1039,11 +1039,19 @@ class SyncConnectionTest {
         assertTrue(engine.applySnapshot(emptyList(), seq = 9))
         assertEquals(0L, repo.lastSeq)
 
-        // Recreate the engine (simulating an app relaunch before the since=0 snapshot arrives).
-        val relaunched = com.charles.bento.core.notes.SyncEngine(repo).also { it.device = "A" }
-
+        val firstNote = com.charles.bento.core.notes.Note(id = "n-first", body = "first", createdAt = 1, updatedAt = 150, seq = 1, device = "B")
         val tombstone = com.charles.bento.core.notes.Note(id = "n1", body = "", createdAt = 1, updatedAt = 200, deleted = true, seq = 9, device = "B")
-        assertFalse(relaunched.applySnapshot(listOf(tombstone), seq = 9))
+
+        // Interrupt the restore snapshot right after the first note (seq 1) is saved.
+        val interrupted = com.charles.bento.core.notes.SyncEngine(repo).also { it.device = "A" }
+        interrupted.onRemoteChange = { note, _ -> if (note.id == "n-first") throw IllegalStateException("simulated exit") }
+        runCatching { interrupted.applySnapshot(listOf(firstNote, tombstone), seq = 9) }
+        assertEquals(1L, repo.note("n-first")?.seq)
+        assertEquals(0L, repo.lastSeq, "lastSeq must stay 0 until the full restore snapshot commits")
+
+        // Relaunch from the interrupted repo: the seq 9 tombstone must still be applied.
+        val relaunched = com.charles.bento.core.notes.SyncEngine(repo).also { it.device = "A" }
+        assertFalse(relaunched.applySnapshot(listOf(firstNote, tombstone), seq = 9))
         assertEquals(true, repo.note("n1")?.deleted)
         assertEquals(9L, repo.note("n1")?.seq)
         assertEquals(9L, repo.lastSeq)
