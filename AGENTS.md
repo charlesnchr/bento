@@ -28,7 +28,10 @@ Never leave a Bento PR open as the finished state. Work is not done until the PR
 3. Run a dual-agent review loop on the PR in parallel using `delegate_task` (`role: "review"`):
    - One Codex reviewer (latest GPT Sol model, e.g. `gpt-6.2-sol`)
    - One Claude reviewer (Claude Opus 5.5, `claude-opus-5-5`)
-   Confirm provider IDs and model slugs with `orchestrator_capabilities` first. Address every material finding, re-run verification, push, and launch a new review round (new `delegate_task` calls with the original brief, prior findings, and responses) until both reviewers approve.
+   Confirm provider IDs and model slugs with `orchestrator_capabilities` first.
+   - **Round 1 (full PR):** Both reviewers inspect `origin/main...HEAD`. Fix real bugs and regressions; defer pre-existing flaws or compound multi-step corner cases out of scope for the task to a GitHub issue rather than expanding a bugfix into a protocol rewrite.
+   - **Rounds 2 to 3 (delta-only):** Pass only the fix diff (`<last-reviewed-sha>..<HEAD>`) plus prior findings and dispositions (including deferred issues). Only re-run a reviewer that requested changes (skip one that already approved unless the fix touched unrelated code). If fixing Round 1 spawns new concurrency races, simplify the invariant instead of stacking flags.
+   - **Hard cap at 3 rounds:** Never silently start Round 4. If Round 3 still lacks approval, stop looping and ask the user whether to merge as-is (with follow-up issues) or keep hardening.
 4. Merge the PR into `main` (squash or merge, and delete the feature branch).
 5. Release or deploy what changed from updated `main`:
    - macOS (`Sources/`): `scripts/release.sh X.Y.Z` on a Mac (bump patch from latest `vX.Y.Z` tag).
