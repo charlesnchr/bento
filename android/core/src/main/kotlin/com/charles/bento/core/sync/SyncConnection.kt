@@ -94,6 +94,7 @@ class SyncConnection(
     private val userAgent: String = "Bento-Android/1",
     private val log: (String) -> Unit = {},
     private val now: () -> Long = System::currentTimeMillis,
+    private val helloTimeoutMs: Long = 20_000L,
 ) {
     private val _status = MutableStateFlow(SyncStatus())
     val status: StateFlow<SyncStatus> = _status.asStateFlow()
@@ -116,7 +117,9 @@ class SyncConnection(
     private var pollJob: Job? = null
     private var wsRetryJob: Job? = null
     private var pingCheckJob: Job? = null
+    private var helloCheckJob: Job? = null
     private var ackWatchJob: Job? = null
+    private var healthJob: Job? = null
 
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -135,8 +138,9 @@ class SyncConnection(
     fun stop() {
         running = false
         generation++
-        listOf(retryJob, sendJob, pollJob, wsRetryJob, pingCheckJob, ackWatchJob).forEach { it?.cancel() }
-        retryJob = null; sendJob = null; pollJob = null; wsRetryJob = null; pingCheckJob = null; ackWatchJob = null
+        listOf(retryJob, sendJob, pollJob, wsRetryJob, pingCheckJob, helloCheckJob, ackWatchJob, healthJob).forEach { it?.cancel() }
+        retryJob = null; sendJob = null; pollJob = null; wsRetryJob = null
+        pingCheckJob = null; helloCheckJob = null; ackWatchJob = null; healthJob = null
         debounceStart = null
         ws?.close(1001, null)
         ws = null
@@ -174,8 +178,9 @@ class SyncConnection(
     fun networkChanged(available: Boolean) {
         if (!running || !available) return
         when (status.value.state) {
-            SyncState.Offline -> { backoffSeconds = 1.0; connect() }
+            SyncState.Offline, SyncState.Connecting -> { backoffSeconds = 1.0; connect() }
             SyncState.Connected -> verifyConnection()
+            SyncState.Polling -> if (ws != null && !helloDone) connect()
             else -> {}
         }
     }
@@ -184,12 +189,19 @@ class SyncConnection(
 
     private fun connect() {
         if (!running) return
-        retryJob?.cancel()
+        retryJob?.cancel(); retryJob = null
+        helloCheckJob?.cancel(); helloCheckJob = null
+        pingCheckJob?.cancel(); pingCheckJob = null
+        ackWatchJob?.cancel(); ackWatchJob = null
+        healthJob?.cancel(); healthJob = null
         ws?.let { old ->
             ws = null
             old.close(1001, null)
             sync.reset()
         }
+        helloDone = false
+        generation++
+        val gen = generation
         val e = endpoint()
         if (e == null) { stop(); return }
         token = e.token?.trim()?.takeIf { it.isNotEmpty() }
@@ -204,13 +216,10 @@ class SyncConnection(
             setState(SyncState.Offline, reason = "bad server URL")
             return
         }
-        if (sync.needsCollections && !collectionsOK) { verifyCollections(); return }
+        if (sync.needsCollections && !collectionsOK) { verifyCollections(gen); return }
         val url = b.newBuilder().addPathSegments("v1/sync").build().toString()
             .replaceFirst("https://", "wss://").replaceFirst("http://", "ws://")
         if (status.value.state != SyncState.Polling) setState(SyncState.Connecting)
-        generation++
-        helloDone = false
-        val gen = generation
         val req = Request.Builder().url(url)
             .header("Authorization", "Bearer $token")
             .header("User-Agent", userAgent)
@@ -224,6 +233,7 @@ class SyncConnection(
             if (sync.needsCollections) put("collections", JsonArray(listOf(JsonPrimitive(sync.collection))))
         }
         socket.send(hello.toString())
+        watchHello(socket, gen)
     }
 
     private inner class Listener(private val gen: Int) : WebSocketListener() {
@@ -261,6 +271,7 @@ class SyncConnection(
         val obj = runCatching { json.parseToJsonElement(text) as? JsonObject }.getOrNull() ?: return
         when (obj.wireString("type")) {
             "snapshot" -> {
+                helloCheckJob?.cancel(); helloCheckJob = null
                 val docs = (obj["notes"] as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }
                 val seq = obj.wireLong("seq") ?: 0
                 if (sync.applySnapshot(docs, seq)) {
@@ -317,8 +328,24 @@ class SyncConnection(
         }
     }
 
+    /** Bounds how long a connecting socket can wait for its initial snapshot. */
+    private fun watchHello(socket: WebSocket, gen: Int) {
+        helloCheckJob?.cancel()
+        helloCheckJob = scope.launch {
+            delay(helloTimeoutMs)
+            helloCheckJob = null
+            if (!running || gen != generation || socket !== ws || helloDone) return@launch
+            log("${sync.collection}: no snapshot; reconnecting")
+            connectionLost("timeout", wasUpgradeFailure = true)
+        }
+    }
+
     private fun connectionLost(error: String, wasUpgradeFailure: Boolean) {
         if (!running) return
+        helloCheckJob?.cancel(); helloCheckJob = null
+        pingCheckJob?.cancel(); pingCheckJob = null
+        ackWatchJob?.cancel(); ackWatchJob = null
+        healthJob?.cancel(); healthJob = null
         ws?.cancel()
         ws = null
         helloDone = false
@@ -333,9 +360,10 @@ class SyncConnection(
         }
         // Only a WebSocket-specific failure (REST reachable) counts towards the polling
         // fallback; a server that is simply down keeps the normal reconnect backoff.
-        scope.launch {
+        healthJob = scope.launch {
             val reachable = health()?.containsKey("ok") == true
             if (!running || gen != generation || ws != null) return@launch
+            healthJob = null
             if (reachable) wsFailures++
             if (wsFailures >= 3) {
                 enterPollingFallback()
@@ -347,12 +375,13 @@ class SyncConnection(
     }
 
     /** Collections other than `notes` need a server that has them, or it would store our documents as notes. */
-    private fun verifyCollections() {
+    private fun verifyCollections(gen: Int) {
         if (status.value.state != SyncState.Polling) setState(SyncState.Connecting)
-        val gen = generation
-        scope.launch {
+        healthJob?.cancel()
+        healthJob = scope.launch {
             val h = health()
             if (!running || gen != generation || ws != null) return@launch
+            healthJob = null
             when {
                 h?.wireBool("collections") == true -> { collectionsOK = true; connect() }
                 h != null -> {
@@ -381,6 +410,10 @@ class SyncConnection(
     }
 
     private fun unauthorized() {
+        helloCheckJob?.cancel(); helloCheckJob = null
+        pingCheckJob?.cancel(); pingCheckJob = null
+        ackWatchJob?.cancel(); ackWatchJob = null
+        healthJob?.cancel(); healthJob = null
         ws?.cancel()
         ws = null
         helloDone = false

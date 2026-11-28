@@ -181,6 +181,113 @@ class SyncConnectionTest {
         onEngine { b.edit("n5", "from B"); cb.localChange() }
         waitFor("A polled B's change", timeoutMs = 30_000) { a.body("n5") == "from B" }
     }
+
+    @Test
+    fun helloTimeoutRecoversFromStalledSnapshot() = runBlocking {
+        val stub = StallingSyncStub(stallSnapshots = 1)
+        try {
+            val a = TestSync("todos", "A")
+            val ca = SyncConnection(
+                a, http, scope,
+                { SyncEndpoint("http://127.0.0.1:${stub.port}", token) },
+                helloTimeoutMs = 300L,
+            ).also { connections += it }
+            onEngine { ca.start() }
+            waitFor("connected after hello timeout", timeoutMs = 10_000) { ca.status.value.isLive }
+            assertTrue(stub.wsAttempts >= 2, "expected reconnect after stalled snapshot, got ${stub.wsAttempts}")
+        } finally {
+            stub.stop()
+        }
+    }
+
+    @Test
+    fun networkChangeRecoversFromStalledConnecting() = runBlocking {
+        val stub = StallingSyncStub(stallSnapshots = 1)
+        try {
+            val a = TestSync("todos", "A")
+            val ca = SyncConnection(
+                a, http, scope,
+                { SyncEndpoint("http://127.0.0.1:${stub.port}", token) },
+                helloTimeoutMs = 60_000L,
+            ).also { connections += it }
+            onEngine { ca.start() }
+            waitFor("stalled in connecting", timeoutMs = 5_000) { stub.wsAttempts == 1 && ca.status.value.state == SyncState.Connecting }
+            onEngine { ca.networkChanged(true) }
+            waitFor("connected after network change", timeoutMs = 5_000) { ca.status.value.isLive }
+            assertEquals(2, stub.wsAttempts)
+        } finally {
+            stub.stop()
+        }
+    }
+}
+
+/** Loopback HTTP/WebSocket stub that drops the initial snapshot on the first N upgrades. */
+private class StallingSyncStub(private val stallSnapshots: Int) {
+    private val server = ServerSocket(0)
+    val port: Int = server.localPort
+    @Volatile var wsAttempts = 0
+        private set
+    @Volatile private var stopped = false
+    private val sockets = java.util.Collections.synchronizedList(mutableListOf<java.net.Socket>())
+    private val thread = Thread {
+        while (!stopped) {
+            val s = runCatching { server.accept() }.getOrNull() ?: break
+            sockets += s
+            Thread { handle(s) }.apply { isDaemon = true; start() }
+        }
+    }.apply { isDaemon = true; start() }
+
+    private fun handle(s: java.net.Socket) {
+        try {
+            val reader = s.getInputStream().bufferedReader()
+            val reqLine = reader.readLine() ?: return
+            var wsKey: String? = null
+            while (true) {
+                val line = reader.readLine() ?: break
+                if (line.isEmpty()) break
+                if (line.startsWith("Sec-WebSocket-Key:", ignoreCase = true)) {
+                    wsKey = line.substringAfter(':').trim()
+                }
+            }
+            val out = s.getOutputStream()
+            if (reqLine.startsWith("GET /v1/health")) {
+                val body = """{"ok":true,"collections":true,"seq":1}""".toByteArray()
+                out.write(("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n").toByteArray())
+                out.write(body)
+                out.flush()
+                s.close()
+                return
+            }
+            if (wsKey != null) {
+                val sha1 = java.security.MessageDigest.getInstance("SHA-1")
+                    .digest((wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").toByteArray())
+                val accept = java.util.Base64.getEncoder().encodeToString(sha1)
+                out.write(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n").toByteArray())
+                out.flush()
+                val attempt = synchronized(this) { ++wsAttempts }
+                if (attempt <= stallSnapshots) {
+                    // Stay open without sending a snapshot until closed or stopped.
+                    while (!stopped && s.getInputStream().read() != -1) { /* drain */ }
+                } else {
+                    val payload = """{"type":"snapshot","notes":[],"seq":1}""".toByteArray()
+                    out.write(byteArrayOf(0x81.toByte(), payload.size.toByte()))
+                    out.write(payload)
+                    out.flush()
+                    while (!stopped && s.getInputStream().read() != -1) { /* keep alive */ }
+                }
+            }
+        } catch (_: Exception) {
+        } finally {
+            runCatching { s.close() }
+        }
+    }
+
+    fun stop() {
+        stopped = true
+        runCatching { server.close() }
+        synchronized(sockets) { sockets.forEach { runCatching { it.close() } } }
+        thread.join(2_000)
+    }
 }
 
 /** Last-writer-wins stand-in for an engine: enough to exercise the transport. */

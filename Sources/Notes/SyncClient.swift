@@ -123,6 +123,10 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
     private var pathInitialized = false
     private var wakeObserver: NSObjectProtocol?
     private var pingCheck: DispatchWorkItem?
+    private var helloCheck: DispatchWorkItem?
+    private var healthTask: URLSessionDataTask?
+    /// How long to wait for the initial snapshot after opening a WebSocket.
+    var helloTimeout: TimeInterval = 20
     /// Last successful REST poll (polling fallback): puts go out right after one.
     private var lastPoll: Date?
     /// The server answered after a (re)connect (images go out then).
@@ -172,7 +176,9 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
         sendWork?.cancel(); sendWork = nil
         debounceStart = nil
         pingCheck?.cancel(); pingCheck = nil
+        helloCheck?.cancel(); helloCheck = nil
         ackWatch?.cancel(); ackWatch = nil
+        healthTask?.cancel(); healthTask = nil
         pollTimer?.invalidate(); pollTimer = nil
         wsRetryTimer?.invalidate(); wsRetryTimer = nil
         task?.cancel(with: .goingAway, reason: nil)
@@ -248,13 +254,20 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
 
     private func connect() {
         guard running else { return }
-        retryWork?.cancel()
+        retryWork?.cancel(); retryWork = nil
+        helloCheck?.cancel(); helloCheck = nil
+        pingCheck?.cancel(); pingCheck = nil
+        ackWatch?.cancel(); ackWatch = nil
+        healthTask?.cancel(); healthTask = nil
         // never keep two sockets: drop an attempt that is still in flight
         if let old = task {
             task = nil
             old.cancel(with: .goingAway, reason: nil)
             engine.reset()
         }
+        helloDone = false
+        generation += 1
+        let gen = generation
         token = loadToken()
         guard let token else {
             status.state = .noToken
@@ -277,15 +290,14 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         req.timeoutInterval = 20
         if status.state != .polling { status.state = .connecting }
-        generation += 1
-        helloDone = false
         let t = session.webSocketTask(with: req)
         // The hello snapshot carries every changed note (up to 1 MB each) in one message.
         t.maximumMessageSize = 256 * 1024 * 1024
         task = t
         t.resume()
-        receive(on: t, gen: generation)
+        receive(on: t, gen: gen)
         send(["type": "hello", "since": engine.repo.lastSeq, "device": device])
+        watchHello(on: t, gen: gen)
     }
 
     func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol protocol: String?) {
@@ -328,6 +340,7 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
               let type = obj["type"] as? String else { return }
         switch type {
         case "snapshot":
+            helloCheck?.cancel(); helloCheck = nil
             let notes = (obj["notes"] as? [Any] ?? []).compactMap(NoteWire.decode)
             let seq = (obj["seq"] as? NSNumber)?.int64Value ?? 0
             if engine.applySnapshot(notes, seq: seq) {
@@ -411,8 +424,26 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 20, execute: w)
     }
 
+    /// Bounds how long a connecting socket can wait for its initial snapshot (sleep or a
+    /// silent drop right after upgrade can leave `URLSessionWebSocketTask.receive` hanging).
+    private func watchHello(on t: URLSessionWebSocketTask, gen: Int) {
+        helloCheck?.cancel()
+        let w = DispatchWorkItem { [weak self] in
+            guard let self, gen == self.generation, t === self.task, !self.helloDone else { return }
+            self.helloCheck = nil
+            self.log.info("No snapshot; reconnecting")
+            self.connectionLost(error: "timeout", wasUpgradeFailure: true)
+        }
+        helloCheck = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + helloTimeout, execute: w)
+    }
+
     private func connectionLost(error: String, wasUpgradeFailure: Bool) {
         guard running else { return }
+        helloCheck?.cancel(); helloCheck = nil
+        pingCheck?.cancel(); pingCheck = nil
+        ackWatch?.cancel(); ackWatch = nil
+        healthTask?.cancel(); healthTask = nil
         task?.cancel(with: .goingAway, reason: nil)
         task = nil
         helloDone = false
@@ -428,6 +459,7 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
         // fallback; a server that is simply down keeps the normal reconnect backoff.
         checkHealth { [weak self] reachable in
             guard let self, self.running, gen == self.generation, self.task == nil else { return }
+            self.healthTask = nil
             if reachable { self.wsFailures += 1 }
             if self.wsFailures >= 3 {
                 self.enterPollingFallback()
@@ -440,15 +472,22 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
 
     private func checkHealth(_ done: @escaping (Bool) -> Void) {
         guard let base = baseURL, let url = URL(string: base.absoluteString + "/v1/health") else { done(false); return }
+        healthTask?.cancel()
         var req = URLRequest(url: url)
         req.timeoutInterval = 8
-        session.dataTask(with: req) { data, resp, _ in
+        let dt = session.dataTask(with: req) { data, resp, _ in
             let ok = (resp as? HTTPURLResponse)?.statusCode == 200 && data.map { String(decoding: $0, as: UTF8.self).contains("\"ok\"") } == true
             DispatchQueue.main.async { done(ok) }
-        }.resume()
+        }
+        healthTask = dt
+        dt.resume()
     }
 
     private func unauthorized() {
+        helloCheck?.cancel(); helloCheck = nil
+        pingCheck?.cancel(); pingCheck = nil
+        ackWatch?.cancel(); ackWatch = nil
+        healthTask?.cancel(); healthTask = nil
         task?.cancel(with: .goingAway, reason: nil)
         task = nil
         helloDone = false
@@ -678,23 +717,39 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
         }
         if wakeObserver == nil {
             wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-                self?.verifyConnection()
-                if case .offline = self?.status.state { self?.backoff = 1; self?.connect() }
+                self?.handleWake()
             }
         }
     }
 
-    private func pathChanged(_ satisfied: Bool) {
+    func handleWake() {
+        guard running else { return }
+        switch status.state {
+        case .connected:
+            verifyConnection()
+        case .offline, .connecting:
+            backoff = 1
+            connect()
+        case .polling:
+            if task != nil && !helloDone { connect() }
+        default:
+            break
+        }
+    }
+
+    func pathChanged(_ satisfied: Bool) {
         // The monitor reports the current path once right after starting; ignore that.
         guard pathInitialized else { pathInitialized = true; lastPathSatisfied = satisfied; return }
         lastPathSatisfied = satisfied
         guard running, satisfied else { return }
         switch status.state {
-        case .offline:
+        case .offline, .connecting:
             backoff = 1
             connect()
         case .connected:
             verifyConnection() // interface changed (Wi-Fi switch, VPN): make sure the socket survived
+        case .polling:
+            if task != nil && !helloDone { connect() }
         default:
             break
         }
