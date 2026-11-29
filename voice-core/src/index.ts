@@ -9,7 +9,7 @@
 // what was kept since its last call: a recording any host can replay (replay.ts).
 
 import { Call } from "./call.ts";
-import { CAPTIONS_MODEL, MODEL, TEXT_MODEL, VOICE } from "./setup.ts";
+import { CAPTIONS_MODEL, GPT_LIVE_MODEL, GPT_LIVE_VOICE, MODEL, TEXT_MODEL, VOICE } from "./setup.ts";
 import type { CallConfig, Captions, Command, Event } from "./types.ts";
 
 declare const __VERSION__: string;
@@ -72,8 +72,10 @@ const CAPTIONS: Captions = { model: CAPTIONS_MODEL, idle: 20, linger: 4 };
 /** [given] over the defaults; nested objects (mic, voiceCommands, limits) merge a level deep. */
 export function configFrom(given: Partial<CallConfig> & Record<string, unknown>): CallConfig {
   const base = defaults();
+  const isGptLive = given.api === "gpt-live";
   return {
     ...base,
+    ...(isGptLive ? { model: GPT_LIVE_MODEL, voice: GPT_LIVE_VOICE } : {}),
     ...given,
     text: { ...base.text, ...(given.text ?? {}) },
     mic: { ...base.mic, ...(given.mic ?? {}) },

@@ -90,11 +90,14 @@ export class Sim {
         case "ws.send": {
           const s = this.sockets.get(c.sid)!;
           s.sent.push(c.data);
-          if (!c.data.startsWith('{"setup"')) break;
-          if (this.captionSids.includes(c.sid)) {
-            const answer = [...this.captioner];
-            this.later.push(() => { for (const frame of answer) if (!s.closed) this.gemini(frame, c.sid); });
-          } else if (this.autoSetup) this.later.push(() => this.gemini({ setupComplete: {} }, c.sid));
+          if (c.data.startsWith('{"setup"')) {
+            if (this.captionSids.includes(c.sid)) {
+              const answer = [...this.captioner];
+              this.later.push(() => { for (const frame of answer) if (!s.closed) this.gemini(frame, c.sid); });
+            } else if (this.autoSetup) this.later.push(() => this.gemini({ setupComplete: {} }, c.sid));
+          } else if (c.data.startsWith('{"type":"session.start"') && this.autoSetup) {
+            this.later.push(() => this.gemini({ type: "session.started", session: { id: `sess_${c.sid}` } }, c.sid));
+          }
           break;
         }
         case "ws.close": this.sockets.get(c.sid)!.closed = true; break;

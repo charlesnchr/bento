@@ -152,6 +152,49 @@ export function gain(pcm: Uint8Array, db: number, ceiling = 0.9): Uint8Array {
   return out;
 }
 
+/** Max absolute int16 sample value (0 to 32768). */
+export function peak(pcm: Uint8Array): number {
+  let max = 0;
+  for (let i = 0; i + 1 < pcm.length; i += 2) {
+    const a = Math.abs(sample(pcm, i));
+    if (a > max) max = a;
+  }
+  return max;
+}
+
+/**
+ * Stateful 16 kHz -> 24 kHz linear resampler for PCM16 mono (exact 3:2 ratio).
+ * Keeps the last input sample and fractional phase (0..2 thirds) across chunks so
+ * arbitrary frame sizes produce click-free output with zero drift.
+ */
+export interface ResamplerState { prev: number; phase: number }
+
+export function resample16to24(pcm: Uint8Array, state: ResamplerState): Uint8Array {
+  const n = Math.floor(pcm.length / 2);
+  if (n === 0) return new Uint8Array(0);
+  // Maximum possible output samples for n inputs at 3:2 is Math.ceil((n * 3) / 2) + 1.
+  const out = new Uint8Array((Math.ceil((n * 3) / 2) + 1) * 2);
+  let o = 0;
+  let prev = state.prev;
+  let phase = state.phase;
+  for (let i = 0; i < n; i++) {
+    const cur = sample(pcm, i * 2);
+    while (phase < 3) {
+      const v = phase === 0 ? prev : Math.round(((3 - phase) * prev + phase * cur) / 3);
+      const clamped = v < -32768 ? -32768 : v > 32767 ? 32767 : v;
+      const u = clamped & 0xffff;
+      out[o++] = u & 0xff;
+      out[o++] = u >> 8;
+      phase += 2;
+    }
+    phase -= 3;
+    prev = cur;
+  }
+  state.prev = prev;
+  state.phase = phase;
+  return out.subarray(0, o);
+}
+
 export function zeros(length: number): Uint8Array {
   return new Uint8Array(length);
 }

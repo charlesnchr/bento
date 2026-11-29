@@ -393,8 +393,11 @@ result goes in as a turn.
 - A chat and a call don't share tasks: one main thread that moves between text and voice with its
   tasks (the core switching medium, as it already leaves and rejoins the model for standby) is the
   step after this. The Mac's assistant window doesn't use the typed chat.
-- Only Gemini Live. GPT-Live and Grok, which the Echo and the Mac also use, would be provider
-  adapters next to the Gemini one in `call.ts`.
+- Azure GPT-Live (`api: "gpt-live"`, `src/gptLive.ts`) runs alongside Gemini Live and Vertex through
+  the same core state machine, upsampling 16 kHz mic audio to 24 kHz, filtering continuous silent
+  output frames, and using Responses delegation (`gpt-5.4-mini` by default) for full tool, coding
+  agent, typed-turn, and async result parity (`--api gpt-live` in `dev/talk.ts`, or Settings →
+  Voice model / saying "switch to GPT-Live" on the web surface). Grok remains Echo-only for now.
 - Loading the dev server's build from Android and the Mac at call start (a debug setting) is
   designed for but not wired.
 - The web page's audio was tested with a recorded clip in place of the microphone, not with a

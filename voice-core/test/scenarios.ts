@@ -424,4 +424,58 @@ export const scenarios: Record<string, () => Sim> = {
     s.push({ type: "stop" });
     return s;
   },
+
+  /** Azure GPT-Live: 16->24 kHz audio, silent frame filtering, Responses delegation, async result, standby and comeback. */
+  "gpt-live": () => {
+    const loud24k = Buffer.alloc(4800);
+    for (let i = 0; i < loud24k.length; i += 2) loud24k.writeInt16LE((i / 2) % 2 === 0 ? 4000 : -4000, i);
+    const silent24k = Buffer.alloc(4800);
+    const s = new Sim({
+      micEvery: 0.1,
+      micBytes: 32,
+      config: {
+        limits: fast,
+        api: "gpt-live",
+        platform: "web",
+        device: "browser",
+        handOff: "named",
+        supervise: true,
+        standbyAfter: 1,
+        codingAgent: { projects: ["Bento"] },
+      } as any,
+    });
+    s.advance(0.1);
+    s.gemini({ type: "session.output_audio.delta", delta: silent24k.toString("base64") });
+    s.advance(0.2);
+    s.gemini({ type: "session.input_transcript.delta", delta: "Check the weather ", start_ms: 100, end_ms: 400 });
+    s.advance(0.1);
+    s.gemini({ type: "session.input_transcript.delta", delta: "in Copenhagen.", start_ms: 400, end_ms: 800 });
+    s.advance(0.2);
+    s.gemini({ type: "response.event", event: { type: "response.created" } });
+    s.gemini({
+      type: "response.event",
+      event: {
+        type: "response.output_item.done",
+        item: { type: "function_call", call_id: "call_1", name: "ask_hermes", arguments: JSON.stringify({ label: "Copenhagen weather" }) },
+      },
+    });
+    s.gemini({ type: "response.event", event: { type: "response.completed" } });
+    s.advance(0.4);
+    s.gemini({ type: "session.output_transcript.delta", delta: "Hermes is checking Copenhagen weather.", start_ms: 1200, end_ms: 1800 });
+    s.gemini({ type: "session.output_audio.delta", delta: loud24k.toString("base64") });
+    s.gemini({ type: "response.event", event: { type: "response.completed" } });
+    s.advance(0.2);
+    s.gemini({ type: "session.output_audio.delta", delta: silent24k.toString("base64") });
+    s.advance(0.9);
+    s.advance(1.5);
+    s.complete("12 degrees and sunny in Copenhagen.");
+    s.advance(0.5);
+    s.gemini({ type: "session.output_transcript.delta", delta: "It's 12 degrees and sunny in Copenhagen.", start_ms: 100, end_ms: 900 });
+    s.gemini({ type: "session.output_audio.delta", delta: loud24k.toString("base64") });
+    s.gemini({ type: "response.event", event: { type: "response.completed" } });
+    s.advance(0.2);
+    s.gemini({ type: "session.output_audio.delta", delta: silent24k.toString("base64") });
+    s.advance(1.0);
+    return s;
+  },
 };

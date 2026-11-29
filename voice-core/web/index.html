@@ -255,6 +255,13 @@
       <div class="setting-group">
         <div class="setting-group-title">Voice and audio</div>
         <label class="setting-row">
+          <span class="setting-text"><strong>Voice model</strong><small id="provider-help">Applied on the next call, or say “switch to GPT-Live” / “switch to Gemini”.</small></span>
+          <select id="provider">
+            <option value="gemini">Gemini Live</option>
+            <option value="gpt-live">Azure GPT-Live</option>
+          </select>
+        </label>
+        <label class="setting-row">
           <span class="setting-text"><strong>Voice</strong><small>Applied on the next call.</small></span>
           <select id="voice">
             <option>Charon</option><option>Puck</option><option>Kore</option><option>Fenrir</option><option>Aoede</option>
