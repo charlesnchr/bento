@@ -160,7 +160,12 @@ public final class FieldSyncClient: NSObject, URLSessionWebSocketDelegate {
 
     private var task: URLSessionWebSocketTask?
     private var helloDone = false
+    /// Versions sent over the current WebSocket, per doc id, so WS acks/errors never consume
+    /// a REST put that is still in flight from polling fallback.
+    private var wsInflight: [String: [Int64]] = [:]
     private var generation = 0
+    /// Incremented whenever `engine.reset()` clears in-flight writes, invalidating late REST PUT replies.
+    private var restEpoch = 0
     private var retryWork: DispatchWorkItem?
     private var sendWork: DispatchWorkItem?
     private var pollTimer: Timer?
@@ -173,6 +178,12 @@ public final class FieldSyncClient: NSObject, URLSessionWebSocketDelegate {
     private var pathInitialized = false
     private var wakeObserver: NSObjectProtocol?
     private var pingCheck: DispatchWorkItem?
+    private var helloCheck: DispatchWorkItem?
+    private var healthTask: URLSessionDataTask?
+    private var helloTimeouts = 0
+    /// Initial and capped deadlines for receiving the first snapshot after opening a WebSocket.
+    var helloTimeout: TimeInterval = 20
+    var maxHelloTimeout: TimeInterval = 120
     /// Last successful REST poll (polling fallback): puts go out right after one.
     private var lastPoll: Date?
     /// The server said it has collections (`/v1/health`). An older one would file documents
@@ -227,17 +238,26 @@ public final class FieldSyncClient: NSObject, URLSessionWebSocketDelegate {
         sendWork?.cancel(); sendWork = nil
         debounceStart = nil
         pingCheck?.cancel(); pingCheck = nil
+        helloCheck?.cancel(); helloCheck = nil
         ackWatch?.cancel(); ackWatch = nil
+        healthTask?.cancel(); healthTask = nil
         pollTimer?.invalidate(); pollTimer = nil
         wsRetryTimer?.invalidate(); wsRetryTimer = nil
         task?.cancel(with: .goingAway, reason: nil)
         task = nil
         helloDone = false
-        engine.reset()
+        helloTimeouts = 0
+        wsInflight.removeAll()
+        resetInflight()
         pathMonitor?.cancel(); pathMonitor = nil
         pathInitialized = false
         if let o = wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(o) }
         wakeObserver = nil
+    }
+
+    private func resetInflight() {
+        restEpoch += 1
+        engine.reset()
     }
 
     public func restart() {
@@ -288,13 +308,22 @@ public final class FieldSyncClient: NSObject, URLSessionWebSocketDelegate {
 
     private func connect() {
         guard running else { return }
-        retryWork?.cancel()
+        retryWork?.cancel(); retryWork = nil
+        helloCheck?.cancel(); helloCheck = nil
+        pingCheck?.cancel(); pingCheck = nil
+        ackWatch?.cancel(); ackWatch = nil
+        healthTask?.cancel(); healthTask = nil
         // never keep two sockets: drop an attempt that is still in flight
         if let old = task {
+            let preserveRestInflight = status.state == .polling && !helloDone
             task = nil
             old.cancel(with: .goingAway, reason: nil)
-            engine.reset()
+            wsInflight.removeAll()
+            if !preserveRestInflight { resetInflight() }
         }
+        helloDone = false
+        generation += 1
+        let gen = generation
         token = loadToken()
         guard let token else {
             status.state = .noToken
@@ -310,7 +339,7 @@ public final class FieldSyncClient: NSObject, URLSessionWebSocketDelegate {
             status.state = .offline("isolated instance syncs with local servers only")
             return
         }
-        guard collectionsOK else { verifyCollections(); return }
+        guard collectionsOK else { verifyCollections(gen: gen); return }
         comps.scheme = comps.scheme == "http" ? "ws" : "wss"
         comps.path = (comps.path.isEmpty ? "" : comps.path) + "/v1/sync"
         guard let url = comps.url else { return }
@@ -318,16 +347,15 @@ public final class FieldSyncClient: NSObject, URLSessionWebSocketDelegate {
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         req.timeoutInterval = 20
         if status.state != .polling { status.state = .connecting }
-        generation += 1
-        helloDone = false
         let t = session.webSocketTask(with: req)
         // The hello snapshot carries every document in one message.
         t.maximumMessageSize = 256 * 1024 * 1024
         task = t
         t.resume()
-        receive(on: t, gen: generation)
+        receive(on: t, gen: gen)
         // since 0: the full set on every connection, reconciled by the engine
         send(["type": "hello", "since": 0, "device": device, "collections": [wire.collection]])
+        watchHello(on: t, gen: gen)
     }
 
     public func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol protocol: String?) {
@@ -370,6 +398,9 @@ public final class FieldSyncClient: NSObject, URLSessionWebSocketDelegate {
               let type = obj["type"] as? String else { return }
         switch type {
         case "snapshot":
+            helloCheck?.cancel(); helloCheck = nil
+            helloTimeouts = 0
+            wsInflight.removeAll()
             applySnapshot(obj["notes"])
             helloDone = true
             engine.clearFailed() // refused puts get another try on every connection
@@ -382,9 +413,9 @@ public final class FieldSyncClient: NSObject, URLSessionWebSocketDelegate {
             markSynced()
             flushSoon(delay: 0)
         case "ack":
-            guard let id = obj["id"] as? String else { return }
+            guard let id = obj["id"] as? String, let version = popWsInflight(id) else { return }
             let accepted = obj["accepted"] as? Bool ?? false
-            engine.ack(id: id, seq: (obj["seq"] as? NSNumber)?.int64Value, accepted: accepted)
+            engine.ack(id: id, seq: (obj["seq"] as? NSNumber)?.int64Value, accepted: accepted, version: version)
             markSynced()
         case "note":
             if let n = wire.decode(obj["note"]) {
@@ -397,11 +428,13 @@ public final class FieldSyncClient: NSObject, URLSessionWebSocketDelegate {
             let msg = obj["message"] as? String ?? "error"
             log.error("Sync server error: \(msg, privacy: .public)")
             status.lastError = msg
-            if let id = obj["id"] as? String { engine.putFailed(id: id) }
+            if let id = obj["id"] as? String, let version = popWsInflight(id) {
+                engine.putFailed(id: id, version: version)
+            }
         default:
             break
         }
-        if !engine.hasInflight { ackWatch?.cancel(); ackWatch = nil }
+        if wsInflight.isEmpty { ackWatch?.cancel(); ackWatch = nil }
         // edits made while puts were in flight, merges to resend after a rejection: all go out with the normal debounce
         if helloDone, sendWork == nil, !engine.docsToSend().isEmpty { scheduleFlush() }
         updatePending()
@@ -442,7 +475,7 @@ public final class FieldSyncClient: NSObject, URLSessionWebSocketDelegate {
         let w = DispatchWorkItem { [weak self] in
             guard let self, t === self.task else { return }
             self.ackWatch = nil
-            guard self.engine.hasInflight else { return }
+            guard !self.wsInflight.isEmpty else { return }
             if Date().timeIntervalSince(self.lastReceive) >= 20 {
                 self.log.info("No ack for 20 s; reconnecting")
                 self.connectionLost(error: "timeout", wasUpgradeFailure: false)
@@ -454,13 +487,41 @@ public final class FieldSyncClient: NSObject, URLSessionWebSocketDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 20, execute: w)
     }
 
+    private var currentHelloTimeout: TimeInterval {
+        let step = status.state == .polling ? max(helloTimeouts, 1) : helloTimeouts
+        let scale = Double(1 << min(step, 4))
+        return min(helloTimeout * scale, max(helloTimeout, maxHelloTimeout))
+    }
+
+    /// Bounds how long a connecting socket can wait for its initial snapshot (sleep or a
+    /// silent drop right after upgrade can leave `URLSessionWebSocketTask.receive` hanging).
+    private func watchHello(on t: URLSessionWebSocketTask, gen: Int) {
+        helloCheck?.cancel()
+        let deadline = currentHelloTimeout
+        let w = DispatchWorkItem { [weak self] in
+            guard let self, gen == self.generation, t === self.task, !self.helloDone else { return }
+            self.helloCheck = nil
+            self.helloTimeouts += 1
+            self.log.info("No snapshot; reconnecting")
+            self.connectionLost(error: "timeout", wasUpgradeFailure: true)
+        }
+        helloCheck = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + deadline, execute: w)
+    }
+
     private func connectionLost(error: String, wasUpgradeFailure: Bool) {
         guard running else { return }
+        let preserveRestInflight = status.state == .polling && !helloDone
+        helloCheck?.cancel(); helloCheck = nil
+        pingCheck?.cancel(); pingCheck = nil
+        ackWatch?.cancel(); ackWatch = nil
+        healthTask?.cancel(); healthTask = nil
         collectionsOK = false // the server may have been replaced (e.g. rolled back): check again
         task?.cancel(with: .goingAway, reason: nil)
         task = nil
         helloDone = false
-        engine.reset()
+        wsInflight.removeAll()
+        if !preserveRestInflight { resetInflight() }
         status.lastError = error
         let gen = generation
         guard wasUpgradeFailure else {
@@ -472,6 +533,7 @@ public final class FieldSyncClient: NSObject, URLSessionWebSocketDelegate {
         // fallback; a server that is simply down keeps the normal reconnect backoff.
         checkHealth { [weak self] reachable in
             guard let self, self.running, gen == self.generation, self.task == nil else { return }
+            self.healthTask = nil
             if reachable { self.wsFailures += 1 }
             if self.wsFailures >= 3 {
                 self.enterPollingFallback()
@@ -482,18 +544,19 @@ public final class FieldSyncClient: NSObject, URLSessionWebSocketDelegate {
         }
     }
 
-    private func verifyCollections() {
+    private func verifyCollections(gen: Int) {
         guard let base = baseURL, let url = URL(string: base.absoluteString + "/v1/health") else { return }
         if status.state != .polling { status.state = .connecting }
+        healthTask?.cancel()
         var req = URLRequest(url: url)
         req.timeoutInterval = 10
-        let gen = generation
-        session.dataTask(with: req) { [weak self] data, resp, err in
+        let dt = session.dataTask(with: req) { [weak self] data, resp, err in
             let obj = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
             let reachable = (resp as? HTTPURLResponse)?.statusCode == 200 && obj?["ok"] != nil
             let supported = obj?["collections"] as? Bool == true
             DispatchQueue.main.async {
                 guard let self, self.running, gen == self.generation, self.task == nil else { return }
+                self.healthTask = nil
                 if supported {
                     self.collectionsOK = true
                     self.connect()
@@ -508,25 +571,37 @@ public final class FieldSyncClient: NSObject, URLSessionWebSocketDelegate {
                     self.scheduleRetry(maxDelay: 60, reason: err?.localizedDescription ?? "health failed")
                 }
             }
-        }.resume()
+        }
+        healthTask = dt
+        dt.resume()
     }
 
     private func checkHealth(_ done: @escaping (Bool) -> Void) {
         guard let base = baseURL, let url = URL(string: base.absoluteString + "/v1/health") else { done(false); return }
+        healthTask?.cancel()
         var req = URLRequest(url: url)
         req.timeoutInterval = 8
-        session.dataTask(with: req) { data, resp, _ in
+        let dt = session.dataTask(with: req) { data, resp, _ in
             let ok = (resp as? HTTPURLResponse)?.statusCode == 200 && data.map { String(decoding: $0, as: UTF8.self).contains("\"ok\"") } == true
             DispatchQueue.main.async { done(ok) }
-        }.resume()
+        }
+        healthTask = dt
+        dt.resume()
     }
 
     private func unauthorized() {
+        let preserveRestInflight = status.state == .polling && !helloDone
+        helloCheck?.cancel(); helloCheck = nil
+        pingCheck?.cancel(); pingCheck = nil
+        ackWatch?.cancel(); ackWatch = nil
+        healthTask?.cancel(); healthTask = nil
         collectionsOK = false
         task?.cancel(with: .goingAway, reason: nil)
         task = nil
         helloDone = false
-        engine.reset()
+        helloTimeouts = 0
+        wsInflight.removeAll()
+        if !preserveRestInflight { resetInflight() }
         // The token may have been rotated: re-read the file and retry (slowly).
         let fresh = loadToken()
         if fresh != nil, fresh != token {
@@ -579,6 +654,13 @@ public final class FieldSyncClient: NSObject, URLSessionWebSocketDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: w)
     }
 
+    private func popWsInflight(_ id: String) -> Int64? {
+        guard var q = wsInflight[id], !q.isEmpty else { return nil }
+        let version = q.removeFirst()
+        wsInflight[id] = q.isEmpty ? nil : q
+        return version
+    }
+
     private func flush() {
         sendWork = nil
         debounceStart = nil
@@ -588,6 +670,7 @@ public final class FieldSyncClient: NSObject, URLSessionWebSocketDelegate {
             for n in notes {
                 if send(["type": "put", "note": wire.encode(n, device: device)]) {
                     engine.markSent(n)
+                    wsInflight[n.id, default: []].append(n.updatedAt)
                 } else {
                     engine.markUnsendable(n)
                     status.lastError = "“\(label(n))” could not be encoded for sync"
@@ -697,17 +780,26 @@ public final class FieldSyncClient: NSObject, URLSessionWebSocketDelegate {
         }.resume()
     }
 
+    private func flushIfLive() {
+        if helloDone, status.state == .connected, sendWork == nil, !engine.docsToSend().isEmpty {
+            scheduleFlush()
+        }
+    }
+
     private func restPut(_ n: FieldDoc) {
         guard let body = try? JSONSerialization.data(withJSONObject: wire.encode(n, device: device)),
               let id = n.id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
               let req = request("/v1/c/\(wire.collection)/\(id)", method: "PUT", body: body) else { return }
+        let epoch = restEpoch
         engine.markSent(n)
         session.dataTask(with: req) { [weak self] data, resp, err in
             DispatchQueue.main.async {
-                guard let self else { return }
+                guard let self, epoch == self.restEpoch else { return }
                 let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
                 guard err == nil, let data, let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                    self.engine.reset()
+                    self.engine.cancelSent(id: n.id, version: n.updatedAt)
+                    self.updatePending()
+                    self.flushIfLive()
                     return
                 }
                 if code == 413 || code == 400 || code == 409 {
@@ -716,13 +808,20 @@ public final class FieldSyncClient: NSObject, URLSessionWebSocketDelegate {
                     self.updatePending()
                     return
                 }
-                guard code == 200 else { self.engine.reset(); self.status.lastError = obj["error"] as? String ?? "HTTP \(code)"; return }
+                guard code == 200 else {
+                    self.engine.cancelSent(id: n.id, version: n.updatedAt)
+                    self.status.lastError = obj["error"] as? String ?? "HTTP \(code)"
+                    self.updatePending()
+                    self.flushIfLive()
+                    return
+                }
                 let stored = self.wire.decode(obj["doc"])
                 let accepted = obj["accepted"] as? Bool ?? false
-                self.engine.ack(id: n.id, seq: accepted ? stored?.seq : nil, accepted: accepted, version: n.updatedAt)
+                self.engine.ack(id: n.id, seq: stored?.seq, accepted: accepted, version: n.updatedAt)
                 if !accepted, let stored { self.engine.applyRemote(stored) }
                 self.markSynced()
                 self.updatePending()
+                self.flushIfLive()
             }
         }.resume()
     }
@@ -740,23 +839,39 @@ public final class FieldSyncClient: NSObject, URLSessionWebSocketDelegate {
         }
         if wakeObserver == nil {
             wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-                self?.verifyConnection()
-                if case .offline = self?.status.state { self?.backoff = 1; self?.connect() }
+                self?.handleWake()
             }
         }
     }
 
-    private func pathChanged(_ satisfied: Bool) {
+    func handleWake() {
+        guard running else { return }
+        switch status.state {
+        case .connected:
+            verifyConnection()
+        case .offline, .connecting:
+            backoff = 1
+            connect()
+        case .polling:
+            if task != nil && !helloDone { connect() }
+        default:
+            break
+        }
+    }
+
+    func pathChanged(_ satisfied: Bool) {
         // The monitor reports the current path once right after starting; ignore that.
         guard pathInitialized else { pathInitialized = true; lastPathSatisfied = satisfied; return }
         lastPathSatisfied = satisfied
         guard running, satisfied else { return }
         switch status.state {
-        case .offline:
+        case .offline, .connecting:
             backoff = 1
             connect()
         case .connected:
             verifyConnection() // interface changed (Wi-Fi switch, VPN): make sure the socket survived
+        case .polling:
+            if task != nil && !helloDone { connect() }
         default:
             break
         }

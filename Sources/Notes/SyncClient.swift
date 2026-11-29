@@ -110,7 +110,17 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
 
     private var task: URLSessionWebSocketTask?
     private var helloDone = false
+    /// Fetch cursor and high-water seq when the current WebSocket sent `hello`, for rollback revalidation.
+    private var helloSinceSeq: Int64 = 0
+    private var helloBaselineSeq: Int64 = 0
+    /// Earliest unapplied `since` cursor shared across WS and REST revalidation so intermediate remote notes aren't skipped.
+    private var pendingSince: Int64?
+    /// Versions sent over the current WebSocket, per note id, so WS acks/errors never consume
+    /// a REST put that is still in flight from polling fallback.
+    private var wsInflight: [String: [Int64]] = [:]
     private var generation = 0
+    /// Incremented whenever `engine.reset()` clears in-flight writes, invalidating late REST PUT replies.
+    private var restEpoch = 0
     private var retryWork: DispatchWorkItem?
     private var sendWork: DispatchWorkItem?
     private var pollTimer: Timer?
@@ -123,6 +133,12 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
     private var pathInitialized = false
     private var wakeObserver: NSObjectProtocol?
     private var pingCheck: DispatchWorkItem?
+    private var helloCheck: DispatchWorkItem?
+    private var healthTask: URLSessionDataTask?
+    private var helloTimeouts = 0
+    /// Initial and capped deadlines for receiving the first snapshot after opening a WebSocket.
+    var helloTimeout: TimeInterval = 20
+    var maxHelloTimeout: TimeInterval = 120
     /// Last successful REST poll (polling fallback): puts go out right after one.
     private var lastPoll: Date?
     /// The server answered after a (re)connect (images go out then).
@@ -172,17 +188,27 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
         sendWork?.cancel(); sendWork = nil
         debounceStart = nil
         pingCheck?.cancel(); pingCheck = nil
+        helloCheck?.cancel(); helloCheck = nil
         ackWatch?.cancel(); ackWatch = nil
+        healthTask?.cancel(); healthTask = nil
         pollTimer?.invalidate(); pollTimer = nil
         wsRetryTimer?.invalidate(); wsRetryTimer = nil
         task?.cancel(with: .goingAway, reason: nil)
         task = nil
         helloDone = false
-        engine.reset()
+        helloTimeouts = 0
+        pendingSince = nil
+        wsInflight.removeAll()
+        resetInflight()
         pathMonitor?.cancel(); pathMonitor = nil
         pathInitialized = false
         if let o = wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(o) }
         wakeObserver = nil
+    }
+
+    private func resetInflight() {
+        restEpoch += 1
+        engine.reset()
     }
 
     func restart() {
@@ -248,13 +274,22 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
 
     private func connect() {
         guard running else { return }
-        retryWork?.cancel()
+        retryWork?.cancel(); retryWork = nil
+        helloCheck?.cancel(); helloCheck = nil
+        pingCheck?.cancel(); pingCheck = nil
+        ackWatch?.cancel(); ackWatch = nil
+        healthTask?.cancel(); healthTask = nil
         // never keep two sockets: drop an attempt that is still in flight
         if let old = task {
+            let preserveRestInflight = status.state == .polling && !helloDone
             task = nil
             old.cancel(with: .goingAway, reason: nil)
-            engine.reset()
+            wsInflight.removeAll()
+            if !preserveRestInflight { resetInflight() }
         }
+        helloDone = false
+        generation += 1
+        let gen = generation
         token = loadToken()
         guard let token else {
             status.state = .noToken
@@ -277,15 +312,17 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         req.timeoutInterval = 20
         if status.state != .polling { status.state = .connecting }
-        generation += 1
-        helloDone = false
         let t = session.webSocketTask(with: req)
         // The hello snapshot carries every changed note (up to 1 MB each) in one message.
         t.maximumMessageSize = 256 * 1024 * 1024
         task = t
         t.resume()
-        receive(on: t, gen: generation)
-        send(["type": "hello", "since": engine.repo.lastSeq, "device": device])
+        receive(on: t, gen: gen)
+        let since = min(engine.repo.lastSeq, pendingSince ?? engine.repo.lastSeq)
+        helloSinceSeq = since
+        helloBaselineSeq = engine.highWaterSeq
+        send(["type": "hello", "since": since, "device": device])
+        watchHello(on: t, gen: gen)
     }
 
     func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol protocol: String?) {
@@ -328,10 +365,26 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
               let type = obj["type"] as? String else { return }
         switch type {
         case "snapshot":
+            helloCheck?.cancel(); helloCheck = nil
+            helloTimeouts = 0
+            wsInflight.removeAll()
             let notes = (obj["notes"] as? [Any] ?? []).compactMap(NoteWire.decode)
             let seq = (obj["seq"] as? NSNumber)?.int64Value ?? 0
+            let needRevalidate = seq < engine.highWaterSeq && seq >= helloBaselineSeq
+            let missedPending = pendingSince.map { helloSinceSeq > $0 } ?? false
+            if needRevalidate || missedPending {
+                // Either a concurrent REST PUT ack raised highWaterSeq while this hello was in flight,
+                // or an earlier revalidation requires a lower `since` than this hello requested.
+                if needRevalidate { pendingSince = min(pendingSince ?? helloSinceSeq, helloSinceSeq) }
+                connect()
+                return
+            }
+            if let p = pendingSince, helloSinceSeq <= p { pendingSince = nil }
             if engine.applySnapshot(notes, seq: seq) {
                 log.info("Server seq went backwards (\(seq)); resyncing from 0")
+                lastPoll = nil
+                pendingSince = nil
+                resetInflight()
                 task?.cancel(with: .normalClosure, reason: nil)
                 connect()
                 return
@@ -347,9 +400,9 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
             flushSoon(delay: 0)
             onConnected?()
         case "ack":
-            guard let id = obj["id"] as? String else { return }
+            guard let id = obj["id"] as? String, let version = popWsInflight(id) else { return }
             let accepted = obj["accepted"] as? Bool ?? false
-            engine.ack(id: id, seq: (obj["seq"] as? NSNumber)?.int64Value, accepted: accepted)
+            engine.ack(id: id, seq: (obj["seq"] as? NSNumber)?.int64Value, accepted: accepted, version: version)
             markSynced()
         case "note":
             if let n = NoteWire.decode(obj["note"]) {
@@ -362,11 +415,13 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
             let msg = obj["message"] as? String ?? "error"
             log.error("Sync server error: \(msg, privacy: .public)")
             status.lastError = msg
-            if let id = obj["id"] as? String { engine.putFailed(id: id) }
+            if let id = obj["id"] as? String, let version = popWsInflight(id) {
+                engine.putFailed(id: id, version: version)
+            }
         default:
             break
         }
-        if !engine.hasInflight { ackWatch?.cancel(); ackWatch = nil }
+        if wsInflight.isEmpty { ackWatch?.cancel(); ackWatch = nil }
         // edits made while puts were in flight, conflicted copies, notes to resend after a
         // rejection: all go out with the normal debounce
         if helloDone, sendWork == nil, !engine.notesToSend().isEmpty { scheduleFlush() }
@@ -399,7 +454,7 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
         let w = DispatchWorkItem { [weak self] in
             guard let self, t === self.task else { return }
             self.ackWatch = nil
-            guard self.engine.hasInflight else { return }
+            guard !self.wsInflight.isEmpty else { return }
             if Date().timeIntervalSince(self.lastReceive) >= 20 {
                 self.log.info("No ack for 20 s; reconnecting")
                 self.connectionLost(error: "timeout", wasUpgradeFailure: false)
@@ -411,12 +466,40 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 20, execute: w)
     }
 
+    private var currentHelloTimeout: TimeInterval {
+        let step = status.state == .polling ? max(helloTimeouts, 1) : helloTimeouts
+        let scale = Double(1 << min(step, 4))
+        return min(helloTimeout * scale, max(helloTimeout, maxHelloTimeout))
+    }
+
+    /// Bounds how long a connecting socket can wait for its initial snapshot (sleep or a
+    /// silent drop right after upgrade can leave `URLSessionWebSocketTask.receive` hanging).
+    private func watchHello(on t: URLSessionWebSocketTask, gen: Int) {
+        helloCheck?.cancel()
+        let deadline = currentHelloTimeout
+        let w = DispatchWorkItem { [weak self] in
+            guard let self, gen == self.generation, t === self.task, !self.helloDone else { return }
+            self.helloCheck = nil
+            self.helloTimeouts += 1
+            self.log.info("No snapshot; reconnecting")
+            self.connectionLost(error: "timeout", wasUpgradeFailure: true)
+        }
+        helloCheck = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + deadline, execute: w)
+    }
+
     private func connectionLost(error: String, wasUpgradeFailure: Bool) {
         guard running else { return }
+        let preserveRestInflight = status.state == .polling && !helloDone
+        helloCheck?.cancel(); helloCheck = nil
+        pingCheck?.cancel(); pingCheck = nil
+        ackWatch?.cancel(); ackWatch = nil
+        healthTask?.cancel(); healthTask = nil
         task?.cancel(with: .goingAway, reason: nil)
         task = nil
         helloDone = false
-        engine.reset()
+        wsInflight.removeAll()
+        if !preserveRestInflight { resetInflight() }
         status.lastError = error
         let gen = generation
         guard wasUpgradeFailure else {
@@ -428,6 +511,7 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
         // fallback; a server that is simply down keeps the normal reconnect backoff.
         checkHealth { [weak self] reachable in
             guard let self, self.running, gen == self.generation, self.task == nil else { return }
+            self.healthTask = nil
             if reachable { self.wsFailures += 1 }
             if self.wsFailures >= 3 {
                 self.enterPollingFallback()
@@ -440,19 +524,29 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
 
     private func checkHealth(_ done: @escaping (Bool) -> Void) {
         guard let base = baseURL, let url = URL(string: base.absoluteString + "/v1/health") else { done(false); return }
+        healthTask?.cancel()
         var req = URLRequest(url: url)
         req.timeoutInterval = 8
-        session.dataTask(with: req) { data, resp, _ in
+        let dt = session.dataTask(with: req) { data, resp, _ in
             let ok = (resp as? HTTPURLResponse)?.statusCode == 200 && data.map { String(decoding: $0, as: UTF8.self).contains("\"ok\"") } == true
             DispatchQueue.main.async { done(ok) }
-        }.resume()
+        }
+        healthTask = dt
+        dt.resume()
     }
 
     private func unauthorized() {
+        let preserveRestInflight = status.state == .polling && !helloDone
+        helloCheck?.cancel(); helloCheck = nil
+        pingCheck?.cancel(); pingCheck = nil
+        ackWatch?.cancel(); ackWatch = nil
+        healthTask?.cancel(); healthTask = nil
         task?.cancel(with: .goingAway, reason: nil)
         task = nil
         helloDone = false
-        engine.reset()
+        helloTimeouts = 0
+        wsInflight.removeAll()
+        if !preserveRestInflight { resetInflight() }
         // The token may have been rotated: re-read the file and retry (slowly).
         let fresh = loadToken()
         if fresh != nil, fresh != token {
@@ -505,6 +599,13 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: w)
     }
 
+    private func popWsInflight(_ id: String) -> Int64? {
+        guard var q = wsInflight[id], !q.isEmpty else { return nil }
+        let version = q.removeFirst()
+        wsInflight[id] = q.isEmpty ? nil : q
+        return version
+    }
+
     private func flush() {
         sendWork = nil
         debounceStart = nil
@@ -514,6 +615,7 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
             for n in notes {
                 if send(["type": "put", "note": engine.encode(n)]) {
                     engine.markSent(n)
+                    wsInflight[n.id, default: []].append(n.updatedAt)
                 } else {
                     engine.markUnsendable(n)
                     status.lastError = "“\(NoteText.displayTitle(of: n.body))” could not be encoded for sync"
@@ -609,12 +711,16 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
         return r
     }
 
-    private func poll() {
-        guard var req = request("/v1/notes?since=\(engine.repo.lastSeq)") else { return }
+    private func poll(revalidations: Int = 0, sinceOverride: Int64? = nil) {
+        let baseSince = sinceOverride ?? engine.repo.lastSeq
+        let since = min(baseSince, pendingSince ?? baseSince)
+        let baseline = engine.highWaterSeq
+        let epoch = restEpoch
+        guard var req = request("/v1/notes?since=\(since)") else { return }
         req.timeoutInterval = 15
         session.dataTask(with: req) { [weak self] data, resp, err in
             DispatchQueue.main.async {
-                guard let self, self.status.state == .polling else { return }
+                guard let self, self.status.state == .polling, epoch == self.restEpoch else { return }
                 if (resp as? HTTPURLResponse)?.statusCode == 401 { self.status.lastError = "401 Unauthorized"; return }
                 guard err == nil, let data, let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                     self.status.lastError = err?.localizedDescription ?? "bad response"
@@ -622,7 +728,22 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
                 }
                 let notes = (obj["notes"] as? [Any] ?? []).compactMap(NoteWire.decode)
                 let seq = (obj["seq"] as? NSNumber)?.int64Value ?? 0
+                let needRevalidate = seq < self.engine.highWaterSeq && seq >= baseline
+                let missedPending = self.pendingSince.map { since > $0 } ?? false
+                if needRevalidate || missedPending {
+                    // Either a concurrent REST PUT ack raised highWaterSeq while this poll was in flight,
+                    // or another transport recorded a lower unapplied `since` cursor.
+                    if needRevalidate { self.pendingSince = min(self.pendingSince ?? since, since) }
+                    let retrySince = min(since, self.pendingSince ?? since)
+                    if revalidations < 2 { self.poll(revalidations: revalidations + 1, sinceOverride: retrySince) }
+                    return
+                }
+                if let p = self.pendingSince, since <= p { self.pendingSince = nil }
                 if self.engine.applySnapshot(notes, seq: seq) {
+                    self.lastPoll = nil
+                    self.pendingSince = nil
+                    self.resetInflight()
+                    if self.task != nil && !self.helloDone { self.connect() }
                     self.poll() // resync from 0
                     return
                 }
@@ -635,17 +756,26 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
         }.resume()
     }
 
+    private func flushIfLive() {
+        if helloDone, status.state == .connected, sendWork == nil, !engine.notesToSend().isEmpty {
+            scheduleFlush()
+        }
+    }
+
     private func restPut(_ n: Note) {
         guard let body = try? JSONSerialization.data(withJSONObject: engine.encode(n)),
               let id = n.id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
               let req = request("/v1/notes/\(id)", method: "PUT", body: body) else { return }
+        let epoch = restEpoch
         engine.markSent(n)
         session.dataTask(with: req) { [weak self] data, resp, err in
             DispatchQueue.main.async {
-                guard let self else { return }
+                guard let self, epoch == self.restEpoch else { return }
                 let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
                 guard err == nil, let data, let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                    self.engine.reset()
+                    self.engine.cancelSent(id: n.id, version: n.updatedAt)
+                    self.updatePending()
+                    self.flushIfLive()
                     return
                 }
                 if code == 413 || code == 400 {
@@ -654,13 +784,20 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
                     self.updatePending()
                     return
                 }
-                guard code == 200 else { self.engine.reset(); self.status.lastError = obj["error"] as? String ?? "HTTP \(code)"; return }
+                guard code == 200 else {
+                    self.engine.cancelSent(id: n.id, version: n.updatedAt)
+                    self.status.lastError = obj["error"] as? String ?? "HTTP \(code)"
+                    self.updatePending()
+                    self.flushIfLive()
+                    return
+                }
                 let stored = NoteWire.decode(obj["note"])
                 let accepted = obj["accepted"] as? Bool ?? false
-                self.engine.ack(id: n.id, seq: accepted ? stored?.seq : nil, accepted: accepted, version: n.updatedAt)
-                if !accepted, let stored { self.engine.applyRemote(stored) }
+                self.engine.ack(id: n.id, seq: stored?.seq, accepted: accepted, version: n.updatedAt)
+                if !accepted, let stored { self.engine.applyRemote(stored, ordered: false) }
                 self.markSynced()
                 self.updatePending()
+                self.flushIfLive()
             }
         }.resume()
     }
@@ -678,23 +815,39 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
         }
         if wakeObserver == nil {
             wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-                self?.verifyConnection()
-                if case .offline = self?.status.state { self?.backoff = 1; self?.connect() }
+                self?.handleWake()
             }
         }
     }
 
-    private func pathChanged(_ satisfied: Bool) {
+    func handleWake() {
+        guard running else { return }
+        switch status.state {
+        case .connected:
+            verifyConnection()
+        case .offline, .connecting:
+            backoff = 1
+            connect()
+        case .polling:
+            if task != nil && !helloDone { connect() }
+        default:
+            break
+        }
+    }
+
+    func pathChanged(_ satisfied: Bool) {
         // The monitor reports the current path once right after starting; ignore that.
         guard pathInitialized else { pathInitialized = true; lastPathSatisfied = satisfied; return }
         lastPathSatisfied = satisfied
         guard running, satisfied else { return }
         switch status.state {
-        case .offline:
+        case .offline, .connecting:
             backoff = 1
             connect()
         case .connected:
             verifyConnection() // interface changed (Wi-Fi switch, VPN): make sure the socket survived
+        case .polling:
+            if task != nil && !helloDone { connect() }
         default:
             break
         }

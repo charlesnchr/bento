@@ -145,7 +145,8 @@ public final class FieldSyncEngine {
     private func popInflight(_ id: String, version: Int64?) -> Int64? {
         guard var q = inflight[id], !q.isEmpty else { return nil }
         let sent: Int64
-        if let version, let i = q.firstIndex(of: version) {
+        if let version {
+            guard let i = q.firstIndex(of: version) else { return nil }
             sent = q.remove(at: i)
         } else {
             sent = q.removeFirst()
@@ -164,6 +165,11 @@ public final class FieldSyncEngine {
     }
 
     public func markSent(_ d: FieldDoc) { inflight[d.id, default: []].append(d.updatedAt) }
+
+    /// One put failed transiently (e.g. REST timeout/503): drop only its in-flight entry so it can be resent.
+    public func cancelSent(id: String, version: Int64) {
+        _ = popInflight(id, version: version)
+    }
 
     public var hasInflight: Bool { !inflight.isEmpty }
 

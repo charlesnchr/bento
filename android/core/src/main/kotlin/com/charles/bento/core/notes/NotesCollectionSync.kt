@@ -23,6 +23,7 @@ class NotesCollectionSync(val engine: SyncEngine) : CollectionSync {
     override val needsCollections: Boolean = false
 
     override val lastSeq: Long get() = engine.repo.lastSeq
+    override val highWaterSeq: Long get() = engine.highWaterSeq
 
     override var device: String
         get() = engine.device
@@ -36,9 +37,9 @@ class NotesCollectionSync(val engine: SyncEngine) : CollectionSync {
     override fun applySnapshot(docs: List<JsonObject>, seq: Long): Boolean =
         engine.applySnapshot(docs.mapNotNull(NoteWire::decode), seq)
 
-    /** `ordered` doesn't matter to notes: a version that must wait does so by its heads. */
+    /** `ordered` is false for out-of-order REST put winners, which must not jump `lastSeq` over gaps. */
     override fun applyRemote(doc: JsonObject, ordered: Boolean) {
-        NoteWire.decode(doc)?.let { engine.applyRemote(it) }
+        NoteWire.decode(doc)?.let { engine.applyRemote(it, ordered = ordered) }
     }
 
     override fun ack(id: String, seq: Long?, accepted: Boolean, version: Long?, ordered: Boolean) {
@@ -82,6 +83,8 @@ class NotesCollectionSync(val engine: SyncEngine) : CollectionSync {
         val wire = NoteWire.decode(out.doc) ?: return stored ?: Note(id = out.id, updatedAt = out.updatedAt)
         return wire.copy(remoteHeads = null, remoteOrigin = null, remoteRetired = emptyList(), syncHeads = stored?.syncHeads, dirty = true)
     }
+
+    override fun cancelSent(id: String, version: Long) = engine.cancelSent(id, version)
 
     override fun reset() {
         engine.reset()

@@ -5,6 +5,7 @@ import com.charles.bento.core.json.wireLong
 import com.charles.bento.core.json.wireString
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -13,6 +14,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -94,18 +96,37 @@ class SyncConnection(
     private val userAgent: String = "Bento-Android/1",
     private val log: (String) -> Unit = {},
     private val now: () -> Long = System::currentTimeMillis,
+    private val helloTimeoutMs: Long = 20_000L,
+    private val maxHelloTimeoutMs: Long = 120_000L,
+    private val snapshotReadTimeoutMs: Long = 30_000L,
 ) {
     private val _status = MutableStateFlow(SyncStatus())
     val status: StateFlow<SyncStatus> = _status.asStateFlow()
 
+    /** Derived client for REST snapshots: per-read inactivity timeout, no total transfer deadline. */
+    private val snapshotHttp: OkHttpClient = http.newBuilder()
+        .callTimeout(0, TimeUnit.MILLISECONDS)
+        .readTimeout(snapshotReadTimeoutMs, TimeUnit.MILLISECONDS)
+        .build()
+
     private var ws: WebSocket? = null
     private var helloDone = false
+    /** Fetch cursor and high-water seq when the current WebSocket sent `hello`, for rollback revalidation. */
+    private var helloSinceSeq = 0L
+    private var helloBaselineSeq = 0L
+    /** Earliest unapplied `since` cursor shared across WS and REST revalidation so intermediate remote docs aren't skipped. */
+    private var pendingSince: Long? = null
+    /** Versions sent over the current WebSocket, per doc id, so WS acks/errors never consume a pending REST write. */
+    private val wsInflight = mutableMapOf<String, ArrayDeque<Long>>()
     private var generation = 0
+    /** Incremented whenever [sync.reset] clears in-flight writes, invalidating late REST PUT replies. */
+    private var restEpoch = 0
     private var running = false
     private var token: String? = null
     private var base: HttpUrl? = null
     private var backoffSeconds = 1.0
     private var wsFailures = 0
+    private var helloTimeouts = 0
     private var collectionsOK = false
     private var lastPoll: Long? = null
     private var lastReceive = 0L
@@ -114,9 +135,12 @@ class SyncConnection(
     private var retryJob: Job? = null
     private var sendJob: Job? = null
     private var pollJob: Job? = null
+    private var pollFetchJob: Job? = null
     private var wsRetryJob: Job? = null
     private var pingCheckJob: Job? = null
+    private var helloCheckJob: Job? = null
     private var ackWatchJob: Job? = null
+    private var healthJob: Job? = null
 
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -135,15 +159,42 @@ class SyncConnection(
     fun stop() {
         running = false
         generation++
-        listOf(retryJob, sendJob, pollJob, wsRetryJob, pingCheckJob, ackWatchJob).forEach { it?.cancel() }
-        retryJob = null; sendJob = null; pollJob = null; wsRetryJob = null; pingCheckJob = null; ackWatchJob = null
+        listOf(retryJob, sendJob, pollJob, pollFetchJob, wsRetryJob, pingCheckJob, helloCheckJob, ackWatchJob, healthJob).forEach { it?.cancel() }
+        retryJob = null; sendJob = null; pollJob = null; pollFetchJob = null; wsRetryJob = null
+        pingCheckJob = null; helloCheckJob = null; ackWatchJob = null; healthJob = null
         debounceStart = null
-        ws?.close(1001, null)
+        ws?.let { old -> if (helloDone) old.close(1001, null) else old.cancel() }
         ws = null
         helloDone = false
+        helloTimeouts = 0
+        pendingSince = null
+        wsInflight.clear()
         collectionsOK = false
-        sync.reset()
+        resetInflight()
         if (endpoint() == null) setState(SyncState.Disabled)
+    }
+
+    private fun resetInflight() {
+        restEpoch++
+        sync.reset()
+    }
+
+    /**
+     * Called when the app returns to the foreground (or a live hold activates): starts sync
+     * if stopped, or pings/restarts an already-running connection. Note: if called while an
+     * initial connect is still in flight, it restarts that attempt.
+     */
+    fun onForeground() {
+        if (!running) {
+            start()
+            return
+        }
+        when (status.value.state) {
+            SyncState.Connected -> verifyConnection()
+            SyncState.Offline, SyncState.Connecting -> { backoffSeconds = 1.0; connect() }
+            SyncState.Polling -> if (ws != null && !helloDone) connect()
+            else -> {}
+        }
     }
 
     /** Settings changed (paired, unpaired, new server): start over. */
@@ -174,8 +225,9 @@ class SyncConnection(
     fun networkChanged(available: Boolean) {
         if (!running || !available) return
         when (status.value.state) {
-            SyncState.Offline -> { backoffSeconds = 1.0; connect() }
+            SyncState.Offline, SyncState.Connecting -> { backoffSeconds = 1.0; connect() }
             SyncState.Connected -> verifyConnection()
+            SyncState.Polling -> if (ws != null && !helloDone) connect()
             else -> {}
         }
     }
@@ -184,12 +236,21 @@ class SyncConnection(
 
     private fun connect() {
         if (!running) return
-        retryJob?.cancel()
+        retryJob?.cancel(); retryJob = null
+        helloCheckJob?.cancel(); helloCheckJob = null
+        pingCheckJob?.cancel(); pingCheckJob = null
+        ackWatchJob?.cancel(); ackWatchJob = null
+        healthJob?.cancel(); healthJob = null
         ws?.let { old ->
+            val preserveRestInflight = status.value.state == SyncState.Polling && !helloDone
             ws = null
-            old.close(1001, null)
-            sync.reset()
+            if (helloDone) old.close(1001, null) else old.cancel()
+            wsInflight.clear()
+            if (!preserveRestInflight) resetInflight()
         }
+        helloDone = false
+        generation++
+        val gen = generation
         val e = endpoint()
         if (e == null) { stop(); return }
         token = e.token?.trim()?.takeIf { it.isNotEmpty() }
@@ -198,32 +259,35 @@ class SyncConnection(
             scheduleRetry(maxDelay = 60.0, reason = "no token")
             return
         }
+        val prevBase = base
         base = baseUrl(e.server)
         val b = base
         if (b == null) {
             setState(SyncState.Offline, reason = "bad server URL")
             return
         }
-        if (sync.needsCollections && !collectionsOK) { verifyCollections(); return }
+        if (prevBase != null && b != prevBase) resetInflight()
+        if (sync.needsCollections && !collectionsOK) { verifyCollections(gen); return }
         val url = b.newBuilder().addPathSegments("v1/sync").build().toString()
             .replaceFirst("https://", "wss://").replaceFirst("http://", "ws://")
         if (status.value.state != SyncState.Polling) setState(SyncState.Connecting)
-        generation++
-        helloDone = false
-        val gen = generation
         val req = Request.Builder().url(url)
             .header("Authorization", "Bearer $token")
             .header("User-Agent", userAgent)
             .build()
         val socket = http.newWebSocket(req, Listener(gen))
         ws = socket
+        val since = minOf(sync.lastSeq, pendingSince ?: sync.lastSeq)
+        helloSinceSeq = since
+        helloBaselineSeq = sync.highWaterSeq
         val hello = buildJsonObject {
             put("type", "hello")
-            put("since", sync.lastSeq)
+            put("since", since)
             put("device", sync.device)
             if (sync.needsCollections) put("collections", JsonArray(listOf(JsonPrimitive(sync.collection))))
         }
         socket.send(hello.toString())
+        watchHello(socket, gen)
     }
 
     private inner class Listener(private val gen: Int) : WebSocketListener() {
@@ -261,10 +325,27 @@ class SyncConnection(
         val obj = runCatching { json.parseToJsonElement(text) as? JsonObject }.getOrNull() ?: return
         when (obj.wireString("type")) {
             "snapshot" -> {
+                helloCheckJob?.cancel(); helloCheckJob = null
+                helloTimeouts = 0
+                wsInflight.clear()
                 val docs = (obj["notes"] as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }
                 val seq = obj.wireLong("seq") ?: 0
+                val needRevalidate = seq < sync.highWaterSeq && seq >= helloBaselineSeq
+                val missedPending = pendingSince?.let { helloSinceSeq > it } == true
+                if (needRevalidate || missedPending) {
+                    // Either a concurrent REST PUT ack raised highWaterSeq while this hello was in flight,
+                    // or an earlier revalidation requires a lower `since` than this hello requested.
+                    if (needRevalidate) pendingSince = minOf(pendingSince ?: helloSinceSeq, helloSinceSeq)
+                    connect()
+                    return
+                }
+                if (pendingSince?.let { helloSinceSeq <= it } == true) pendingSince = null
                 if (sync.applySnapshot(docs, seq)) {
                     log("${sync.collection}: server seq went backwards ($seq); resyncing from 0")
+                    pollFetchJob?.cancel(); pollFetchJob = null
+                    lastPoll = null
+                    pendingSince = null
+                    resetInflight()
                     connect()
                     return
                 }
@@ -273,13 +354,15 @@ class SyncConnection(
                 backoffSeconds = 1.0
                 wsFailures = 0
                 pollJob?.cancel(); pollJob = null
+                pollFetchJob?.cancel(); pollFetchJob = null
                 wsRetryJob?.cancel(); wsRetryJob = null
                 _status.update { it.copy(state = SyncState.Connected, reason = null, lastError = null, lastSync = now()) }
                 flushSoon(0)
             }
             "ack" -> {
                 val id = obj.wireString("id") ?: return
-                sync.ack(id, obj.wireLong("seq"), obj.wireBool("accepted") ?: false, ordered = true)
+                val version = popWsInflight(id) ?: return
+                sync.ack(id, obj.wireLong("seq"), obj.wireBool("accepted") ?: false, version = version, ordered = true)
                 markSynced()
             }
             "note" -> {
@@ -290,10 +373,10 @@ class SyncConnection(
                 val msg = obj.wireString("message") ?: "error"
                 log("${sync.collection}: server error: $msg")
                 _status.update { it.copy(lastError = msg) }
-                obj.wireString("id")?.let { sync.putFailed(it) }
+                obj.wireString("id")?.let { id -> popWsInflight(id)?.let { sync.putFailed(id, version = it) } }
             }
         }
-        if (!sync.hasInflight) { ackWatchJob?.cancel(); ackWatchJob = null }
+        if (wsInflight.isEmpty()) { ackWatchJob?.cancel(); ackWatchJob = null }
         // edits made while puts were in flight, conflicted copies, documents to resend after
         // a rejection: all go out with the normal debounce
         if (helloDone && sendJob == null && sync.outgoing().isNotEmpty()) scheduleFlush()
@@ -307,7 +390,7 @@ class SyncConnection(
         ackWatchJob = scope.launch {
             delay(20_000)
             ackWatchJob = null
-            if (socket !== ws || !sync.hasInflight) return@launch
+            if (socket !== ws || wsInflight.isEmpty()) return@launch
             if (now() - lastReceive >= 20_000) {
                 log("${sync.collection}: no ack for 20 s; reconnecting")
                 connectionLost("timeout", wasUpgradeFailure = false)
@@ -317,12 +400,38 @@ class SyncConnection(
         }
     }
 
+    private fun currentHelloTimeoutMs(): Long {
+        val step = if (status.value.state == SyncState.Polling) maxOf(helloTimeouts, 1) else helloTimeouts
+        val scale = 1L shl minOf(step, 4)
+        return minOf(helloTimeoutMs * scale, maxOf(helloTimeoutMs, maxHelloTimeoutMs))
+    }
+
+    /** Bounds how long a connecting socket can wait for its initial snapshot. */
+    private fun watchHello(socket: WebSocket, gen: Int) {
+        helloCheckJob?.cancel()
+        val deadlineMs = currentHelloTimeoutMs()
+        helloCheckJob = scope.launch {
+            delay(deadlineMs)
+            helloCheckJob = null
+            if (!running || gen != generation || socket !== ws || helloDone) return@launch
+            helloTimeouts++
+            log("${sync.collection}: no snapshot; reconnecting")
+            connectionLost("timeout", wasUpgradeFailure = true)
+        }
+    }
+
     private fun connectionLost(error: String, wasUpgradeFailure: Boolean) {
         if (!running) return
+        val preserveRestInflight = status.value.state == SyncState.Polling && !helloDone
+        helloCheckJob?.cancel(); helloCheckJob = null
+        pingCheckJob?.cancel(); pingCheckJob = null
+        ackWatchJob?.cancel(); ackWatchJob = null
+        healthJob?.cancel(); healthJob = null
         ws?.cancel()
         ws = null
         helloDone = false
-        sync.reset()
+        wsInflight.clear()
+        if (!preserveRestInflight) resetInflight()
         collectionsOK = false // the server may have been replaced (e.g. rolled back): check again
         _status.update { it.copy(lastError = error) }
         val gen = generation
@@ -333,9 +442,10 @@ class SyncConnection(
         }
         // Only a WebSocket-specific failure (REST reachable) counts towards the polling
         // fallback; a server that is simply down keeps the normal reconnect backoff.
-        scope.launch {
+        healthJob = scope.launch {
             val reachable = health()?.containsKey("ok") == true
             if (!running || gen != generation || ws != null) return@launch
+            healthJob = null
             if (reachable) wsFailures++
             if (wsFailures >= 3) {
                 enterPollingFallback()
@@ -347,12 +457,13 @@ class SyncConnection(
     }
 
     /** Collections other than `notes` need a server that has them, or it would store our documents as notes. */
-    private fun verifyCollections() {
+    private fun verifyCollections(gen: Int) {
         if (status.value.state != SyncState.Polling) setState(SyncState.Connecting)
-        val gen = generation
-        scope.launch {
+        healthJob?.cancel()
+        healthJob = scope.launch {
             val h = health()
             if (!running || gen != generation || ws != null) return@launch
+            healthJob = null
             when {
                 h?.wireBool("collections") == true -> { collectionsOK = true; connect() }
                 h != null -> {
@@ -374,17 +485,23 @@ class SyncConnection(
         val b = base ?: return null
         val req = Request.Builder().url(b.newBuilder().addPathSegments("v1/health").build()).header("User-Agent", userAgent).build()
         return runCatching {
-            http.newCall(req).await().use { r ->
-                if (r.code != 200) null else json.parseToJsonElement(r.body.string()) as? JsonObject
-            }
+            val r = http.newCall(req).awaitBody()
+            if (r.code != 200) null else json.parseToJsonElement(r.body) as? JsonObject
         }.getOrNull()
     }
 
     private fun unauthorized() {
+        val preserveRestInflight = status.value.state == SyncState.Polling && !helloDone
+        helloCheckJob?.cancel(); helloCheckJob = null
+        pingCheckJob?.cancel(); pingCheckJob = null
+        ackWatchJob?.cancel(); ackWatchJob = null
+        healthJob?.cancel(); healthJob = null
         ws?.cancel()
         ws = null
         helloDone = false
-        sync.reset()
+        helloTimeouts = 0
+        wsInflight.clear()
+        if (!preserveRestInflight) resetInflight()
         // The token may have been replaced (re-paired): retry quickly if it changed.
         val fresh = endpoint()?.token?.trim()?.takeIf { it.isNotEmpty() }
         if (fresh != null && fresh != token) {
@@ -448,6 +565,13 @@ class SyncConnection(
         }
     }
 
+    private fun popWsInflight(id: String): Long? {
+        val q = wsInflight[id] ?: return null
+        val version = q.removeFirstOrNull() ?: return null
+        if (q.isEmpty()) wsInflight.remove(id)
+        return version
+    }
+
     private fun flush() {
         debounceStart = null
         val docs = sync.outgoing().filter(::sendable)
@@ -461,6 +585,7 @@ class SyncConnection(
                 }
                 if (socket.send(put.toString())) {
                     sync.markSent(d)
+                    wsInflight.getOrPut(d.id) { ArrayDeque() }.addLast(d.updatedAt)
                 } else {
                     // closed or the send queue is full: the reconnect resends it
                     break
@@ -548,17 +673,49 @@ class SyncConnection(
         .header("User-Agent", userAgent)
 
     private fun poll() {
-        scope.launch {
-            if (status.value.state != SyncState.Polling) return@launch
-            when (val r = fetchSince(sync.lastSeq)) {
-                is Fetch.Ok -> {
-                    if (sync.applySnapshot(r.docs, r.seq)) { poll(); return@launch } // resync from 0
-                    lastPoll = now()
-                    _status.update { it.copy(lastError = null, lastSync = now()) }
-                    flushSoon(0)
+        if (status.value.state != SyncState.Polling || pollFetchJob?.isActive == true) return
+        pollFetchJob = scope.launch {
+            val self = coroutineContext[Job]
+            try {
+                var revalidations = 0
+                var since = minOf(sync.lastSeq, pendingSince ?: sync.lastSeq)
+                while (true) {
+                    val baseline = sync.highWaterSeq
+                    var r = fetchSince(since)
+                    if (status.value.state != SyncState.Polling) return@launch
+                    val needRevalidate = r is Fetch.Ok && r.seq < sync.highWaterSeq && r.seq >= baseline
+                    val missedPending = r is Fetch.Ok && pendingSince?.let { since > it } == true
+                    if (needRevalidate || missedPending) {
+                        // Either a concurrent REST PUT ack raised highWaterSeq while this poll was in flight,
+                        // or another transport recorded a lower unapplied `since` cursor.
+                        if (needRevalidate) pendingSince = minOf(pendingSince ?: since, since)
+                        since = minOf(since, pendingSince ?: since)
+                        if (++revalidations <= 2) continue
+                        return@launch
+                    }
+                    if (r is Fetch.Ok && pendingSince?.let { since <= it } == true) pendingSince = null
+                    if (r is Fetch.Ok && sync.applySnapshot(r.docs, r.seq)) {
+                        lastPoll = null
+                        pendingSince = null
+                        resetInflight()
+                        if (ws != null && !helloDone) connect() // old probe sent pre-rollback `since`; reopen from 0
+                        r = fetchSince(0) // resync from 0
+                        if (status.value.state != SyncState.Polling) return@launch
+                        if (r is Fetch.Ok) sync.applySnapshot(r.docs, r.seq)
+                    }
+                    when (r) {
+                        is Fetch.Ok -> {
+                            lastPoll = now()
+                            _status.update { it.copy(lastError = null, lastSync = now()) }
+                            flushSoon(0)
+                        }
+                        Fetch.Unauthorized -> _status.update { it.copy(lastError = "401 Unauthorized") }
+                        is Fetch.Failed -> _status.update { it.copy(lastError = r.error) }
+                    }
+                    break
                 }
-                Fetch.Unauthorized -> _status.update { it.copy(lastError = "401 Unauthorized") }
-                is Fetch.Failed -> _status.update { it.copy(lastError = r.error) }
+            } finally {
+                if (pollFetchJob === self) pollFetchJob = null
             }
         }
     }
@@ -572,10 +729,12 @@ class SyncConnection(
     private suspend fun fetchSince(since: Long): Fetch {
         val url = listUrl(since) ?: return Fetch.Failed("bad server URL")
         return try {
-            http.newCall(authed(url).build()).await().use { r ->
-                if (r.code == 401) return Fetch.Unauthorized
-                if (r.code != 200) return Fetch.Failed("HTTP ${r.code}")
-                val obj = json.parseToJsonElement(r.body.string()) as? JsonObject ?: return Fetch.Failed("bad response")
+            val r = snapshotHttp.newCall(authed(url).build()).awaitBody(timeoutSeconds = null)
+            if (r.code == 401) return Fetch.Unauthorized
+            if (r.code != 200) return Fetch.Failed("HTTP ${r.code}")
+            withContext(Dispatchers.Default) {
+                val obj = runCatching { json.parseToJsonElement(r.body) as? JsonObject }.getOrNull()
+                    ?: return@withContext Fetch.Failed("bad response")
                 val docs = (obj[if (notes) "notes" else "docs"] as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }
                 Fetch.Ok(docs, obj.wireLong("seq") ?: 0)
             }
@@ -588,39 +747,56 @@ class SyncConnection(
         scope.launch { restPutNow(d) }
     }
 
+    private fun flushIfLive() {
+        if (helloDone && status.value.state == SyncState.Connected && sendJob == null && sync.outgoing().isNotEmpty()) {
+            scheduleFlush()
+        }
+    }
+
     /** One REST put, handled like a WebSocket ack. False when it didn't get an answer. */
     private suspend fun restPutNow(d: Outgoing): Boolean {
         val url = putUrl(d.id) ?: return false
+        val epoch = restEpoch
         sync.markSent(d)
         val req = authed(url).put(d.doc.toString().toRequestBody(JSON_TYPE)).build()
         try {
-            http.newCall(req).await().use { r ->
-                val obj = runCatching { json.parseToJsonElement(r.body.string()) as? JsonObject }.getOrNull()
-                if (r.code == 413 || r.code == 400 || r.code == 409) {
-                    sync.putFailed(d.id, d.updatedAt)
-                    _status.update { it.copy(lastError = obj?.wireString("error")) }
-                    updatePending()
-                    return true
-                }
-                if (r.code != 200 || obj == null) {
-                    sync.reset()
-                    _status.update { it.copy(lastError = obj?.wireString("error") ?: "HTTP ${r.code}") }
-                    return false
-                }
-                val stored = obj[if (notes) "note" else "doc"] as? JsonObject
-                val accepted = obj.wireBool("accepted") ?: false
-                sync.ack(d.id, if (accepted) stored?.wireLong("seq") else null, accepted, d.updatedAt)
-                if (!accepted && stored != null) sync.applyRemote(stored, ordered = false)
-                markSynced()
+            val r = http.newCall(req).awaitBody()
+            if (epoch != restEpoch) return false
+            val obj = runCatching { json.parseToJsonElement(r.body) as? JsonObject }.getOrNull()
+            if (r.code == 413 || r.code == 400 || r.code == 409) {
+                sync.putFailed(d.id, d.updatedAt)
+                _status.update { it.copy(lastError = obj?.wireString("error")) }
                 updatePending()
                 return true
             }
+            if (r.code != 200 || obj == null) {
+                sync.cancelSent(d.id, d.updatedAt)
+                _status.update { it.copy(lastError = obj?.wireString("error") ?: "HTTP ${r.code}") }
+                updatePending()
+                flushIfLive()
+                return false
+            }
+            val stored = obj[if (notes) "note" else "doc"] as? JsonObject
+            val accepted = obj.wireBool("accepted") ?: false
+            sync.ack(d.id, stored?.wireLong("seq"), accepted, d.updatedAt)
+            if (!accepted && stored != null) sync.applyRemote(stored, ordered = false)
+            markSynced()
+            updatePending()
+            flushIfLive()
+            return true
         } catch (e: IOException) {
-            sync.reset()
+            if (epoch != restEpoch) return false
+            sync.cancelSent(d.id, d.updatedAt)
             _status.update { it.copy(lastError = e.message) }
+            updatePending()
+            flushIfLive()
             return false
         } catch (e: CancellationException) {
-            sync.reset() // stopped mid-put (background work cancelled): it goes out again next time
+            if (epoch == restEpoch) {
+                sync.cancelSent(d.id, d.updatedAt) // stopped mid-put (background work cancelled): it goes out again next time
+                updatePending()
+                flushIfLive()
+            }
             throw e
         }
     }
@@ -631,15 +807,27 @@ class SyncConnection(
      * Returns true when the server answered. Does nothing while the WebSocket is live.
      */
     suspend fun syncOnce(): Boolean {
-        if (running && status.value.state == SyncState.Connected) return true
+        if (running && status.value.state != SyncState.Offline) return true
+        val startGen = generation
+        fun superseded() = generation != startGen || (running && status.value.state != SyncState.Offline)
         val e = endpoint() ?: return false
         token = e.token?.trim()?.takeIf { it.isNotEmpty() } ?: return false
         base = baseUrl(e.server) ?: return false
-        if (sync.needsCollections && health()?.wireBool("collections") != true) return false
-        var fetched = fetchSince(sync.lastSeq)
+        if (sync.needsCollections) {
+            val h = health()
+            if (superseded()) return true
+            if (h?.wireBool("collections") != true) return false
+        }
+        val since = minOf(sync.lastSeq, pendingSince ?: sync.lastSeq)
+        var fetched = fetchSince(since)
+        if (superseded()) return true
+        if (fetched is Fetch.Ok && pendingSince?.let { since <= it } == true) pendingSince = null
         if (fetched is Fetch.Ok && sync.applySnapshot(fetched.docs, fetched.seq)) {
+            pendingSince = null
+            resetInflight()
             // the server lost data (restored backup): everything it lacks is dirty again, fetch it all
             fetched = fetchSince(0)
+            if (superseded()) return true
             if (fetched is Fetch.Ok) sync.applySnapshot(fetched.docs, fetched.seq)
         }
         when (fetched) {
@@ -649,8 +837,10 @@ class SyncConnection(
         }
         sync.connectionOpened()
         for (d in sync.outgoing().filter(::sendable)) {
-            if (!restPutNow(d)) return false
+            if (superseded()) return true
+            if (!restPutNow(d)) return superseded()
         }
+        if (superseded()) return true
         markSynced()
         updatePending()
         return true
@@ -667,6 +857,32 @@ class SyncConnection(
             return s.toHttpUrlOrNull()
         }
     }
+}
+
+internal data class HttpReply(val code: Int, val body: String)
+
+/**
+ * Suspends until the full body is read off the caller's thread.
+ * When [timeoutSeconds] is non-null, bounds the whole call to that many seconds;
+ * when null, leaves the timeout to the client (for example a per-read inactivity timeout).
+ */
+internal suspend fun Call.awaitBody(timeoutSeconds: Long? = 30): HttpReply = suspendCancellableCoroutine { cont ->
+    if (timeoutSeconds != null) timeout().timeout(timeoutSeconds, TimeUnit.SECONDS) // the shared client has no read timeout, for the WebSocket
+    enqueue(object : Callback {
+        override fun onFailure(call: Call, e: IOException) {
+            if (!cont.isCancelled) cont.resumeWithException(e)
+        }
+
+        override fun onResponse(call: Call, response: Response) {
+            try {
+                val reply = response.use { HttpReply(it.code, it.body.string()) }
+                if (!cont.isCancelled) cont.resume(reply)
+            } catch (e: IOException) {
+                if (!cont.isCancelled) cont.resumeWithException(e)
+            }
+        }
+    })
+    cont.invokeOnCancellation { runCatching { cancel() } }
 }
 
 /** Suspends until the call completes (30 s at most); cancelling the coroutine cancels the call. */

@@ -154,8 +154,13 @@ class FieldDocSyncEngine(val repo: FieldDocRepository) {
     private fun popInflight(id: String, version: Long?): Long? {
         val q = inflightMap[id]
         if (q.isNullOrEmpty()) return null
-        val i = if (version != null) q.indexOf(version) else -1
-        val sent = if (i >= 0) q.removeAt(i) else q.removeAt(0)
+        val sent = if (version != null) {
+            val i = q.indexOf(version)
+            if (i < 0) return null
+            q.removeAt(i)
+        } else {
+            q.removeAt(0)
+        }
         if (q.isEmpty()) inflightMap.remove(id)
         return sent
     }
@@ -171,6 +176,11 @@ class FieldDocSyncEngine(val repo: FieldDocRepository) {
 
     fun markSent(id: String, updatedAt: Long) {
         inflightMap.getOrPut(id) { mutableListOf() }.add(updatedAt)
+    }
+
+    /** One put failed transiently (e.g. REST timeout/503): drop only its in-flight entry so it can be resent. */
+    fun cancelSent(id: String, version: Long) {
+        popInflight(id, version)
     }
 
     val hasInflight: Boolean get() = inflightMap.isNotEmpty()

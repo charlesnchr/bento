@@ -24,6 +24,12 @@ interface CollectionSync {
      */
     val lastSeq: Long
 
+    /**
+     * Highest server seq observed by the engine. Matches [lastSeq] except for notes when a
+     * deferred remote version holds the fetch cursor behind `seenSeq`.
+     */
+    val highWaterSeq: Long get() = lastSeq
+
     /** This device's name, carried by puts. */
     var device: String
 
@@ -53,6 +59,9 @@ interface CollectionSync {
 
     /** A new connection is about to say hello (Todo retries refused puts on every connection). */
     fun connectionOpened() {}
+
+    /** One put failed transiently (e.g. REST timeout/503): drop only its in-flight entry so it can be resent. */
+    fun cancelSent(id: String, version: Long) { reset() }
 
     /** Connection lost: nothing is in flight any more. */
     fun reset()

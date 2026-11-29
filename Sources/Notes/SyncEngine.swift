@@ -110,6 +110,9 @@ final class SyncEngine {
     private(set) var failed: [String: Int64] = [:]
     /// Notes re-sent after the server lost them (seq regression): their base is unknown.
     private var resyncing: Set<String> = []
+    /// True while applying a full `since=0` snapshot (including after a server rollback and
+    /// across an app relaunch while `repo.lastSeq == 0`), so reused sequence numbers are applied.
+    private var inRestoreResync = false
     /// Conflicted copies made this session, by "<note id>|<losing device>", so a burst of
     /// concurrent typing updates one copy instead of creating dozens.
     private var conflictCopies: [String: (id: String, updatedAt: Int64, created: Int64)] = [:]
@@ -131,8 +134,16 @@ final class SyncEngine {
     /// in memory only, so `lastSeq` stays below it until it's resolved: after a crash the
     /// next hello fetches it again.
     private var deferred: [String: Note] = [:]
-    /// The highest seq applied (`repo.lastSeq` is held below deferred versions).
+    /// The highest contiguous seq applied (`repo.lastSeq` is held below deferred versions).
     private var seenSeq: Int64?
+    /// Highest server seq confirmed by any reply (including unordered PUT winners/acks), for rollback detection.
+    private var confirmedSeq: Int64?
+    /// Highest server seq confirmed (the threshold `applySnapshot` compares against for rollback).
+    var highWaterSeq: Int64 {
+        if let confirmedSeq { return confirmedSeq }
+        let noteMax = repo.allNotes(includeTombstones: true).compactMap(\.seq).max() ?? 0
+        return max(repo.lastSeq, noteMax)
+    }
     /// Notes whose put was in flight when the connection dropped: it may still reach the
     /// server, so they wait like an in-flight put until the resent version's ack.
     private var uncertain: Set<String> = []
@@ -151,9 +162,12 @@ final class SyncEngine {
     // MARK: Incoming
 
     @discardableResult
-    func applyRemote(_ incoming: Note) -> RemoteResult {
+    func applyRemote(_ incoming: Note, ordered: Bool = true) -> RemoteResult {
         var r = incoming
-        if let s = r.seq { advanceSeq(to: s) }
+        if let s = r.seq {
+            recordConfirmedSeq(s)
+            if ordered || s == (seenSeq ?? repo.lastSeq) + 1 { advanceSeq(to: s) }
+        }
         // another Mac uses our id (a copied database), or found that and retired it
         if r.remoteOrigin == installID && !r.device.isEmpty && r.device != device || r.remoteRetired.contains(installID) {
             installIDCollision()
@@ -180,6 +194,7 @@ final class SyncEngine {
             return .inserted
         }
         let wasResyncing = resyncing.remove(r.id) != nil
+        if !inRestoreResync, !wasResyncing, !local.dirty, let rs = r.seq, let ls = local.seq, rs <= ls { return .unchanged }
         if !wasResyncing, let result = threeWay(local: local, remote: r) { return result }
         defer { settle(local: local, remote: r) }
         if local.dirty {
@@ -272,7 +287,7 @@ final class SyncEngine {
         guard let theirs = r.remoteHeads, !r.deleted, !local.deleted else { return nil }
         record(r.id, theirs, r.body, r.meta)
         guard r.body != local.body else { return nil } // heads settle afterwards
-        if let rs = r.seq, let ls = local.seq, rs <= ls { return .unchanged } // older than what we have
+        if !inRestoreResync, let rs = r.seq, let ls = local.seq, rs <= ls { return .unchanged } // older than what we have
         // what the local text contains (sent, adopted or merged; unsent typing on top)
         guard let mine = local.syncHeads else { return nil }
         if !local.dirty { uncertain.remove(r.id) } // nothing of ours left to resend
@@ -367,7 +382,7 @@ final class SyncEngine {
     /// backwards (backup restore) and a full resync is needed.
     @discardableResult
     func applySnapshot(_ notes: [Note], seq: Int64) -> Bool {
-        if seq < (seenSeq ?? repo.lastSeq) {
+        if seq < highWaterSeq {
             // Server restored from a backup: everything we have that it lost must be resent.
             onServerReset?()
             for var n in repo.allNotes(includeTombstones: true) where (n.seq ?? 0) > seq || n.seq == nil {
@@ -380,12 +395,21 @@ final class SyncEngine {
                 repo.save(n)
                 resyncing.insert(n.id)
             }
+            inflight.removeAll()
+            uncertain.removeAll()
+            deferred.removeAll()
             seenSeq = 0
+            confirmedSeq = nil
             repo.lastSeq = 0
             return true
         }
-        for n in notes.sorted(by: { ($0.seq ?? 0) < ($1.seq ?? 0) }) { applyRemote(n) }
-        advanceSeq(to: seq)
+        inRestoreResync = (seenSeq ?? repo.lastSeq) == 0
+        do {
+            defer { inRestoreResync = false }
+            for n in notes.sorted(by: { ($0.seq ?? 0) < ($1.seq ?? 0) }) { applyRemote(n) }
+        }
+        let maxNoteSeq = notes.compactMap(\.seq).max() ?? 0
+        advanceSeq(to: max(seq, maxNoteSeq))
         return false
     }
 
@@ -399,12 +423,13 @@ final class SyncEngine {
         uncertain.remove(id)
         let waiting = inflight[id] == nil ? deferred.removeValue(forKey: id) : nil
         defer {
-            if let d = waiting, accepted, seq.map({ (d.seq ?? 0) > $0 }) ?? true { applyRemote(d) }
+            if let d = waiting, seq.map({ (d.seq ?? 0) > $0 }) ?? true { applyRemote(d, ordered: false) }
             storeSeq()
         }
         guard accepted else { return } // the stored winner follows as a `note` message
         guard var n = repo.note(id) else { return }
         if let seq {
+            recordConfirmedSeq(seq)
             if seq == (seenSeq ?? repo.lastSeq) + 1 { advanceSeq(to: seq) }
             if let sent, seq >= (n.seq ?? 0) { n.baseHash = sent.bodyHash }
             n.seq = max(n.seq ?? 0, seq)
@@ -427,7 +452,7 @@ final class SyncEngine {
         // the server kept theirs: a version that waited for this put is ours to merge onto
         if inflight[id] == nil, let d = deferred.removeValue(forKey: id) {
             uncertain.remove(id)
-            applyRemote(d)
+            applyRemote(d, ordered: false)
         }
         storeSeq()
     }
@@ -437,7 +462,7 @@ final class SyncEngine {
         failed[n.id] = n.updatedAt
         // it won't be resent, so nothing will resolve a version waiting for it
         uncertain.remove(n.id)
-        if inflight[n.id] == nil, let d = deferred.removeValue(forKey: n.id) { applyRemote(d) }
+        if inflight[n.id] == nil, let d = deferred.removeValue(forKey: n.id) { applyRemote(d, ordered: false) }
         storeSeq()
     }
 
@@ -449,7 +474,8 @@ final class SyncEngine {
     private func popInflight(_ id: String, version: Int64?) -> Sent? {
         guard var q = inflight[id], !q.isEmpty else { return nil }
         let sent: Sent
-        if let version, let i = q.firstIndex(where: { $0.updatedAt == version }) {
+        if let version {
+            guard let i = q.firstIndex(where: { $0.updatedAt == version }) else { return nil }
             sent = q.remove(at: i)
         } else {
             sent = q.removeFirst()
@@ -517,6 +543,19 @@ final class SyncEngine {
     func reset() {
         uncertain.formUnion(inflight.keys)
         inflight.removeAll()
+    }
+
+    /// One put failed transiently (e.g. REST timeout/503): drop only its in-flight entry so it can be resent.
+    func cancelSent(id: String, version: Int64) {
+        guard popInflight(id, version: version) != nil else { return }
+        let retryable = repo.note(id).map { $0.dirty && failed[id] != $0.updatedAt } ?? false
+        if retryable {
+            uncertain.insert(id)
+        } else if inflight[id] == nil {
+            uncertain.remove(id)
+            if let d = deferred.removeValue(forKey: id) { applyRemote(d, ordered: false) }
+            storeSeq()
+        }
     }
 
     var pendingCount: Int { repo.allNotes(includeTombstones: true).filter(\.dirty).count }
@@ -611,13 +650,21 @@ final class SyncEngine {
         return out
     }
 
-    /// Records a seq as applied; `repo.lastSeq` follows, held below any deferred version.
+    private func recordConfirmedSeq(_ s: Int64) {
+        if inRestoreResync { return }
+        confirmedSeq = max(highWaterSeq, s)
+    }
+
+    /// Records a contiguous seq as applied; `repo.lastSeq` follows, held below any deferred version.
     private func advanceSeq(to s: Int64) {
+        if inRestoreResync { return }
         seenSeq = max(seenSeq ?? repo.lastSeq, s)
+        confirmedSeq = max(highWaterSeq, s)
         storeSeq()
     }
 
     private func storeSeq() {
+        if inRestoreResync { return }
         let seen = seenSeq ?? repo.lastSeq
         let held = deferred.values.compactMap(\.seq).min().map { min(seen, $0 - 1) } ?? seen
         if repo.lastSeq != held { repo.lastSeq = held }

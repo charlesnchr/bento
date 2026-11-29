@@ -118,7 +118,7 @@ class SyncHub(
         engine.launch {
             if (live) {
                 stopJob?.cancel(); stopJob = null
-                connections.forEach { it.start(); it.verifyConnection() }
+                connections.forEach { it.onForeground() }
             } else if (stopJob == null) {
                 // linger a little: switching apps and back shouldn't reconnect
                 stopJob = engine.launch {

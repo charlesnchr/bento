@@ -158,6 +158,8 @@ class SyncEngine(val repo: NoteRepository) {
     val failed: Map<String, Long> get() = failedMap
     /** Notes re-sent after the server lost them (seq regression): their base is unknown. */
     private val resyncing = HashSet<String>()
+    /** True while applying a full `since=0` snapshot (including after a rollback and relaunch). */
+    private var inRestoreResync = false
 
     /**
      * Conflicted copies made this session, by "<note id>|<losing device>", so a burst of
@@ -181,8 +183,16 @@ class SyncEngine(val repo: NoteRepository) {
      * hello fetches it again.
      */
     private val deferred = HashMap<String, Note>()
-    /** The highest seq applied (`repo.lastSeq` is held below deferred versions). */
+    /** The highest contiguous seq applied (`repo.lastSeq` is held below deferred versions). */
     private var seenSeq: Long? = null
+    /** Highest server seq confirmed by any reply (including unordered PUT winners/acks), for rollback detection. */
+    private var confirmedSeq: Long? = null
+    /** Highest server seq confirmed (the threshold [applySnapshot] compares against for rollback). */
+    val highWaterSeq: Long
+        get() = confirmedSeq ?: max(
+            repo.lastSeq,
+            repo.allNotes(includeTombstones = true).mapNotNull { it.seq }.maxOrNull() ?: 0L,
+        )
     /**
      * Notes whose put was in flight when the connection dropped: it may still reach the
      * server, so they wait like an in-flight put until the resent version's ack.
@@ -200,9 +210,12 @@ class SyncEngine(val repo: NoteRepository) {
 
     // MARK: Incoming
 
-    fun applyRemote(incoming: Note): RemoteResult {
+    fun applyRemote(incoming: Note, ordered: Boolean = true): RemoteResult {
         var r = incoming
-        r.seq?.let { advanceSeq(it) }
+        r.seq?.let {
+            recordConfirmedSeq(it)
+            if (ordered || it == (seenSeq ?: repo.lastSeq) + 1) advanceSeq(it)
+        }
         // another device uses our id (a copied database), or found that and retired it
         if (r.remoteOrigin == installID && r.device.isNotEmpty() && r.device != device || r.remoteRetired.contains(installID)) {
             installIDCollision()
@@ -225,6 +238,9 @@ class SyncEngine(val repo: NoteRepository) {
             return RemoteResult.Inserted
         }
         val wasResyncing = resyncing.remove(r.id)
+        if (!inRestoreResync && !wasResyncing && !local.dirty && r.seq != null && local.seq != null && r.seq <= local.seq) {
+            return RemoteResult.Unchanged
+        }
         if (!wasResyncing) threeWay(local, r)?.let { return it }
         try {
             if (local.dirty) {
@@ -327,7 +343,7 @@ class SyncEngine(val repo: NoteRepository) {
         if (r.body == local.body) return null // heads settle afterwards
         val rs = r.seq
         val ls = local.seq
-        if (rs != null && ls != null && rs <= ls) return RemoteResult.Unchanged // older than what we have
+        if (!inRestoreResync && rs != null && ls != null && rs <= ls) return RemoteResult.Unchanged // older than what we have
         // what the local text contains (sent, adopted or merged; unsent typing on top)
         val mine = local.syncHeads ?: return null
         if (!local.dirty) uncertain.remove(r.id) // nothing of ours left to resend
@@ -433,7 +449,7 @@ class SyncEngine(val repo: NoteRepository) {
      * backwards (backup restore) and a full resync is needed.
      */
     fun applySnapshot(notes: List<Note>, seq: Long): Boolean {
-        if (seq < (seenSeq ?: repo.lastSeq)) {
+        if (seq < highWaterSeq) {
             // Server restored from a backup: everything we have that it lost must be resent.
             onServerReset?.invoke()
             for (n in repo.allNotes(includeTombstones = true)) {
@@ -444,12 +460,22 @@ class SyncEngine(val repo: NoteRepository) {
                 repo.save(n.copy(dirty = true, seq = null, baseHash = null))
                 resyncing.add(n.id)
             }
+            inflightMap.clear()
+            uncertain.clear()
+            deferred.clear()
             seenSeq = 0
+            confirmedSeq = null
             repo.lastSeq = 0
             return true
         }
-        for (n in notes.sortedBy { it.seq ?: 0 }) applyRemote(n)
-        advanceSeq(seq)
+        inRestoreResync = (seenSeq ?: repo.lastSeq) == 0L
+        try {
+            for (n in notes.sortedBy { it.seq ?: 0 }) applyRemote(n)
+        } finally {
+            inRestoreResync = false
+        }
+        val maxNoteSeq = notes.mapNotNull { it.seq }.maxOrNull() ?: 0L
+        advanceSeq(max(seq, maxNoteSeq))
         return false
     }
 
@@ -468,6 +494,7 @@ class SyncEngine(val repo: NoteRepository) {
             if (!accepted) return // the stored winner follows as a `note` message
             var n = repo.note(id) ?: return
             if (seq != null) {
+                recordConfirmedSeq(seq)
                 if (seq == (seenSeq ?: repo.lastSeq) + 1) advanceSeq(seq)
                 if (sent != null && seq >= (n.seq ?: 0)) n = n.copy(baseHash = sent.bodyHash)
                 n = n.copy(seq = max(n.seq ?: 0, seq))
@@ -483,7 +510,7 @@ class SyncEngine(val repo: NoteRepository) {
             resyncing.remove(id)
             repo.save(n)
         } finally {
-            if (waiting != null && accepted && (seq?.let { (waiting.seq ?: 0) > it } ?: true)) applyRemote(waiting)
+            if (waiting != null && (seq?.let { (waiting.seq ?: 0) > it } ?: true)) applyRemote(waiting, ordered = false)
             storeSeq()
         }
     }
@@ -496,7 +523,7 @@ class SyncEngine(val repo: NoteRepository) {
             val d = deferred.remove(id)
             if (d != null) {
                 uncertain.remove(id)
-                applyRemote(d)
+                applyRemote(d, ordered = false)
             }
         }
         storeSeq()
@@ -507,7 +534,7 @@ class SyncEngine(val repo: NoteRepository) {
         failedMap[n.id] = n.updatedAt
         // it won't be resent, so nothing will resolve a version waiting for it
         uncertain.remove(n.id)
-        if (inflightMap[n.id] == null) deferred.remove(n.id)?.let { applyRemote(it) }
+        if (inflightMap[n.id] == null) deferred.remove(n.id)?.let { applyRemote(it, ordered = false) }
         storeSeq()
     }
 
@@ -518,8 +545,13 @@ class SyncEngine(val repo: NoteRepository) {
     private fun popInflight(id: String, version: Long?): Sent? {
         val q = inflightMap[id]
         if (q == null || q.isEmpty()) return null
-        val i = if (version != null) q.indexOfFirst { it.updatedAt == version } else -1
-        val sent = if (i >= 0) q.removeAt(i) else q.removeAt(0)
+        val sent = if (version != null) {
+            val i = q.indexOfFirst { it.updatedAt == version }
+            if (i < 0) return null
+            q.removeAt(i)
+        } else {
+            q.removeAt(0)
+        }
         if (q.isEmpty()) inflightMap.remove(id)
         return sent
     }
@@ -588,6 +620,19 @@ class SyncEngine(val repo: NoteRepository) {
     fun reset() {
         uncertain.addAll(inflightMap.keys)
         inflightMap.clear()
+    }
+
+    /** One put failed transiently (e.g. REST timeout/503): drop only its in-flight entry so it can be resent. */
+    fun cancelSent(id: String, version: Long) {
+        if (popInflight(id, version) == null) return
+        val retryable = repo.note(id)?.let { it.dirty && failedMap[id] != it.updatedAt } ?: false
+        if (retryable) {
+            uncertain.add(id)
+        } else if (inflightMap[id] == null) {
+            uncertain.remove(id)
+            deferred.remove(id)?.let { applyRemote(it, ordered = false) }
+            storeSeq()
+        }
     }
 
     val pendingCount: Int get() = repo.allNotes(includeTombstones = true).count { it.dirty }
@@ -666,13 +711,21 @@ class SyncEngine(val repo: NoteRepository) {
     /** The meta of the text the local version was made from, when known. */
     private fun baseMeta(local: Note): Map<String, JSONValue>? = local.syncHeads?.let { version(local.id, it)?.meta }
 
-    /** Records a seq as applied; `repo.lastSeq` follows, held below any deferred version. */
+    private fun recordConfirmedSeq(s: Long) {
+        if (inRestoreResync) return
+        confirmedSeq = max(highWaterSeq, s)
+    }
+
+    /** Records a contiguous seq as applied; `repo.lastSeq` follows, held below any deferred version. */
     private fun advanceSeq(s: Long) {
+        if (inRestoreResync) return
         seenSeq = max(seenSeq ?: repo.lastSeq, s)
+        confirmedSeq = max(highWaterSeq, s)
         storeSeq()
     }
 
     private fun storeSeq() {
+        if (inRestoreResync) return
         val seen = seenSeq ?: repo.lastSeq
         val held = deferred.values.mapNotNull { it.seq }.minOrNull()?.let { min(seen, it - 1) } ?: seen
         if (repo.lastSeq != held) repo.lastSeq = held

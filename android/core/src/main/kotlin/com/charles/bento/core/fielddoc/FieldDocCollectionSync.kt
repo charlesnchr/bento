@@ -60,6 +60,8 @@ class FieldDocCollectionSync(
 
     override fun connectionOpened() = engine.clearFailed()
 
+    override fun cancelSent(id: String, version: Long) = engine.cancelSent(id, version)
+
     override fun reset() = engine.reset()
 
     override val hasInflight: Boolean get() = engine.hasInflight
