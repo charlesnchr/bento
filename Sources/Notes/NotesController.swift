@@ -9,7 +9,7 @@ final class NotesController {
     let store: NoteStore
     let engine: SyncEngine
     let sync: SyncClient
-    let images = NoteImageStore()
+    let images: NoteImageStore
     let imageSync: NoteImageSync
     private let config: ConfigStore
     private(set) var settings: NotesSettings
@@ -28,9 +28,10 @@ final class NotesController {
     private var running = false
     private var paletteRefreshQueued = false
 
-    init(store: NoteStore = NoteStore(), config: ConfigStore = .shared) {
+    init(store: NoteStore = NoteStore(), config: ConfigStore = .shared, images: NoteImageStore = NoteImageStore()) {
         self.store = store
         self.config = config
+        self.images = images
         engine = SyncEngine(repo: store)
         sync = SyncClient(engine: engine)
         imageSync = NoteImageSync(store: images)

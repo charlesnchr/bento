@@ -31,12 +31,28 @@ enum NoteImage {
 
     /// Hashes of the image lines in a body (not in code blocks), in order, without repeats.
     static func hashes(in body: String) -> [String] {
+        var seen = Set<String>(), out: [String] = []
+        for occ in occurrences(in: body) where seen.insert(occ.hash).inserted { out.append(occ.hash) }
+        return out
+    }
+
+    /// Every image line in a body (not in code blocks), in document order with its UTF-16
+    /// line start (preserving repeated occurrences of the same hash).
+    static func occurrences(in body: String) -> [(lineStart: Int, hash: String)] {
         guard body.contains(scheme) else { return [] }
-        var seen = Set<String>(), out: [String] = [], inCode = false
-        body.enumerateLines { line, _ in
+        let ns = body as NSString
+        var out: [(Int, String)] = []
+        var inCode = false
+        var loc = 0
+        while loc < ns.length {
+            let full = ns.lineRange(for: NSRange(location: loc, length: 0))
+            let content = MarkdownParser.contentRange(full, in: ns)
+            let line = ns.substring(with: content)
             let kind = MarkdownParser.parseLine(line, inCode: inCode).kind
             if case .fence(let opening, _) = kind { inCode = opening }
-            if kind == .paragraph, let h = hash(inLine: line), seen.insert(h).inserted { out.append(h) }
+            if kind == .paragraph, let h = hash(inLine: line) { out.append((full.location, h)) }
+            if full.length == 0 { break }
+            loc = NSMaxRange(full)
         }
         return out
     }
@@ -257,17 +273,21 @@ final class NoteImageStore {
     /// Size in points (a Retina screenshot shows at its point size).
     func size(_ hash: String) -> NSSize? { image(hash)?.size }
 
-    /// A local file URL with the image's proper extension (for Preview, Share, and dragging
-    /// out to Finder or other apps). Hard-linked lazily inside `<dir>/export/`.
+    /// An independent local file copy with the image's proper extension (for Preview, Share,
+    /// and dragging out to Finder or other apps). Never hard-linked into the content-addressed
+    /// store so external edits cannot mutate the cached blob.
     func exportURL(_ hash: String) -> URL? {
         guard let src = file(hash), fm.fileExists(atPath: src.path), let dir,
               let d = data(hash) else { return nil }
         let ext = NoteImage.mimeType(d).map(NoteImage.fileExtension(forMime:)) ?? "png"
         let exportDir = dir.appendingPathComponent("export", isDirectory: true)
         let dst = exportDir.appendingPathComponent("image-\(hash.prefix(12)).\(ext)")
-        if fm.fileExists(atPath: dst.path) { return dst }
+        if fm.fileExists(atPath: dst.path), let existing = try? Data(contentsOf: dst), NoteImage.sha256(existing) == hash {
+            return dst
+        }
         try? fm.createDirectory(at: exportDir, withIntermediateDirectories: true)
-        if (try? fm.linkItem(at: src, to: dst)) != nil { return dst }
+        try? fm.removeItem(at: dst)
+        if (try? fm.copyItem(at: src, to: dst)) != nil { return dst }
         return (try? d.write(to: dst, options: .atomic)) != nil ? dst : nil
     }
 

@@ -12,7 +12,51 @@ extension NoteTextView: VimHost {
         scrollRangeToVisible(NSRange(location: min(show, (string as NSString).length), length: 0))
     }
 
-    func vimApply(_ result: EditResult) -> Bool { apply(result) }
+    func vimApply(_ result: EditResult) -> Bool {
+        guard let lm = notesLayoutManager, let ts = textStorage, ts.length > 0 else { return apply(result) }
+        let text = ts.string as NSString
+        for e in result.edits {
+            guard e.range.location != NSNotFound, NSMaxRange(e.range) <= text.length else { continue }
+            if e.range.length == 0 {
+                if let img = lm.imageLayout(forParagraphAt: min(e.range.location, text.length - 1)),
+                   e.range.location >= img.contentRange.location, e.range.location <= NSMaxRange(img.contentRange) {
+                    let atBoundary = e.range.location == img.contentRange.location || e.range.location == NSMaxRange(img.contentRange)
+                    let isLineInsert = e.replacement.hasPrefix("\n") || e.replacement.hasSuffix("\n")
+                    if !(atBoundary && isLineInsert) {
+                        NSSound.beep()
+                        return false
+                    }
+                }
+                continue
+            }
+            var loc = text.paragraphRange(for: NSRange(location: e.range.location, length: 0)).location
+            while loc < NSMaxRange(e.range) {
+                let para = text.paragraphRange(for: NSRange(location: loc, length: 0))
+                if let img = lm.imageLayout(forParagraphAt: para.location) {
+                    let coversImage = e.range.location <= img.contentRange.location && NSMaxRange(e.range) >= NSMaxRange(img.contentRange)
+                    if !coversImage {
+                        if result.edits.count == 1, e.replacement.isEmpty,
+                           e.range.location >= img.contentRange.location, NSMaxRange(e.range) <= NSMaxRange(img.contentRange) {
+                            return apply(NoteImage.removal(text, fullRange: img.fullRange, contentRange: img.contentRange))
+                        }
+                        NSSound.beep()
+                        return false
+                    }
+                }
+                if para.length == 0 { break }
+                loc = NSMaxRange(para)
+            }
+            if NSMaxRange(e.range) < text.length,
+               let nextImg = lm.imageLayout(forParagraphAt: NSMaxRange(e.range)),
+               NSMaxRange(e.range) == nextImg.contentRange.location,
+               e.range.location < nextImg.contentRange.location,
+               !e.replacement.hasSuffix("\n") {
+                NSSound.beep()
+                return false
+            }
+        }
+        return apply(result)
+    }
 
     func vimUndo() -> Bool {
         guard let um = undoManager, um.canUndo else { return false }

@@ -222,10 +222,10 @@ final class NotesWindowController: NSObject, NSWindowDelegate, NSTextViewDelegat
         textView.imageData = { images.data($0) }
         textView.imageForHash = { imageSync.image($0) }
         textView.imageExportURL = { images.exportURL($0) }
-        textView.onCopyImage = { [weak self] hash in self?.copyImage(hash) }
+        textView.onCopyImage = { [weak self] hash in self?.copyImage(hash) ?? false }
         textView.onSaveImage = { [weak self] hash in self?.saveImage(hash) }
         textView.onOpenImageExternally = { [weak self] hash in self?.openImageExternally(hash) }
-        textView.onPreviewImage = { [weak self] hash in self?.previewImage(hash) }
+        textView.onPreviewImage = { [weak self] hash, lineStart in self?.previewImage(hash, at: lineStart) }
         textView.onRetryImage = { [weak self] hash in self?.controller.imageSync.retryFetch(hash) }
         textView.onShareImage = { [weak self] hash, rect in self?.shareImage(hash, from: rect) }
         textView.onDeleteImage = { [weak self] full, content in self?.deleteImage(fullRange: full, contentRange: content) }
@@ -240,12 +240,14 @@ final class NotesWindowController: NSObject, NSWindowDelegate, NSTextViewDelegat
             .store(in: &cancellables)
     }
 
-    func copyImage(_ hash: String) {
+    @discardableResult
+    func copyImage(_ hash: String) -> Bool {
         guard let data = controller.images.data(hash), NoteImage.copyToPasteboard(data: data) else {
             NSSound.beep()
-            return
+            return false
         }
         HUD.show("Copied Image", symbol: "doc.on.clipboard")
+        return true
     }
 
     func saveImage(_ hash: String, in parentWindow: NSWindow? = nil) {
@@ -275,13 +277,24 @@ final class NotesWindowController: NSObject, NSWindowDelegate, NSTextViewDelegat
         picker.show(relativeTo: rect, of: textView, preferredEdge: .maxY)
     }
 
-    func previewImage(_ hash: String) {
-        let hashes = NoteImage.hashes(in: storage.string)
-        let list = hashes.contains(hash) ? hashes : [hash]
+    func previewImage(_ hash: String, at lineStart: Int? = nil) {
+        let occs = NoteImage.occurrences(in: storage.string)
+        let list: [String]
+        let selectedIndex: Int
+        if let lineStart, let idx = occs.firstIndex(where: { $0.lineStart == lineStart }) {
+            list = occs.map(\.hash)
+            selectedIndex = idx
+        } else if let idx = occs.firstIndex(where: { $0.hash == hash }) {
+            list = occs.map(\.hash)
+            selectedIndex = idx
+        } else {
+            list = [hash]
+            selectedIndex = 0
+        }
         let images = controller.images, imageSync = controller.imageSync
         let preview = imagePreview ?? NoteImagePreviewController()
         imagePreview = preview
-        preview.onCopy = { [weak self] h in self?.copyImage(h) }
+        preview.onCopy = { [weak self] h in _ = self?.copyImage(h) }
         preview.onSave = { [weak self, weak preview] h in self?.saveImage(h, in: preview?.window) }
         preview.onOpenExternally = { [weak self] h in self?.openImageExternally(h) }
         preview.onClose = { [weak self] in
@@ -289,7 +302,7 @@ final class NotesWindowController: NSObject, NSWindowDelegate, NSTextViewDelegat
             self.panel.makeKey()
             self.panel.makeFirstResponder(self.textView)
         }
-        preview.show(hashes: list, selectedHash: hash, relativeTo: panel,
+        preview.show(hashes: list, selectedIndex: selectedIndex, relativeTo: panel,
                      image: { imageSync.image($0) }, data: { images.data($0) })
     }
 
@@ -300,7 +313,10 @@ final class NotesWindowController: NSObject, NSWindowDelegate, NSTextViewDelegat
     }
 
     /// The text container's width, which images are scaled down to.
-    private var imageWidth: CGFloat { max(40, textView.bounds.width - textView.textContainerInset.width * 2) }
+    private var imageWidth: CGFloat {
+        let width = textView.bounds.width > 0 ? textView.bounds.width : panel.contentLayoutRect.width
+        return max(40, width - textView.textContainerInset.width * 2)
+    }
 
     private func updateImageWidth() {
         guard abs(styler.imageMaxWidth - imageWidth) >= 1 else { return }
@@ -402,6 +418,11 @@ final class NotesWindowController: NSObject, NSWindowDelegate, NSTextViewDelegat
         vimBadge.accent = styler.theme.accent
         vimBadge.show(vim.mode, pending: vim.pendingText)
         textView.vimModeChanged()
+        if !textView.vimCapturesKeys, !loadingNote {
+            let cur = textView.selectedRange()
+            let adj = adjustSelection(cur, from: cur)
+            if adj != cur { textView.setSelectedRange(adj) }
+        }
     }
 
     private func restyleAll() {
@@ -412,18 +433,20 @@ final class NotesWindowController: NSObject, NSWindowDelegate, NSTextViewDelegat
     // MARK: Showing
 
     var isVisible: Bool { panel.isVisible && !AppActivation.isOrderingOut(panel) }
-    var isKey: Bool { panel.isKeyWindow || palette.isOpen && NSApp.keyWindow != nil && NSApp.keyWindow?.parent === panel }
+    var isKey: Bool { panel.isKeyWindow || NSApp.keyWindow?.parent === panel }
 
     func show(focus: Bool = true) {
         ensureOnScreen()
         AppActivation.show(panel, activate: focus)
+        panel.contentView?.layoutSubtreeIfNeeded()
+        updateImageWidth()
         if focus, !palette.isOpen { panel.makeFirstResponder(textView) }
     }
 
     /// `app`: hand focus to it (see `AppActivation.orderOut`).
     func hide(activating app: NSRunningApplication? = nil) {
         closeInline()
-        imagePreview?.close()
+        imagePreview?.close(notify: false)
         palette.close()
         controller.flushPendingSave()
         AppActivation.orderOut(panel, activating: app)
@@ -474,6 +497,7 @@ final class NotesWindowController: NSObject, NSWindowDelegate, NSTextViewDelegat
         }
         textView.needsDisplay = true
         loadingNote = false
+        sel = adjustSelection(sel, from: sel)
         textView.setSelectedRange(sel)
         textView.scrollRangeToVisible(sel)
         if textView.vim != nil { vim.noteLoaded() }
@@ -917,6 +941,12 @@ final class NotesWindowController: NSObject, NSWindowDelegate, NSTextViewDelegat
         case #selector(NSResponder.deleteBackward(_:)):
             if !tv.vimCapturesKeys, range.length == 0, range.location > 0, text.character(at: range.location - 1) == 10,
                let prevImg = layoutManager.imageLayout(forParagraphAt: range.location - 1) {
+                // On a blank line between an image and another line (`IMG\n\nText`), delete the blank line first.
+                if range.location < text.length, text.character(at: range.location) == 10 {
+                    tv.apply(EditResult(edits: [TextEdit(range: NSRange(location: range.location, length: 1), replacement: "")],
+                                        selection: range))
+                    return true
+                }
                 tv.setSelectedRange(prevImg.contentRange)
                 tv.scrollRangeToVisible(prevImg.contentRange)
                 return true
@@ -928,6 +958,12 @@ final class NotesWindowController: NSObject, NSWindowDelegate, NSTextViewDelegat
         case #selector(NSResponder.deleteForward(_:)):
             if !tv.vimCapturesKeys, range.length == 0, range.location < text.length, text.character(at: range.location) == 10,
                range.location + 1 < text.length, let nextImg = layoutManager.imageLayout(forParagraphAt: range.location + 1) {
+                // On a blank line right before an image (`Text\n\nIMG`), delete the blank line first.
+                if range.location > 0, text.character(at: range.location - 1) == 10 {
+                    tv.apply(EditResult(edits: [TextEdit(range: NSRange(location: range.location, length: 1), replacement: "")],
+                                        selection: range))
+                    return true
+                }
                 tv.setSelectedRange(nextImg.contentRange)
                 tv.scrollRangeToVisible(nextImg.contentRange)
                 return true
@@ -995,6 +1031,7 @@ final class NotesWindowController: NSObject, NSWindowDelegate, NSTextViewDelegat
             }
             result = MarkdownCommands.moveLines(text, selection: sel, up: cmd == .moveUp)
         case .link:
+            if tv.selectedSingleImage() != nil { break }
             let pb = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let url = pb.flatMap { s -> String? in
                 guard !s.contains(" "), !s.contains("\n"), let u = URL(string: s), u.scheme == "http" || u.scheme == "https" else { return nil }

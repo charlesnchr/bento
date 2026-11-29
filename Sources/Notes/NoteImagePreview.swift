@@ -156,20 +156,24 @@ final class NoteImagePreviewController: NSObject, NSWindowDelegate {
         ])
     }
 
-    func show(hashes: [String], selectedHash: String, relativeTo parent: NSWindow,
+    func show(hashes: [String], selectedIndex: Int, relativeTo parent: NSWindow,
               image: @escaping (String) -> NSImage?, data: @escaping (String) -> Data?) {
         guard !hashes.isEmpty else { return }
         self.hashes = hashes
-        self.index = hashes.firstIndex(of: selectedHash) ?? 0
+        self.index = max(0, min(selectedIndex, hashes.count - 1))
         self.imageProvider = image
         self.dataProvider = data
 
-        panel.level = NSWindow.Level(rawValue: max(parent.level.rawValue + 1, NSWindow.Level.floating.rawValue))
+        panel.level = parent.level
         panel.collectionBehavior = parent.collectionBehavior
         panel.sharingType = parent.sharingType
         panel.appearance = parent.appearance
 
         refresh(resizeToFit: true, screen: parent.screen ?? NSScreen.main)
+        if panel.parent !== parent {
+            panel.parent?.removeChildWindow(panel)
+            parent.addChildWindow(panel, ordered: .above)
+        }
         panel.makeKeyAndOrderFront(nil)
     }
 
@@ -178,10 +182,14 @@ final class NoteImagePreviewController: NSObject, NSWindowDelegate {
         refresh(resizeToFit: false, screen: panel.screen ?? NSScreen.main)
     }
 
-    func close() {
-        guard panel.isVisible else { return }
+    func close(notify: Bool = true) {
+        guard panel.isVisible else {
+            panel.parent?.removeChildWindow(panel)
+            return
+        }
+        panel.parent?.removeChildWindow(panel)
         panel.orderOut(nil)
-        onClose?()
+        if notify { onClose?() }
     }
 
     func step(_ delta: Int) {
@@ -245,6 +253,7 @@ final class NoteImagePreviewController: NSObject, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        panel.parent?.removeChildWindow(panel)
         onClose?()
     }
 }

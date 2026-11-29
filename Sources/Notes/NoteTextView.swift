@@ -15,10 +15,10 @@ final class NoteTextView: NSTextView {
     var imageData: ((String) -> Data?)?
     var imageForHash: ((String) -> NSImage?)?
     var imageExportURL: ((String) -> URL?)?
-    var onCopyImage: ((String) -> Void)?
+    var onCopyImage: ((String) -> Bool)?
     var onSaveImage: ((String) -> Void)?
     var onOpenImageExternally: ((String) -> Void)?
-    var onPreviewImage: ((String) -> Void)?
+    var onPreviewImage: ((String, Int) -> Void)?
     var onRetryImage: ((String) -> Void)?
     var onShareImage: ((String, NSRect) -> Void)?
     var onDeleteImage: ((NSRange, NSRange) -> Void)?
@@ -82,7 +82,7 @@ final class NoteTextView: NSTextView {
            event.characters == " ",
            let img = selectedSingleImage(),
            imageData?(img.hash) != nil {
-            onPreviewImage?(img.hash)
+            onPreviewImage?(img.hash, img.paragraphStart)
             return
         }
         super.keyDown(with: event)
@@ -134,11 +134,13 @@ final class NoteTextView: NSTextView {
             NSWorkspace.shared.open(url)
             return
         }
-        if event.clickCount == 1, let overlay = imageOverlayHit(at: p) {
+        if let overlay = imageOverlayHit(at: p) {
             window?.makeFirstResponder(self)
-            switch overlay.button {
-            case .copy: onCopyImage?(overlay.layout.hash)
-            case .preview: onPreviewImage?(overlay.layout.hash)
+            if event.clickCount == 1 {
+                switch overlay.button {
+                case .copy: _ = onCopyImage?(overlay.layout.hash)
+                case .preview: onPreviewImage?(overlay.layout.hash, overlay.layout.paragraphStart)
+                }
             }
             return
         }
@@ -146,7 +148,7 @@ final class NoteTextView: NSTextView {
             window?.makeFirstResponder(self)
             if event.clickCount >= 2 {
                 if !vimCapturesKeys { setSelectedRange(hit.contentRange) }
-                if hit.loaded { onPreviewImage?(hit.hash) }
+                if hit.loaded { onPreviewImage?(hit.hash, hit.paragraphStart) }
                 return
             }
             if vimCapturesKeys {
@@ -225,12 +227,12 @@ final class NoteTextView: NSTextView {
         let viewRect = hit.rect.offsetBy(dx: textContainerOrigin.x, dy: textContainerOrigin.y)
         let menu = NSMenu()
         if hit.loaded {
-            menu.addItem(ClosureMenuItem(title: "Copy Image") { [weak self] in self?.onCopyImage?(hit.hash) })
+            menu.addItem(ClosureMenuItem(title: "Copy Image") { [weak self] in _ = self?.onCopyImage?(hit.hash) })
             menu.addItem(ClosureMenuItem(title: "Cut Image") { [weak self] in
-                self?.onCopyImage?(hit.hash)
-                self?.onDeleteImage?(hit.fullRange, hit.contentRange)
+                guard let self, self.onCopyImage?(hit.hash) == true else { return }
+                self.onDeleteImage?(hit.fullRange, hit.contentRange)
             })
-            menu.addItem(ClosureMenuItem(title: "View Full Size") { [weak self] in self?.onPreviewImage?(hit.hash) })
+            menu.addItem(ClosureMenuItem(title: "View Full Size") { [weak self] in self?.onPreviewImage?(hit.hash, hit.paragraphStart) })
             menu.addItem(ClosureMenuItem(title: "Save Image…") { [weak self] in self?.onSaveImage?(hit.hash) })
             menu.addItem(ClosureMenuItem(title: "Open in Preview") { [weak self] in self?.onOpenImageExternally?(hit.hash) })
             menu.addItem(ClosureMenuItem(title: "Share…") { [weak self] in self?.onShareImage?(hit.hash, viewRect) })
@@ -330,8 +332,10 @@ final class NoteTextView: NSTextView {
     }
 
     /// Hover action button (Copy / View Full Size) under `viewPoint`, if any.
-    func imageOverlayHit(at viewPoint: NSPoint) -> (layout: NotesLayoutManager.ImageLayout, button: NotesLayoutManager.ImageOverlayButton)? {
+    /// When `requireVisible` is true, only matches buttons that are actually drawn (the image is hovered).
+    func imageOverlayHit(at viewPoint: NSPoint, requireVisible: Bool = true) -> (layout: NotesLayoutManager.ImageLayout, button: NotesLayoutManager.ImageOverlayButton)? {
         guard let hit = imageHit(at: viewPoint), hit.loaded, let lm = notesLayoutManager else { return nil }
+        if requireVisible, lm.hoveredImage != hit.paragraphStart { return nil }
         let pt = NSPoint(x: viewPoint.x - textContainerOrigin.x, y: viewPoint.y - textContainerOrigin.y)
         for (button, rect) in lm.imageOverlayButtons(for: hit.rect) where rect.contains(pt) {
             return (hit, button)
@@ -354,11 +358,16 @@ final class NoteTextView: NSTextView {
         let clamped = NSIntersectionRange(NSRange(location: loc, length: max(1, range.length)), NSRange(location: 0, length: ts.length))
         guard clamped.length > 0 else { return [] }
         let origin = textContainerOrigin
+        let text = ts.string as NSString
         var out: [NSRect] = []
-        ts.enumerateAttribute(.notesBlock, in: clamped, options: []) { v, r, _ in
-            guard let d = v as? BlockDecoration, case .image = d.kind,
-                  let layout = lm.imageLayout(forParagraphAt: r.location) else { return }
-            out.append(layout.rect.offsetBy(dx: origin.x, dy: origin.y))
+        var cur = text.paragraphRange(for: NSRange(location: clamped.location, length: 0)).location
+        while cur < NSMaxRange(clamped) {
+            let para = text.paragraphRange(for: NSRange(location: cur, length: 0))
+            if let layout = lm.imageLayout(forParagraphAt: para.location) {
+                out.append(layout.rect.offsetBy(dx: origin.x, dy: origin.y))
+            }
+            if para.length == 0 { break }
+            cur = NSMaxRange(para)
         }
         return out
     }
@@ -372,7 +381,7 @@ final class NoteTextView: NSTextView {
         let p = convert(event.locationInWindow, from: nil)
         setHoveredHeading(headingLine(at: p))
         let imgHit = imageHit(at: p)
-        let overlay = imgHit != nil ? imageOverlayHit(at: p) : nil
+        let overlay = imgHit != nil ? imageOverlayHit(at: p, requireVisible: false) : nil
         setHoveredImage(imgHit?.paragraphStart, button: overlay?.button)
         if checkbox(at: p) != nil || foldChevron(at: p) != nil || overlay != nil || (event.modifierFlags.contains(.command) && link(at: p) != nil) {
             NSCursor.pointingHand.set()
@@ -436,13 +445,19 @@ final class NoteTextView: NSTextView {
     // MARK: Pasteboard: copy image or markdown (+ HTML for rich-text targets), paste plain text
 
     override var writablePasteboardTypes: [NSPasteboard.PasteboardType] {
-        if let img = selectedSingleImage(), imageData?(img.hash) != nil { return NoteTextView.imageTypes }
+        if let img = selectedSingleImage(), let data = imageData?(img.hash) {
+            if let mime = NoteImage.mimeType(data) {
+                let native = NoteImage.pasteboardType(forMime: mime)
+                return native == .tiff ? [.tiff] : [native, .tiff]
+            }
+            return [.tiff]
+        }
         return [.string, .html]
     }
 
     override func copy(_ sender: Any?) {
         if let img = selectedSingleImage(), imageData?(img.hash) != nil {
-            onCopyImage?(img.hash)
+            _ = onCopyImage?(img.hash)
             return
         }
         super.copy(sender)
@@ -451,11 +466,11 @@ final class NoteTextView: NSTextView {
     override func cut(_ sender: Any?) {
         if let img = selectedSingleImage() {
             if imageData?(img.hash) != nil {
-                onCopyImage?(img.hash)
-            } else {
-                super.copy(sender)
+                guard onCopyImage?(img.hash) == true else { return }
+                onDeleteImage?(img.fullRange, img.contentRange)
+            } else if writeSelection(to: .general, types: [.string, .html]) {
+                onDeleteImage?(img.fullRange, img.contentRange)
             }
-            onDeleteImage?(img.fullRange, img.contentRange)
             return
         }
         super.cut(sender)
@@ -497,9 +512,9 @@ final class NoteTextView: NSTextView {
     /// line endings become "\n"); beeps for content without text (e.g. an image).
     func pastePlain(from pb: NSPasteboard) {
         guard let s = NoteTextView.plainText(from: pb), !s.isEmpty else { NSSound.beep(); return }
-        // Pasting a URL over selected text links it, like Raycast's editor.
+        // Pasting a URL over selected text links it, like Raycast's editor (never wrap an image).
         let sel = selectedRange()
-        if sel.length > 0, let url = NoteTextView.singleURL(s),
+        if sel.length > 0, selectedSingleImage() == nil, let url = NoteTextView.singleURL(s),
            !(string as NSString).substring(with: sel).contains("\n") {
             apply(MarkdownCommands.insertLink(string as NSString, selection: sel, url: url))
             return
@@ -513,7 +528,7 @@ final class NoteTextView: NSTextView {
     /// Image types in the order their bytes are preferred (TIFF, macOS's own, gets converted).
     static let imageTypes: [NSPasteboard.PasteboardType] = [.png, NSPasteboard.PasteboardType(UTType.jpeg.identifier),
         NSPasteboard.PasteboardType(UTType.gif.identifier), NSPasteboard.PasteboardType(UTType.webP.identifier),
-        NSPasteboard.PasteboardType(UTType.heic.identifier), .tiff]
+        NSPasteboard.PasteboardType(UTType.heic.identifier), NSPasteboard.PasteboardType(UTType.heif.identifier), .tiff]
 
     /// The images on a pasteboard: image files (Finder), or image data that is what was
     /// copied (not a picture of copied text, which comes with the text first). nil: none.

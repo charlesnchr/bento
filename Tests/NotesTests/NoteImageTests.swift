@@ -231,9 +231,16 @@ import Testing
         #expect(read.count == 1)
         let bytes = try #require(read.first?.data)
         #expect(NoteImage.sha256(bytes) == NoteImage.sha256(png))
+
+        // HEIF (mif1 brand) also round-trips without falling back to TIFF re-encoding.
+        let heif = Data([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6D, 0x69, 0x66, 0x31, 0x00, 0x00, 0x00, 0x00])
+        #expect(NoteImage.mimeType(heif) == "image/heif")
+        #expect(NoteImage.copyToPasteboard(data: heif, pasteboard: pb))
+        let heifRead = try #require(NoteTextView.images(from: pb))
+        #expect(heifRead.first?.data == heif)
     }
 
-    @Test func exportURLHasMatchingExtension() throws {
+    @Test func exportURLCreatesIsolatedCopyWithMatchingExtension() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("bento-export-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: dir) }
         let store = NoteImageStore(dir: dir)
@@ -242,13 +249,29 @@ import Testing
         let url = try #require(store.exportURL(hash))
         #expect(url.pathExtension == "jpg")
         #expect(try Data(contentsOf: url) == jpg)
+        // Mutating the exported file must not alter the content-addressed blob in the store.
+        try Data("modified-externally".utf8).write(to: url, options: .atomic)
+        #expect(store.data(hash) == jpg)
+        // Re-exporting restores the unmodified blob bytes.
+        let refreshed = try #require(store.exportURL(hash))
+        #expect(try Data(contentsOf: refreshed) == jpg)
+    }
+
+    @Test func occurrencesPreserveOrderAndRepeats() {
+        let mA = NoteImage.markdown(a), mB = NoteImage.markdown(b)
+        let body = "\(mA)\n\(mB)\n\(mA)\ntext"
+        let occs = NoteImage.occurrences(in: body)
+        #expect(occs.map(\.hash) == [a, b, a])
+        #expect(occs[0].lineStart == 0)
+        #expect(occs[2].lineStart == (mA as NSString).length + 1 + (mB as NSString).length + 1)
     }
 
     @MainActor
     @Test func layoutReservesExactSpaceWithoutOccludingOnFirstOrMiddleLine() throws {
         _ = NSApplication.shared
         let imgLine = NoteImage.markdown(a)
-        let text = "\(imgLine)\nafter\n\(NoteImage.markdown(b))\n"
+        let imgLineB = NoteImage.markdown(b)
+        let text = "\(imgLine)\nafter\n\(imgLineB)\ntail\n"
         let storage = NSTextStorage(string: text)
         let lm = NotesLayoutManager()
         let tc = NSTextContainer(size: NSSize(width: 300, height: CGFloat.greatestFiniteMagnitude))
@@ -271,19 +294,25 @@ import Testing
         let afterLine = try #require(lm.firstLine(ofParagraphAt: afterLoc))
         #expect(afterLine.rect.minY >= firstImg.rect.maxY + 5.5)
 
-        // Second image starts as placeholder (72pt tall), then expands automatically when loaded.
+        // Second image starts as placeholder (72pt tall), then shifts "tail" down when loaded.
         let secondLoc = afterLoc + 6
+        let tailLoc = secondLoc + (imgLineB as NSString).length + 1
         let placeholder = try #require(lm.imageLayout(forParagraphAt: secondLoc))
+        let tailBefore = try #require(lm.firstLine(ofParagraphAt: tailLoc))
         #expect(placeholder.rect.height == 72)
         #expect(placeholder.rect.minY >= afterLine.rect.maxY)
+        #expect(tailBefore.rect.minY >= placeholder.rect.maxY + 5.5)
 
         sizes[b] = NSSize(width: 300, height: 180)
         st.restyleImages(storage, hash: b)
         lm.ensureLayout(for: tc)
         let loaded = try #require(lm.imageLayout(forParagraphAt: secondLoc))
+        let tailAfter = try #require(lm.firstLine(ofParagraphAt: tailLoc))
         #expect(loaded.rect.height == 180)
-        // Extra line fragment after the trailing newline keeps normal body height, not 180pt.
-        #expect(lm.extraLineFragmentRect.height < 40)
+        #expect(tailAfter.rect.minY >= loaded.rect.maxY + 5.5)
+        #expect(abs((tailAfter.rect.minY - tailBefore.rect.minY) - (180 - 72)) < 1.0)
+        // Extra line fragment after the trailing newline keeps positive body-line height, not 180pt.
+        #expect(lm.extraLineFragmentRect.height > 10 && lm.extraLineFragmentRect.height < 40)
     }
 
     @MainActor
@@ -292,13 +321,15 @@ import Testing
         let home = FileManager.default.temporaryDirectory.appendingPathComponent("bento-img-ui-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: home) }
+        let imgStore = NoteImageStore(dir: home.appendingPathComponent("Images", isDirectory: true))
         let c = NotesController(store: NoteStore(url: home.appendingPathComponent("notes.sqlite")),
-                                config: ConfigStore(url: home.appendingPathComponent("config.json")))
+                                config: ConfigStore(url: home.appendingPathComponent("config.json")),
+                                images: imgStore)
         c.updateSettings { $0 = NotesSettings() }
         let png = image(180, 120, type: .png)
         let hash = try #require(c.images.add(png))
         let imgLine = NoteImage.markdown(hash)
-        c.createNote(body: "top\n\(imgLine)\nbottom")
+        c.createNote(body: "top\n\(imgLine)\n\nbottom")
         let w = try #require(c.debugWindow)
         w.show(focus: false)
         defer { c.flushPendingSave(); w.hide() }
@@ -311,6 +342,14 @@ import Testing
         let layout = try #require(lm.imageLayout(forParagraphAt: imgLoc))
         let centerInView = NSPoint(x: layout.rect.midX + tv.textContainerOrigin.x, y: layout.rect.midY + tv.textContainerOrigin.y)
         let centerInWin = tv.convert(centerInView, to: nil)
+
+        // Overlay buttons are not hit-testable when the image isn't hovered.
+        let copyBtn = try #require(lm.imageOverlayButtons(for: layout.rect).first(where: { $0.button == .copy }))
+        let copyPtInView = NSPoint(x: copyBtn.rect.midX + tv.textContainerOrigin.x, y: copyBtn.rect.midY + tv.textContainerOrigin.y)
+        #expect(tv.imageOverlayHit(at: copyPtInView) == nil)
+        lm.hoveredImage = layout.paragraphStart
+        #expect(tv.imageOverlayHit(at: copyPtInView)?.button == .copy)
+        lm.hoveredImage = nil
 
         // Single-click selects the image cleanly and keeps markdown hidden.
         let click1 = try #require(NSEvent.mouseEvent(with: .leftMouseDown, location: centerInWin, modifierFlags: [],
@@ -328,37 +367,73 @@ import Testing
         #expect(pb.data(forType: .png) == png)
         #expect(pb.string(forType: .string) == nil)
 
-        // Right-click menu exposes Copy Image and Delete Image.
+        // Link formatting and URL paste never wrap the hidden image markdown in [..](url).
+        w.runFormatting(.link)
+        #expect(tv.string == "top\n\(imgLine)\n\nbottom")
+        let urlPB = NSPasteboard(name: NSPasteboard.Name("com.charles.bento.test.url.\(UUID().uuidString)"))
+        defer { urlPB.releaseGlobally() }
+        urlPB.clearContents()
+        urlPB.setString("https://example.com", forType: .string)
+        tv.pastePlain(from: urlPB)
+        #expect(tv.string == "top\nhttps://example.com\n\nbottom")
+        tv.undoManager?.undo()
+        #expect(tv.string == "top\n\(imgLine)\n\nbottom")
+        tv.setSelectedRange(imgContent)
+
+        // Cut refuses to delete the image if copying fails.
+        let originalCopy = tv.onCopyImage
+        tv.onCopyImage = { _ in false }
+        tv.cut(nil)
+        #expect(tv.string == "top\n\(imgLine)\n\nbottom")
+        tv.onCopyImage = originalCopy
+
+        // Right-click menu exposes Copy Image, Cut Image, and Delete Image.
         let rclick = try #require(NSEvent.mouseEvent(with: .rightMouseDown, location: centerInWin, modifierFlags: [],
                                                      timestamp: ProcessInfo.processInfo.systemUptime,
                                                      windowNumber: w.panel.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
         let menu = try #require(tv.menu(for: rclick))
         let titles = menu.items.map(\.title)
         #expect(titles.contains("Copy Image"))
+        #expect(titles.contains("Cut Image"))
         #expect(titles.contains("View Full Size"))
         #expect(titles.contains("Save Image…"))
         #expect(titles.contains("Delete Image"))
 
-        // Double-click invokes preview instead of revealing markdown.
-        var previewed: String?
-        tv.onPreviewImage = { previewed = $0 }
+        // Double-click invokes preview with exact occurrence start instead of revealing markdown.
+        var previewed: (String, Int)?
+        tv.onPreviewImage = { previewed = ($0, $1) }
         let click2 = try #require(NSEvent.mouseEvent(with: .leftMouseDown, location: centerInWin, modifierFlags: [],
                                                      timestamp: ProcessInfo.processInfo.systemUptime,
                                                      windowNumber: w.panel.windowNumber, context: nil, eventNumber: 0, clickCount: 2, pressure: 1))
         tv.mouseDown(with: click2)
-        #expect(previewed == hash)
+        #expect(previewed?.0 == hash && previewed?.1 == imgLoc)
         #expect(tv.textStorage?.attribute(.notesHidden, at: imgLoc, effectiveRange: nil) != nil)
 
-        // Backspace on the line right after the image selects the image instead of corrupting markdown.
-        let bottomLoc = NSMaxRange(imgContent) + 1
-        tv.setSelectedRange(NSRange(location: bottomLoc, length: 0))
+        // Backspace on the blank line after an image deletes the blank line first.
+        let blankLoc = NSMaxRange(imgContent) + 1
+        tv.setSelectedRange(NSRange(location: blankLoc, length: 0))
+        tv.doCommand(by: #selector(NSResponder.deleteBackward(_:)))
+        #expect(tv.string == "top\n\(imgLine)\nbottom")
+        // Next Backspace at start of "bottom" selects the image instead of corrupting markdown.
         tv.doCommand(by: #selector(NSResponder.deleteBackward(_:)))
         #expect(tv.selectedRange() == imgContent)
         #expect(tv.string == "top\n\(imgLine)\nbottom")
-
-        // Second Backspace deletes the selected image cleanly.
+        // Next Backspace deletes the selected image cleanly.
         tv.doCommand(by: #selector(NSResponder.deleteBackward(_:)))
         #expect(tv.string == "top\nbottom")
         #expect(tv.selectedRange() == NSRange(location: 4, length: 0))
+
+        // Vim mode: clicking an image stays in normal mode; `r`/`J` don't corrupt it; `x` deletes it cleanly.
+        tv.undoManager?.undo()
+        #expect(tv.string == "top\n\(imgLine)\n\nbottom")
+        c.updateSettings { $0.vimMode = true }
+        tv.mouseDown(with: click1)
+        #expect(w.vim.mode == .normal)
+        tv.vimFeed("rz")
+        #expect(tv.string == "top\n\(imgLine)\n\nbottom")
+        tv.vimFeed("J")
+        #expect(tv.string == "top\n\(imgLine)\n\nbottom")
+        tv.vimFeed("x")
+        #expect(tv.string == "top\n\nbottom")
     }
 }

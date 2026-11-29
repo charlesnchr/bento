@@ -148,12 +148,18 @@ final class NotesLayoutManager: NSLayoutManager, NSLayoutManagerDelegate {
             return
         }
         let origin = firstTextView?.textContainerOrigin ?? .zero
+        let text = ts.string as NSString
         var imageBands: [ClosedRange<CGFloat>] = []
-        ts.enumerateAttribute(.notesBlock, in: clamped, options: []) { v, r, _ in
-            guard let d = v as? BlockDecoration, case .image = d.kind,
-                  let line = firstLine(ofParagraphAt: r.location) else { return }
-            let band = line.rect.offsetBy(dx: origin.x, dy: origin.y)
-            imageBands.append((band.minY - 0.5)...(band.maxY + 0.5))
+        var loc = text.paragraphRange(for: NSRange(location: clamped.location, length: 0)).location
+        while loc < NSMaxRange(clamped) {
+            let para = text.paragraphRange(for: NSRange(location: loc, length: 0))
+            if let d = ts.attribute(.notesBlock, at: para.location, effectiveRange: nil) as? BlockDecoration,
+               case .image = d.kind, let line = firstLine(ofParagraphAt: para.location) {
+                let band = line.rect.offsetBy(dx: origin.x, dy: origin.y)
+                imageBands.append((band.minY - 0.5)...(band.maxY + 0.5))
+            }
+            if para.length == 0 { break }
+            loc = NSMaxRange(para)
         }
         guard !imageBands.isEmpty else {
             super.fillBackgroundRectArray(rectArray, count: rectCount, forCharacterRange: charRange, color: color)
@@ -162,8 +168,25 @@ final class NotesLayoutManager: NSLayoutManager, NSLayoutManagerDelegate {
         var kept: [NSRect] = []
         kept.reserveCapacity(rectCount)
         for i in 0..<rectCount {
-            let r = rectArray[i]
-            if !imageBands.contains(where: { $0.contains(r.midY) }) { kept.append(r) }
+            var slices = [rectArray[i]]
+            for band in imageBands {
+                var next: [NSRect] = []
+                for s in slices {
+                    if s.maxY <= band.lowerBound || s.minY >= band.upperBound {
+                        next.append(s)
+                    } else {
+                        if s.minY < band.lowerBound {
+                            next.append(NSRect(x: s.minX, y: s.minY, width: s.width, height: band.lowerBound - s.minY))
+                        }
+                        if s.maxY > band.upperBound {
+                            next.append(NSRect(x: s.minX, y: band.upperBound, width: s.width, height: s.maxY - band.upperBound))
+                        }
+                    }
+                }
+                slices = next
+                if slices.isEmpty { break }
+            }
+            kept.append(contentsOf: slices)
         }
         guard !kept.isEmpty else { return }
         kept.withUnsafeBufferPointer { buf in
