@@ -4,11 +4,28 @@ import AppKit
 /// block decorations: bullets, numbers, checkboxes, quote bars, rules, code boxes,
 /// heading fold chevrons and inline-code pills.
 final class NotesLayoutManager: NSLayoutManager, NSLayoutManagerDelegate {
+    enum ImageOverlayButton: Equatable { case copy, preview }
+
+    struct ImageLayout: Equatable {
+        let paragraphStart: Int
+        let contentRange: NSRange
+        let fullRange: NSRange
+        let hash: String
+        /// Image box in text container coordinates.
+        let rect: NSRect
+        let loaded: Bool
+    }
+
     var theme = NotesTheme()
     /// Line start of the heading under the mouse: its fold chevron shows while open.
     var hoveredHeading: Int?
+    /// Line start of the image under the mouse, and which hover button (if any) is hovered.
+    var hoveredImage: Int?
+    var hoveredImageButton: ImageOverlayButton?
     /// A note image by hash, nil while it isn't here (fetching it); and whether it's coming.
     var image: (String) -> NSImage? = { _ in nil }
+    /// Non-fetching availability check for hit-testing and hover state.
+    var imageAvailable: (String) -> Bool = { _ in false }
     var imageLoading: (String) -> Bool = { _ in false }
 
     override init() {
@@ -18,6 +35,20 @@ final class NotesLayoutManager: NSLayoutManager, NSLayoutManagerDelegate {
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    override func processEditing(for textStorage: NSTextStorage, edited editMask: NSTextStorageEditActions,
+                                 range newCharRange: NSRange, changeInLength delta: Int, invalidatedRange invalidatedCharRange: NSRange) {
+        super.processEditing(for: textStorage, edited: editMask, range: newCharRange, changeInLength: delta, invalidatedRange: invalidatedCharRange)
+        guard editMask.contains(.editedAttributes), !editMask.contains(.editedCharacters),
+              invalidatedCharRange.length > 0, NSMaxRange(invalidatedCharRange) <= textStorage.length else { return }
+        var hasImage = false
+        textStorage.enumerateAttribute(.notesBlock, in: invalidatedCharRange, options: [.longestEffectiveRangeNotRequired]) { v, _, stop in
+            if let d = v as? BlockDecoration, case .image = d.kind { hasImage = true; stop.pointee = true }
+        }
+        if hasImage {
+            invalidateLayout(forCharacterRange: invalidatedCharRange, actualCharacterRange: nil)
+        }
+    }
 
     // MARK: Hidden glyphs
 
@@ -50,6 +81,117 @@ final class NotesLayoutManager: NSLayoutManager, NSLayoutManagerDelegate {
             return .zeroAdvancement
         }
         return action
+    }
+
+    func layoutManager(_ layoutManager: NSLayoutManager,
+                       shouldSetLineFragmentRect lineFragmentRect: UnsafeMutablePointer<NSRect>,
+                       lineFragmentUsedRect: UnsafeMutablePointer<NSRect>,
+                       baselineOffset: UnsafeMutablePointer<CGFloat>,
+                       in textContainer: NSTextContainer,
+                       forGlyphRange glyphRange: NSRange) -> Bool {
+        guard let ts = textStorage, glyphRange.length > 0 else { return false }
+        let charIndex = characterIndexForGlyph(at: glyphRange.location)
+        guard charIndex < ts.length,
+              let deco = ts.attribute(.notesBlock, at: charIndex, effectiveRange: nil) as? BlockDecoration,
+              case .image(_, let w, let h) = deco.kind else { return false }
+        let metrics = imageMetrics(width: w, height: h, first: deco.first, containerWidth: textContainer.size.width)
+        lineFragmentRect.pointee.size.height = metrics.totalHeight
+        lineFragmentUsedRect.pointee.size.height = metrics.totalHeight
+        lineFragmentUsedRect.pointee.size.width = metrics.size.width
+        baselineOffset.pointee = metrics.topPad + metrics.size.height
+        return true
+    }
+
+    func imageMetrics(width w: Int, height h: Int, first: Bool, containerWidth: CGFloat) -> (size: NSSize, topPad: CGFloat, bottomPad: CGFloat, totalHeight: CGFloat) {
+        let maxW = max(40, containerWidth)
+        let displayW = min(CGFloat(max(1, w)), maxW)
+        let baseH = MarkdownStyler.imageHeight(h)
+        let displayH: CGFloat = (h > 0 && w > 0) ? max(1, (baseH * displayW / CGFloat(w)).rounded()) : baseH
+        let topPad: CGFloat = first ? 4 : 8
+        let bottomPad: CGFloat = 6
+        return (NSSize(width: displayW, height: displayH), topPad, bottomPad, topPad + displayH + bottomPad)
+    }
+
+    /// Geometry and metadata for an image line (container coordinates), or nil if `loc` isn't on one.
+    func imageLayout(forParagraphAt loc: Int) -> ImageLayout? {
+        guard let ts = textStorage, loc >= 0, loc < ts.length else { return nil }
+        let text = ts.string as NSString
+        let full = text.paragraphRange(for: NSRange(location: loc, length: 0))
+        guard full.location < ts.length,
+              let deco = ts.attribute(.notesBlock, at: full.location, effectiveRange: nil) as? BlockDecoration,
+              case .image(let hash, let w, let h) = deco.kind,
+              let line = firstLine(ofParagraphAt: full.location) else { return nil }
+        let content = MarkdownParser.contentRange(full, in: text)
+        let metrics = imageMetrics(width: w, height: h, first: deco.first, containerWidth: containerWidth)
+        let rect = NSRect(x: 0, y: line.rect.minY + metrics.topPad, width: metrics.size.width, height: metrics.size.height)
+        return ImageLayout(paragraphStart: full.location, contentRange: content, fullRange: full,
+                           hash: hash, rect: rect, loaded: imageAvailable(hash))
+    }
+
+    /// Compact action buttons in the top-right corner of a hovered loaded image (same coordinates as `box`).
+    func imageOverlayButtons(for box: NSRect) -> [(button: ImageOverlayButton, rect: NSRect)] {
+        guard box.width >= 88, box.height >= 48 else { return [] }
+        let side: CGFloat = 24, pad: CGFloat = 8, gap: CGFloat = 6
+        let previewRect = NSRect(x: box.maxX - pad - side, y: box.minY + pad, width: side, height: side)
+        let copyRect = NSRect(x: previewRect.minX - gap - side, y: box.minY + pad, width: side, height: side)
+        return [(.copy, copyRect), (.preview, previewRect)]
+    }
+
+    override func fillBackgroundRectArray(_ rectArray: UnsafePointer<NSRect>, count rectCount: Int, forCharacterRange charRange: NSRange, color: NSColor) {
+        guard rectCount > 0, let ts = textStorage, ts.length > 0, charRange.location < ts.length else {
+            super.fillBackgroundRectArray(rectArray, count: rectCount, forCharacterRange: charRange, color: color)
+            return
+        }
+        let clamped = NSIntersectionRange(charRange, NSRange(location: 0, length: ts.length))
+        guard clamped.length > 0 else {
+            super.fillBackgroundRectArray(rectArray, count: rectCount, forCharacterRange: charRange, color: color)
+            return
+        }
+        let origin = firstTextView?.textContainerOrigin ?? .zero
+        let text = ts.string as NSString
+        var imageBands: [ClosedRange<CGFloat>] = []
+        var loc = text.paragraphRange(for: NSRange(location: clamped.location, length: 0)).location
+        while loc < NSMaxRange(clamped) {
+            let para = text.paragraphRange(for: NSRange(location: loc, length: 0))
+            if let d = ts.attribute(.notesBlock, at: para.location, effectiveRange: nil) as? BlockDecoration,
+               case .image = d.kind, let line = firstLine(ofParagraphAt: para.location) {
+                let band = line.rect.offsetBy(dx: origin.x, dy: origin.y)
+                imageBands.append((band.minY - 0.5)...(band.maxY + 0.5))
+            }
+            if para.length == 0 { break }
+            loc = NSMaxRange(para)
+        }
+        guard !imageBands.isEmpty else {
+            super.fillBackgroundRectArray(rectArray, count: rectCount, forCharacterRange: charRange, color: color)
+            return
+        }
+        var kept: [NSRect] = []
+        kept.reserveCapacity(rectCount)
+        for i in 0..<rectCount {
+            var slices = [rectArray[i]]
+            for band in imageBands {
+                var next: [NSRect] = []
+                for s in slices {
+                    if s.maxY <= band.lowerBound || s.minY >= band.upperBound {
+                        next.append(s)
+                    } else {
+                        if s.minY < band.lowerBound {
+                            next.append(NSRect(x: s.minX, y: s.minY, width: s.width, height: band.lowerBound - s.minY))
+                        }
+                        if s.maxY > band.upperBound {
+                            next.append(NSRect(x: s.minX, y: band.upperBound, width: s.width, height: s.maxY - band.upperBound))
+                        }
+                    }
+                }
+                slices = next
+                if slices.isEmpty { break }
+            }
+            kept.append(contentsOf: slices)
+        }
+        guard !kept.isEmpty else { return }
+        kept.withUnsafeBufferPointer { buf in
+            super.fillBackgroundRectArray(buf.baseAddress!, count: kept.count, forCharacterRange: charRange, color: color)
+        }
     }
 
     // MARK: Geometry helpers
@@ -181,34 +323,108 @@ final class NotesLayoutManager: NSLayoutManager, NSLayoutManagerDelegate {
             let y = ((top + bottom) / 2).rounded() - 1
             t.separator.setFill()
             NSBezierPath(roundedRect: NSRect(x: origin.x, y: origin.y + y, width: containerWidth, height: 2), xRadius: 1, yRadius: 1).fill()
-        case .image(let hash, let w, let h, _):
-            guard let line = firstLine(ofParagraphAt: p.location) else { return }
-            let ps = ts.attribute(.paragraphStyle, at: p.location, effectiveRange: nil) as? NSParagraphStyle
-            let height = MarkdownStyler.imageHeight(h)
-            let top = line.rect.minY + (ps?.paragraphSpacingBefore ?? 0) - height - 6
-            let width = min(CGFloat(w), containerWidth)
-            let box = NSRect(x: origin.x, y: origin.y + top, width: width, height: h > 0 ? height * width / CGFloat(w) : height)
-            drawImage(hash, in: box)
+        case .image:
+            guard let layout = imageLayout(forParagraphAt: p.location) else { return }
+            let box = layout.rect.offsetBy(dx: origin.x, dy: origin.y)
+            drawImage(layout, in: box)
         default:
             break
         }
     }
 
-    private func drawImage(_ hash: String, in box: NSRect) {
+    private func isImageSelected(_ layout: ImageLayout) -> Bool {
+        guard let tv = firstTextView else { return false }
+        let sel = tv.selectedRange()
+        if sel.length > 0 {
+            return NSIntersectionRange(sel, layout.contentRange).length > 0
+        }
+        if let ntv = tv as? NoteTextView, ntv.vimCapturesKeys {
+            return NSLocationInRange(sel.location, layout.fullRange)
+        }
+        return false
+    }
+
+    private func drawImage(_ layout: ImageLayout, in box: NSRect) {
+        let radius: CGFloat = 8
+        let selected = isImageSelected(layout)
+        let hovered = hoveredImage == layout.paragraphStart
+        let loadedImg = image(layout.hash)
+
         NSGraphicsContext.saveGraphicsState()
-        defer { NSGraphicsContext.restoreGraphicsState() }
-        let clip = NSBezierPath(roundedRect: box, xRadius: 6, yRadius: 6)
-        if let img = image(hash) {
+        let clip = NSBezierPath(roundedRect: box, xRadius: radius, yRadius: radius)
+        if let img = loadedImg {
             clip.addClip()
             img.draw(in: box, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: [.interpolation: NSImageInterpolation.high])
-            return
+            if selected {
+                theme.accent.withAlphaComponent(0.14).setFill()
+                box.fill(using: .sourceOver)
+            }
+        } else {
+            theme.codeBackground.setFill()
+            clip.fill()
+            if selected {
+                theme.accent.withAlphaComponent(0.14).setFill()
+                clip.fill()
+            }
+            let loading = imageLoading(layout.hash)
+            let label = loading ? "Loading image…" : "Image not available"
+            let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: theme.base * 0.85), .foregroundColor: theme.marker]
+            let sz = (label as NSString).size(withAttributes: attrs)
+            let symbolName = loading ? "photo" : "exclamationmark.triangle"
+            let symCfg = NSImage.SymbolConfiguration(pointSize: theme.base * 0.9, weight: .regular)
+                .applying(NSImage.SymbolConfiguration(paletteColors: [theme.marker]))
+            if let sym = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?.withSymbolConfiguration(symCfg) {
+                let gap: CGFloat = 6
+                let totalW = sym.size.width + gap + sz.width
+                let startX = (box.midX - totalW / 2).rounded()
+                let symRect = NSRect(x: startX, y: (box.midY - sym.size.height / 2).rounded(), width: sym.size.width, height: sym.size.height)
+                sym.draw(in: symRect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+                (label as NSString).draw(at: NSPoint(x: startX + sym.size.width + gap, y: (box.midY - sz.height / 2).rounded()), withAttributes: attrs)
+            } else {
+                (label as NSString).draw(at: NSPoint(x: box.midX - sz.width / 2, y: box.midY - sz.height / 2), withAttributes: attrs)
+            }
         }
-        theme.codeBackground.setFill()
-        clip.fill()
-        let label = imageLoading(hash) ? "Loading image…" : "Image not available"
-        let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: theme.base * 0.85), .foregroundColor: theme.marker]
-        let sz = (label as NSString).size(withAttributes: attrs)
-        (label as NSString).draw(at: NSPoint(x: box.midX - sz.width / 2, y: box.midY - sz.height / 2), withAttributes: attrs)
+        NSGraphicsContext.restoreGraphicsState()
+
+        if selected {
+            let active = firstTextView?.window?.isKeyWindow ?? true
+            let ringRect = box.insetBy(dx: -1.25, dy: -1.25)
+            let ring = NSBezierPath(roundedRect: ringRect, xRadius: radius + 1.25, yRadius: radius + 1.25)
+            ring.lineWidth = 2.5
+            theme.accent.withAlphaComponent(active ? 1 : 0.45).setStroke()
+            ring.stroke()
+        } else {
+            let border = NSBezierPath(roundedRect: box.insetBy(dx: 0.5, dy: 0.5), xRadius: radius, yRadius: radius)
+            border.lineWidth = 1
+            NSColor.labelColor.withAlphaComponent(hovered ? 0.22 : 0.10).setStroke()
+            border.stroke()
+        }
+
+        if hovered, loadedImg != nil {
+            drawImageOverlayButtons(in: box)
+        }
+    }
+
+    private func drawImageOverlayButtons(in box: NSRect) {
+        let buttons = imageOverlayButtons(for: box)
+        guard !buttons.isEmpty else { return }
+        let symCfg = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+            .applying(NSImage.SymbolConfiguration(paletteColors: [NSColor.white]))
+        for (kind, rect) in buttons {
+            let hot = hoveredImageButton == kind
+            let pill = NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6)
+            NSColor.black.withAlphaComponent(hot ? 0.78 : 0.56).setFill()
+            pill.fill()
+            NSColor.white.withAlphaComponent(hot ? 0.35 : 0.18).setStroke()
+            pill.lineWidth = 0.75
+            pill.stroke()
+            let symbolName = kind == .copy ? "doc.on.doc" : "arrow.up.left.and.arrow.down.right"
+            if let sym = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?.withSymbolConfiguration(symCfg) {
+                let sz = sym.size
+                let iconRect = NSRect(x: (rect.midX - sz.width / 2).rounded(), y: (rect.midY - sz.height / 2).rounded(), width: sz.width, height: sz.height)
+                sym.draw(in: iconRect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+            }
+        }
     }
 
     /// Fold chevrons of the headings in `rect` (view coordinates; `origin`: the text

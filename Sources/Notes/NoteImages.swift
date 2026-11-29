@@ -31,12 +31,28 @@ enum NoteImage {
 
     /// Hashes of the image lines in a body (not in code blocks), in order, without repeats.
     static func hashes(in body: String) -> [String] {
+        var seen = Set<String>(), out: [String] = []
+        for occ in occurrences(in: body) where seen.insert(occ.hash).inserted { out.append(occ.hash) }
+        return out
+    }
+
+    /// Every image line in a body (not in code blocks), in document order with its UTF-16
+    /// line start (preserving repeated occurrences of the same hash).
+    static func occurrences(in body: String) -> [(lineStart: Int, hash: String)] {
         guard body.contains(scheme) else { return [] }
-        var seen = Set<String>(), out: [String] = [], inCode = false
-        body.enumerateLines { line, _ in
+        let ns = body as NSString
+        var out: [(Int, String)] = []
+        var inCode = false
+        var loc = 0
+        while loc < ns.length {
+            let full = ns.lineRange(for: NSRange(location: loc, length: 0))
+            let content = MarkdownParser.contentRange(full, in: ns)
+            let line = ns.substring(with: content)
             let kind = MarkdownParser.parseLine(line, inCode: inCode).kind
             if case .fence(let opening, _) = kind { inCode = opening }
-            if kind == .paragraph, let h = hash(inLine: line), seen.insert(h).inserted { out.append(h) }
+            if kind == .paragraph, let h = hash(inLine: line) { out.append((full.location, h)) }
+            if full.length == 0 { break }
+            loc = NSMaxRange(full)
         }
         return out
     }
@@ -57,6 +73,19 @@ enum NoteImage {
         return EditResult(edits: [TextEdit(range: sel, replacement: rep)], selection: NSRange(location: sel.location + (rep as NSString).length, length: 0))
     }
 
+    /// Removes one image line cleanly (including its trailing newline, or the preceding
+    /// newline when it is the last line without a trailing newline).
+    static func removal(_ text: NSString, fullRange full: NSRange, contentRange content: NSRange) -> EditResult {
+        if full.length > content.length {
+            return EditResult(edits: [TextEdit(range: full, replacement: "")], selection: NSRange(location: full.location, length: 0))
+        }
+        if content.location > 0, text.character(at: content.location - 1) == 10 {
+            let remove = NSRange(location: content.location - 1, length: content.length + 1)
+            return EditResult(edits: [TextEdit(range: remove, replacement: "")], selection: NSRange(location: remove.location, length: 0))
+        }
+        return EditResult(edits: [TextEdit(range: content, replacement: "")], selection: NSRange(location: content.location, length: 0))
+    }
+
     static func sha256(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
@@ -74,6 +103,98 @@ enum NoteImage {
             if at(8, "mif1") || at(8, "msf1") { return "image/heif" }
         }
         return nil
+    }
+
+    static func utType(forMime mime: String) -> UTType {
+        switch mime {
+        case "image/png": return .png
+        case "image/jpeg": return .jpeg
+        case "image/gif": return .gif
+        case "image/webp": return .webP
+        case "image/heic": return .heic
+        case "image/heif": return .heif
+        default: return .png
+        }
+    }
+
+    static func pasteboardType(forMime mime: String) -> NSPasteboard.PasteboardType {
+        NSPasteboard.PasteboardType(utType(forMime: mime).identifier)
+    }
+
+    static func fileExtension(forMime mime: String) -> String {
+        switch mime {
+        case "image/png": return "png"
+        case "image/jpeg": return "jpg"
+        case "image/gif": return "gif"
+        case "image/webp": return "webp"
+        case "image/heic": return "heic"
+        case "image/heif": return "heif"
+        default: return "png"
+        }
+    }
+
+    static func formatLabel(forMime mime: String) -> String {
+        switch mime {
+        case "image/png": return "PNG"
+        case "image/jpeg": return "JPEG"
+        case "image/gif": return "GIF"
+        case "image/webp": return "WebP"
+        case "image/heic": return "HEIC"
+        case "image/heif": return "HEIF"
+        default: return "Image"
+        }
+    }
+
+    /// Upright pixel dimensions of `data` (swapped for 90°/270° EXIF orientations).
+    static func pixelSize(_ data: Data) -> (width: Int, height: Int)? {
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil), CGImageSourceGetCount(src) > 0,
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+              let w = props[kCGImagePropertyPixelWidth] as? Int, let h = props[kCGImagePropertyPixelHeight] as? Int,
+              w > 0, h > 0 else { return nil }
+        let orientation = props[kCGImagePropertyOrientation] as? Int ?? 1
+        return (5...8).contains(orientation) ? (h, w) : (w, h)
+    }
+
+    /// Decodes an image upright per its EXIF orientation while preserving Retina point
+    /// sizing for ordinary (orientation 1) screenshots.
+    static func decodeImage(_ data: Data) -> NSImage? {
+        if let src = CGImageSourceCreateWithData(data as CFData, nil), CGImageSourceGetCount(src) > 0,
+           let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+           let orientation = props[kCGImagePropertyOrientation] as? Int, (2...8).contains(orientation),
+           let w = props[kCGImagePropertyPixelWidth] as? Int, let h = props[kCGImagePropertyPixelHeight] as? Int,
+           max(w, h) > 0 {
+            let opts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: max(w, h),
+            ]
+            if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) {
+                return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+            }
+        }
+        return NSImage(data: data)
+    }
+
+    /// Writes image bytes to `pasteboard` under their native UTType plus a lazy TIFF
+    /// representation for older apps, preserving exact bytes (and GIF frames) on round-trip.
+    @discardableResult
+    static func copyToPasteboard(data: Data, pasteboard: NSPasteboard = .general) -> Bool {
+        let item = NSPasteboardItem()
+        if let mime = mimeType(data) {
+            let native = pasteboardType(forMime: mime)
+            item.setData(data, forType: native)
+            if native != .tiff {
+                let provider = NoteImageTIFFProvider(data: data)
+                NoteImageTIFFProvider.retain(provider)
+                item.setDataProvider(provider, forTypes: [.tiff])
+            }
+        } else if let tiff = decodeImage(data)?.tiffRepresentation {
+            item.setData(tiff, forType: .tiff)
+        } else {
+            return false
+        }
+        pasteboard.clearContents()
+        return pasteboard.writeObjects([item])
     }
 
     /// Bytes to store for a pasted or dropped image: kept as they are when the server takes
@@ -142,7 +263,7 @@ final class NoteImageStore {
 
     func image(_ hash: String) -> NSImage? {
         if let i = cache.object(forKey: hash as NSString) { return i }
-        guard let d = data(hash), let i = NSImage(data: d) else { return nil }
+        guard let d = data(hash), let i = NoteImage.decodeImage(d) else { return nil }
         // what it takes once drawn: the decoded bitmap
         let px = i.representations.map { $0.pixelsWide * $0.pixelsHigh }.max() ?? 0
         cache.setObject(i, forKey: hash as NSString, cost: max(d.count, px * 4))
@@ -151,6 +272,35 @@ final class NoteImageStore {
 
     /// Size in points (a Retina screenshot shows at its point size).
     func size(_ hash: String) -> NSSize? { image(hash)?.size }
+
+    /// An independent local file copy with the image's proper extension (for Preview, Share,
+    /// and dragging out to Finder or other apps). Never hard-linked into the content-addressed
+    /// store so external in-place edits cannot mutate the cached blob.
+    func exportURL(_ hash: String) -> URL? {
+        guard let src = file(hash), fm.fileExists(atPath: src.path), let dir,
+              let d = data(hash) else { return nil }
+        let ext = NoteImage.mimeType(d).map(NoteImage.fileExtension(forMime:)) ?? "png"
+        let exportDir = dir.appendingPathComponent("export", isDirectory: true)
+        let dst = exportDir.appendingPathComponent("image-\(hash.prefix(12)).\(ext)")
+        if fm.fileExists(atPath: dst.path), !sharesInode(src, dst),
+           let existing = try? Data(contentsOf: dst), NoteImage.sha256(existing) == hash {
+            return dst
+        }
+        try? fm.createDirectory(at: exportDir, withIntermediateDirectories: true)
+        try? fm.removeItem(at: dst)
+        if (try? fm.copyItem(at: src, to: dst)) != nil { return dst }
+        return (try? d.write(to: dst, options: .atomic)) != nil ? dst : nil
+    }
+
+    private func sharesInode(_ a: URL, _ b: URL) -> Bool {
+        guard let attrA = try? fm.attributesOfItem(atPath: a.path),
+              let attrB = try? fm.attributesOfItem(atPath: b.path),
+              let inoA = attrA[.systemFileNumber] as? NSNumber,
+              let inoB = attrB[.systemFileNumber] as? NSNumber,
+              let devA = attrA[.systemNumber] as? NSNumber,
+              let devB = attrB[.systemNumber] as? NSNumber else { return false }
+        return inoA == inoB && devA == devB
+    }
 
     /// Adds an image made here (converting and hashing it: slow, call it off the main
     /// thread); returns its hash. It's uploaded on the next chance.
@@ -352,6 +502,13 @@ final class NoteImageSync {
         }.resume()
     }
 
+    /// Clears any negative cache entry and tries fetching `hash` again immediately.
+    func retryFetch(_ hash: String) {
+        missing.removeValue(forKey: hash)
+        NotificationCenter.default.post(name: NoteImageStore.didLoad, object: hash)
+        fetch(hash)
+    }
+
     /// Runs `then` once the server says it stores images (`/v1/health` `blobs`).
     private func withBlobs(_ ep: (base: URL, token: String), then: @escaping () -> Void) {
         if let s = serverHasBlobs, s.base == ep.base {
@@ -366,5 +523,31 @@ final class NoteImageSync {
             self.serverHasBlobs = (ep.base, ok)
             if ok { then() } else { self.log.info("Sync server doesn't store images yet; they stay on this Mac") }
         }.resume()
+    }
+}
+
+private final class NoteImageTIFFProvider: NSObject, NSPasteboardItemDataProvider {
+    private static let lock = NSLock()
+    private static var active: [ObjectIdentifier: NoteImageTIFFProvider] = [:]
+
+    static func retain(_ provider: NoteImageTIFFProvider) {
+        lock.lock()
+        active[ObjectIdentifier(provider)] = provider
+        lock.unlock()
+    }
+
+    let data: Data
+    init(data: Data) { self.data = data }
+
+    func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
+        if let tiff = NoteImage.decodeImage(data)?.tiffRepresentation {
+            item.setData(tiff, forType: .tiff)
+        }
+    }
+
+    func pasteboardFinishedWithDataProvider(_ pasteboard: NSPasteboard) {
+        Self.lock.lock()
+        Self.active.removeValue(forKey: ObjectIdentifier(self))
+        Self.lock.unlock()
     }
 }

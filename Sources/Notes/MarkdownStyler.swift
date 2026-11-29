@@ -274,7 +274,7 @@ final class MarkdownStyler {
             counters.removeAll()
             if r.length >= NoteImage.minLineLength, let hash = NoteImage.hash(inLine: text.substring(with: r)) {
                 let size = imageDisplaySize(hash)
-                return .image(hash: hash, width: size.width, height: size.height, revealed: selectionTouches(r))
+                return .image(hash: hash, width: size.width, height: size.height)
             }
             return .paragraph(empty: r.length == 0 || text.substring(with: r).trimmingCharacters(in: .whitespaces).isEmpty)
         case .heading(let l):
@@ -333,7 +333,7 @@ final class MarkdownStyler {
         guard s.length > 0 else { return }
         var lines: [NSRange] = []
         s.enumerateAttribute(.notesBlock, in: NSRange(location: 0, length: s.length), options: []) { v, r, _ in
-            guard let d = v as? BlockDecoration, case .image(let h, _, _, _) = d.kind, hash == nil || h == hash else { return }
+            guard let d = v as? BlockDecoration, case .image(let h, _, _) = d.kind, hash == nil || h == hash else { return }
             lines.append(r)
         }
         guard !lines.isEmpty else { return }
@@ -386,22 +386,23 @@ final class MarkdownStyler {
             before = 0
         case .folded:
             before = 0
-        case .image(_, _, let h, _):
-            font = t.mono(max(6, (t.base * 0.75).rounded()))
-            color = t.marker
-            before += MarkdownStyler.imageHeight(h) + 6
+        case .image:
+            before = 0
         }
 
         let lineSpacing: CGFloat
         switch deco.kind {
         case .heading: lineSpacing = max(0, (font.pointSize * 1.25).rounded() - lineHeight(font))
-        case .fence, .folded: lineSpacing = 0
+        case .fence, .folded, .image: lineSpacing = 0
         case .code: lineSpacing = max(0, (t.base * t.size.lineHeight).rounded() - lineHeight(font)) * 0.6
         default: lineSpacing = max(0, (t.base * t.size.lineHeight).rounded() - lineHeight(t.bodyFont))
         }
-        var ps = deco.kind == .folded ? foldedStyle : paragraphStyle(indent: indent, before: before, spacing: lineSpacing, tail: tail)
-        // an image's hidden markdown takes no height below it
-        if case .image(_, _, _, false) = deco.kind { ps = imageStyle(before: before) }
+        let ps: NSParagraphStyle
+        switch deco.kind {
+        case .folded: ps = foldedStyle
+        case .image: ps = imageParagraphStyle
+        default: ps = paragraphStyle(indent: indent, before: before, spacing: lineSpacing, tail: tail)
+        }
 
         var attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color, .paragraphStyle: ps, .notesBlock: deco]
         if deco.isCode { attrs[.notesCodeBlock] = true }
@@ -438,8 +439,8 @@ final class MarkdownStyler {
             // hidden glyphs on a line squeezed to (almost) no height; the newline stays a line break
             if r.length > 0 { out.addAttribute(.notesHidden, value: true, range: NSRange(location: r.location - base, length: r.length)) }
             return
-        case .image(_, _, _, let revealed):
-            if !revealed, r.length > 0 { out.addAttribute(.notesHidden, value: true, range: NSRange(location: r.location - base, length: r.length)) }
+        case .image:
+            if r.length > 0 { out.addAttribute(.notesHidden, value: true, range: NSRange(location: r.location - base, length: r.length)) }
             return
         default:
             break
@@ -555,15 +556,16 @@ final class MarkdownStyler {
         return p
     }()
 
-    private func imageStyle(before: CGFloat) -> NSParagraphStyle {
-        let key = "image|\(before)"
-        if let p = styleCache[key] { return p }
+    /// Image lines reserve their height in `NotesLayoutManager.shouldSetLineFragmentRect`;
+    /// the paragraph style stays plain so `extraLineFragmentRect` after a trailing newline
+    /// keeps a normal body caret height.
+    private let imageParagraphStyle: NSParagraphStyle = {
         let p = NSMutableParagraphStyle()
-        p.paragraphSpacingBefore = before
-        p.maximumLineHeight = 0.01
-        styleCache[key] = p
+        p.lineSpacing = 0
+        p.paragraphSpacingBefore = 0
+        p.paragraphSpacing = 0
         return p
-    }
+    }()
 
     private func paragraphStyle(indent: CGFloat, before: CGFloat, spacing: CGFloat, tail: CGFloat) -> NSParagraphStyle {
         let key = "\(indent)|\(before)|\(spacing)|\(tail)"

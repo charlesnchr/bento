@@ -546,6 +546,7 @@ final class VimEngine {
             join(from: lineStart(cur), lines: max(2, n), spaces: spaces)
 
         case .toggleCaseChar:
+            if isImageLine(at: lineStart(cur)) { return beep() }
             let end = lineEnd(cur)
             var e = cur
             for _ in 0..<n where e < end { e = next(e) }
@@ -924,7 +925,16 @@ final class VimEngine {
     }
 
     private func perform(_ op: VimOperator, range r0: NSRange, linewise: Bool, register: Character?, cursor cur: Int, times: Int = 1, keepLine: Bool = false) {
-        let r = r0.length > 0 ? coverFolds(r0) : r0
+        var r = r0.length > 0 ? coverFolds(r0) : r0
+        var linewise = linewise
+        if op == .delete, !linewise, r.length > 0 {
+            let ls = lineStart(r.location)
+            let b = lineBounds(ls)
+            if isImageLine(at: ls), NSMaxRange(r) <= b.contentsEnd {
+                r = linesRange(ls, ls)
+                linewise = true
+            }
+        }
         let s = t.substring(with: r)
         let reg = VimRegister(text: linewise ? VimEngine.withNewline(s) : s, linewise: linewise)
         switch op {
@@ -996,13 +1006,31 @@ final class VimEngine {
         case .toggleCase, .lowercase, .uppercase:
             var edits: [TextEdit] = []
             for seg in visibleSegments(r) {
-                let old = t.substring(with: seg)
-                let new = op == .lowercase ? old.lowercased() : op == .uppercase ? old.uppercased() : VimEngine.toggledCase(old)
-                if new != old { edits.append(TextEdit(range: seg, replacement: new)) }
+                var pos = seg.location
+                let segEnd = NSMaxRange(seg)
+                while pos < segEnd {
+                    let b = lineBounds(pos)
+                    let subEnd = min(segEnd, b.end)
+                    if !isImageLine(at: lineStart(pos)) {
+                        let sub = NSRange(location: pos, length: subEnd - pos)
+                        let old = t.substring(with: sub)
+                        let new = op == .lowercase ? old.lowercased() : op == .uppercase ? old.uppercased() : VimEngine.toggledCase(old)
+                        if new != old { edits.append(TextEdit(range: sub, replacement: new)) }
+                    }
+                    guard subEnd > pos else { break }
+                    pos = subEnd
+                }
             }
             if !edits.isEmpty { guard apply(edits, caret: r.location) else { return } }
             setCursor(linewise ? cur : r.location)
         }
+    }
+
+    private func isImageLine(at ls: Int) -> Bool {
+        let b = lineBounds(ls)
+        guard b.contentsEnd - ls >= NoteImage.minLineLength else { return false }
+        let line = t.substring(with: NSRange(location: ls, length: b.contentsEnd - ls))
+        return NoteImage.hash(inLine: line) != nil && !MarkdownParser.isInCode(t, lineStart: ls)
     }
 
     private func put(_ reg: VimRegister, before: Bool, count: Int, cursor cur: Int) {

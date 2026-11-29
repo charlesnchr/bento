@@ -217,6 +217,9 @@ enum MarkdownCommands {
         let ol = (open as NSString).length, cl = (close as NSString).length
         if sel.length == 0 {
             let l = line(at: sel.location, in: text)
+            if !l.inCode, l.parsed.kind == .paragraph, NoteImage.hash(inLine: l.text(text)) != nil {
+                return EditResult(edits: [], selection: sel)
+            }
             let spans = MarkdownParser.inlineSpans(text, in: NSRange(location: l.contentStart, length: l.end - l.contentStart))
             if !l.inCode, let s = spans.first(where: { f.matches($0.kind) && $0.contentRange.location <= sel.location && sel.location <= NSMaxRange($0.contentRange) }) {
                 // At the end of the span: step out of it (typing continues unformatted).
@@ -257,9 +260,10 @@ enum MarkdownCommands {
                 return unwrap(sp, format: f, selection: sel)
             }
         }
-        // Wrap (per line, trimming whitespace and skipping block prefixes).
+        // Wrap (per line, trimming whitespace and skipping block prefixes and images).
         var edits: [TextEdit] = []
         for ln in lines(in: sel, of: text) {
+            if !ln.inCode, ln.parsed.kind == .paragraph, NoteImage.hash(inLine: ln.text(text)) != nil { continue }
             let start = max(sel.location, ln.inCode ? ln.range.location : ln.contentStart)
             let end = min(NSMaxRange(sel), ln.end)
             guard end > start else { continue }
@@ -324,6 +328,7 @@ enum MarkdownCommands {
             if l.inCode { return false }
             switch l.parsed.kind {
             case .fence, .code, .rule: return false
+            case .paragraph where NoteImage.hash(inLine: l.text(text)) != nil: return false
             default: return true
             }
         }

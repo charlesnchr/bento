@@ -12,7 +12,67 @@ extension NoteTextView: VimHost {
         scrollRangeToVisible(NSRange(location: min(show, (string as NSString).length), length: 0))
     }
 
-    func vimApply(_ result: EditResult) -> Bool { apply(result) }
+    func vimApply(_ result: EditResult) -> Bool {
+        guard !result.edits.isEmpty, let lm = notesLayoutManager, let ts = textStorage, ts.length > 0 else { return apply(result) }
+        let text = ts.string as NSString
+        let sorted = result.edits.sorted { $0.range.location < $1.range.location }
+        var prevEnd = 0
+        for e in sorted {
+            guard e.range.location != NSNotFound, e.range.location >= prevEnd, NSMaxRange(e.range) <= text.length else { return apply(result) }
+            prevEnd = NSMaxRange(e.range)
+        }
+        let minLoc = sorted.first!.range.location
+        let maxEnd = NSMaxRange(sorted.last!.range)
+        let scanStart = minLoc > 0 ? text.lineRange(for: NSRange(location: minLoc - 1, length: 0)).location : 0
+        let scanEnd = maxEnd < text.length ? NSMaxRange(text.lineRange(for: NSRange(location: maxEnd, length: 0))) : text.length
+        var surviving: [(content: NSRange, hash: String)] = []
+        var loc = scanStart
+        while loc < scanEnd {
+            let para = text.lineRange(for: NSRange(location: loc, length: 0))
+            if let img = lm.imageLayout(forParagraphAt: para.location) {
+                let content = img.contentRange
+                var covered = false
+                for e in sorted {
+                    let eStart = e.range.location, eEnd = NSMaxRange(e.range)
+                    if e.range.length == 0 {
+                        if eStart > content.location, eStart < NSMaxRange(content) {
+                            NSSound.beep()
+                            return false
+                        }
+                    } else if NSIntersectionRange(e.range, content).length > 0 {
+                        if eStart <= content.location && eEnd >= NSMaxRange(content) {
+                            covered = true
+                        } else {
+                            NSSound.beep()
+                            return false
+                        }
+                    }
+                }
+                if !covered { surviving.append((content, img.hash)) }
+            }
+            if para.length == 0 { break }
+            loc = NSMaxRange(para)
+        }
+        if !surviving.isEmpty {
+            let window = NSRange(location: scanStart, length: min(text.length, scanEnd) - scanStart)
+            let localEdits = sorted.map {
+                TextEdit(range: NSRange(location: $0.range.location - scanStart, length: $0.range.length), replacement: $0.replacement)
+            }
+            let after = EditResult(edits: localEdits, selection: NSRange(location: 0, length: 0)).apply(to: text.substring(with: window)) as NSString
+            for img in surviving {
+                let localContent = NSRange(location: img.content.location - scanStart, length: img.content.length)
+                let mapped = MarkdownCommands.map(localContent, through: localEdits)
+                guard mapped.location < after.length else { NSSound.beep(); return false }
+                let full = after.lineRange(for: NSRange(location: mapped.location, length: 0))
+                let line = after.substring(with: MarkdownParser.contentRange(full, in: after))
+                if NoteImage.hash(inLine: line) != img.hash {
+                    NSSound.beep()
+                    return false
+                }
+            }
+        }
+        return apply(result)
+    }
 
     func vimUndo() -> Bool {
         guard let um = undoManager, um.canUndo else { return false }
@@ -254,6 +314,7 @@ extension NoteTextView: VimHost {
             return NSRect(x: origin.x, y: origin.y, width: w, height: vimLineHeight)
         }
         if loc < ts.length {
+            if let lm = notesLayoutManager, lm.imageLayout(forParagraphAt: loc) != nil { return nil }
             let chars = text.rangeOfComposedCharacterSequence(at: loc)
             let glyphs = lm.glyphRange(forCharacterRange: chars, actualCharacterRange: nil)
             let line = lm.lineFragmentRect(forGlyphAt: glyphs.location, effectiveRange: nil)
