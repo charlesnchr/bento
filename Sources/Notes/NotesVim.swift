@@ -13,61 +13,62 @@ extension NoteTextView: VimHost {
     }
 
     func vimApply(_ result: EditResult) -> Bool {
-        guard let lm = notesLayoutManager, let ts = textStorage, ts.length > 0 else { return apply(result) }
+        guard !result.edits.isEmpty, let lm = notesLayoutManager, let ts = textStorage, ts.length > 0 else { return apply(result) }
         let text = ts.string as NSString
-        for e in result.edits {
-            guard e.range.location != NSNotFound, NSMaxRange(e.range) <= text.length else { continue }
-            let start = e.range.location
-            let end = NSMaxRange(e.range)
-            let charBefore: UInt16? = start > 0 ? text.character(at: start - 1) : nil
-            let charAfter: UInt16? = end < text.length ? text.character(at: end) : nil
-
-            // Check any image line immediately starting at `end` (cannot leave text directly before it).
-            if end < text.length, let img = lm.imageLayout(forParagraphAt: end), end == img.contentRange.location {
-                let endsWithNewline = e.replacement.hasSuffix("\n")
-                let staysLineStart = e.replacement.isEmpty && (start == 0 || charBefore == 10)
-                if !(endsWithNewline || staysLineStart) {
-                    NSSound.beep()
-                    return false
-                }
-            }
-            // Check any image line immediately ending at `start` (cannot leave text directly after it).
-            if start > 0, let img = lm.imageLayout(forParagraphAt: start - 1), start == NSMaxRange(img.contentRange) {
-                let startsWithNewline = e.replacement.hasPrefix("\n")
-                let staysLineEnd = e.replacement.isEmpty && (charAfter == nil || charAfter == 10)
-                if !(startsWithNewline || staysLineEnd) {
-                    NSSound.beep()
-                    return false
-                }
-            }
-            // Zero-length insertion strictly inside an image line's content is always refused.
-            if e.range.length == 0 {
-                if start < text.length, let img = lm.imageLayout(forParagraphAt: start),
-                   start > img.contentRange.location, start < NSMaxRange(img.contentRange) {
-                    NSSound.beep()
-                    return false
-                }
-                continue
-            }
-            // Every image line whose content overlaps `e.range` must be covered whole, and never case-mangled.
-            var loc = text.paragraphRange(for: NSRange(location: start, length: 0)).location
-            while loc < end {
-                let para = text.paragraphRange(for: NSRange(location: loc, length: 0))
-                if let img = lm.imageLayout(forParagraphAt: para.location),
-                   NSIntersectionRange(e.range, img.contentRange).length > 0 {
-                    let coversImage = start <= img.contentRange.location && end >= NSMaxRange(img.contentRange)
-                    if !coversImage {
-                        NSSound.beep()
-                        return false
-                    }
-                    let oldSlice = text.substring(with: e.range)
-                    if e.replacement != oldSlice && e.replacement.lowercased() == oldSlice.lowercased() {
-                        NSSound.beep()
-                        return false
+        let sorted = result.edits.sorted { $0.range.location < $1.range.location }
+        var prevEnd = 0
+        for e in sorted {
+            guard e.range.location != NSNotFound, e.range.location >= prevEnd, NSMaxRange(e.range) <= text.length else { return apply(result) }
+            prevEnd = NSMaxRange(e.range)
+        }
+        let minLoc = sorted.first!.range.location
+        let maxEnd = NSMaxRange(sorted.last!.range)
+        let scanStart = minLoc > 0 ? text.lineRange(for: NSRange(location: minLoc - 1, length: 0)).location : 0
+        let scanEnd = maxEnd < text.length ? NSMaxRange(text.lineRange(for: NSRange(location: maxEnd, length: 0))) : text.length
+        var surviving: [(content: NSRange, hash: String)] = []
+        var loc = scanStart
+        while loc < scanEnd {
+            let para = text.lineRange(for: NSRange(location: loc, length: 0))
+            if let img = lm.imageLayout(forParagraphAt: para.location) {
+                let content = img.contentRange
+                var covered = false
+                for e in sorted {
+                    let eStart = e.range.location, eEnd = NSMaxRange(e.range)
+                    if e.range.length == 0 {
+                        if eStart > content.location, eStart < NSMaxRange(content) {
+                            NSSound.beep()
+                            return false
+                        }
+                    } else if NSIntersectionRange(e.range, content).length > 0 {
+                        if eStart <= content.location && eEnd >= NSMaxRange(content) {
+                            covered = true
+                        } else {
+                            NSSound.beep()
+                            return false
+                        }
                     }
                 }
-                if para.length == 0 { break }
-                loc = NSMaxRange(para)
+                if !covered { surviving.append((content, img.hash)) }
+            }
+            if para.length == 0 { break }
+            loc = NSMaxRange(para)
+        }
+        if !surviving.isEmpty {
+            let window = NSRange(location: scanStart, length: min(text.length, scanEnd) - scanStart)
+            let localEdits = sorted.map {
+                TextEdit(range: NSRange(location: $0.range.location - scanStart, length: $0.range.length), replacement: $0.replacement)
+            }
+            let after = EditResult(edits: localEdits, selection: NSRange(location: 0, length: 0)).apply(to: text.substring(with: window)) as NSString
+            for img in surviving {
+                let localContent = NSRange(location: img.content.location - scanStart, length: img.content.length)
+                let mapped = MarkdownCommands.map(localContent, through: localEdits)
+                guard mapped.location < after.length else { NSSound.beep(); return false }
+                let full = after.lineRange(for: NSRange(location: mapped.location, length: 0))
+                let line = after.substring(with: MarkdownParser.contentRange(full, in: after))
+                if NoteImage.hash(inLine: line) != img.hash {
+                    NSSound.beep()
+                    return false
+                }
             }
         }
         return apply(result)
@@ -176,20 +177,8 @@ extension NoteTextView: VimHost {
             NSSound.beep()
             return true
         }
-        vimHandleKey(key, vim)
-        return true
-    }
-
-    /// Dispatches a normal/visual Vim key, promoting `x`/`X` on an image line to `dd` so
-    /// both the deletion and the register hold the complete image line.
-    private func vimHandleKey(_ key: VimKey, _ vim: VimEngine) {
-        if vim.mode == .normal, vim.pendingText.isEmpty, !key.ctrl, (key.char == "x" || key.char == "X"),
-           let lm = notesLayoutManager, lm.imageLayout(forParagraphAt: selectedRange().location) != nil {
-            vim.handle(VimKey("d"))
-            vim.handle(VimKey("d"))
-            return
-        }
         vim.handle(key)
+        return true
     }
 
     /// Keys as if pressed, for the dev harness and tests: typed text in insert mode, commands
@@ -198,7 +187,7 @@ extension NoteTextView: VimHost {
         guard let vim else { return }
         for k in VimKey.parse(keys) {
             guard vim.mode == .insert else {
-                vimHandleKey(k, vim)
+                vim.handle(k)
                 continue
             }
             if k.isEscape {

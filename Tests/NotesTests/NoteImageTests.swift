@@ -486,5 +486,31 @@ import Testing
         tv.setSelectedRange(NSRange(location: (imgLine as NSString).length + 1, length: 0))
         tv.vimFeed("dd")
         #expect(tv.string == imgLine)
+
+        // `3J` across a blank line onto an image is refused (combined edits cannot join onto image).
+        tv.apply(EditResult(edits: [TextEdit(range: NSRange(location: 0, length: (tv.string as NSString).length), replacement: "top\n\n\(imgLine)")],
+                            selection: NSRange(location: 0, length: 0)))
+        tv.vimFeed("3J")
+        #expect(tv.string == "top\n\n\(imgLine)")
+
+        // `gUU` with `ß` in alt text leaves the image reference intact.
+        let altImg = "![straße](bento-image:\(hash))"
+        tv.apply(EditResult(edits: [TextEdit(range: NSRange(location: 0, length: (tv.string as NSString).length), replacement: altImg)],
+                            selection: NSRange(location: 0, length: 0)))
+        tv.vimFeed("gUU")
+        #expect(tv.string == altImg)
+        tv.vimFeed("~")
+        #expect(tv.string == altImg)
+
+        // `x` on an image deletes it whole, `.` repeats `x` (single char) on the next text line,
+        // and `"ax` stores the full image line in register `a`.
+        tv.apply(EditResult(edits: [TextEdit(range: NSRange(location: 0, length: (tv.string as NSString).length), replacement: "\(imgLine)\nbottom\nkeep")],
+                            selection: NSRange(location: 0, length: 0)))
+        tv.vimFeed("x.")
+        #expect(tv.string == "ottom\nkeep")
+        tv.apply(EditResult(edits: [TextEdit(range: NSRange(location: 0, length: (tv.string as NSString).length), replacement: "\(imgLine)\nbottom")],
+                            selection: NSRange(location: 0, length: 0)))
+        tv.vimFeed("\"ax\"ap")
+        #expect(tv.string == "bottom\n\(imgLine)")
     }
 }
