@@ -222,22 +222,59 @@ describe("GPT-Live adapter in Call", () => {
     assert.equal(outputs.length, 0);
   });
 
-  test("survives recoverable active-response error and retries response.create once active response completes", () => {
+  test("survives recoverable active-response error and preserves retried typed turn ID even after competing response.created", () => {
     const s = gptSim({ handOff: "tone" });
     s.advance(0.1);
-    s.push({ type: "say", text: "Hello" });
+    s.push({ type: "say", text: "Check my calendar" });
+    s.push({ type: "say", text: "Check my inbox" });
 
-    // Simulate a collision where Azure already had an active voice-initiated response.
+    // Competing voice response's response.created arrives BEFORE the conflict error for our client create.
+    s.gemini({ type: "response.event", event: { type: "response.created" } });
     s.gemini({
       type: "error",
       error: { code: "conversation_already_has_active_response", message: "Conversation already has an active response in progress." },
     });
     assert.equal(s.ended(), undefined);
 
+    // Competing voice response finishes -> our retried create goes out with turn 0 ("Check my calendar").
     const createsBefore = s.sent().map((f) => JSON.parse(f)).filter((f) => f.type === "response.create").length;
     s.gemini({ type: "response.event", event: { type: "response.completed" } });
     const createsAfter = s.sent().map((f) => JSON.parse(f)).filter((f) => f.type === "response.create").length;
     assert.equal(createsAfter, createsBefore + 1);
+
+    // Retried response delegates ask_hermes -> must bind to turn 0 ("Check my calendar"), NOT queued turn 1 ("Check my inbox")!
+    s.gemini({ type: "response.event", event: { type: "response.created" } });
+    s.gemini({
+      type: "response.event",
+      event: { type: "response.output_item.done", item: { type: "function_call", status: "completed", call_id: "c_retry", name: "ask_hermes", arguments: '{"label":"Calendar"}' } },
+    });
+    s.gemini({ type: "response.event", event: { type: "response.completed" } });
+    s.advance(0.3);
+
+    assert.equal(s.hermes().length, 1);
+    assert.equal(s.hermes()[0].request, "Check my calendar");
+  });
+
+  test("binds deferred spoken tool call to the spoken turn even when a typed turn arrives 300 ms later", () => {
+    const s = gptSim({ handOff: "tone" });
+    s.advance(0.1);
+
+    s.gemini({ type: "session.input_transcript.delta", delta: "Check my calendar", start_ms: 100, end_ms: 400 });
+    s.advance(0.1);
+    s.gemini({ type: "response.event", event: { type: "response.created" } });
+    s.gemini({
+      type: "response.event",
+      event: { type: "response.output_item.done", item: { type: "function_call", status: "completed", call_id: "c_spoken", name: "ask_hermes", arguments: '{"label":"Calendar"}' } },
+    });
+    s.gemini({ type: "response.event", event: { type: "response.completed" } });
+
+    // User types another request 300 ms later while the spoken tool call is still deferred.
+    s.advance(0.3);
+    s.push({ type: "say", text: "Check my inbox" });
+    s.advance(0.3);
+
+    assert.equal(s.hermes().length, 1);
+    assert.equal(s.hermes()[0].request, "Check my calendar");
   });
 
   test("handles ask_hermes (silent), list_tasks, and async result delivery", () => {
@@ -387,6 +424,25 @@ describe("GPT-Live adapter in Call", () => {
       assert.equal(a.delegation_id, "del_1");
       assert.ok(Buffer.byteLength(a.content, "utf8") <= 400);
     }
+  });
+
+  test("delivers final result in client delegation mode with named hand-off", () => {
+    const s = gptSim({ gptLive: { delegation: "client" }, handOff: "named" });
+    s.advance(0.1);
+    s.gemini({ type: "session.input_transcript.delta", delta: "What's on my calendar?", start_ms: 100, end_ms: 500 });
+    s.advance(0.2);
+    s.gemini({ type: "session.delegation.created", delegation: { id: "del_named", type: "delegation", target: "client" }, offset_ms: 500 });
+    s.advance(1.3);
+    assert.equal(s.hermes().length, 1);
+
+    // "Started" acknowledgement went out on del_named; final result must ALSO go out on del_named.
+    const startedAppends = s.sent().map((f) => JSON.parse(f)).filter((f) => f.type === "session.commentary.append");
+    assert.ok(startedAppends.some((a) => a.delegation_id === "del_named" && a.content.includes("Started")));
+
+    s.complete("Meeting at 10am.");
+    s.advance(1.6);
+    const allAppends = s.sent().map((f) => JSON.parse(f)).filter((f) => f.type === "session.commentary.append");
+    assert.ok(allAppends.some((a) => a.delegation_id === "del_named" && a.content.includes("Meeting at 10am.")));
   });
 });
 

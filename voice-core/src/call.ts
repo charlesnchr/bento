@@ -1848,6 +1848,7 @@ export class Call {
     this.cancelledAll = false;
     if (this.hush?.afterEnd) this.hush = null;
     const turnId = this.protocol.activityStarted(at);
+    this.gptLive?.onSpokenTurn(turnId);
     this.lastSpeech = at;
     this.userTalking = true;
     this.talkingSince = at;
@@ -2130,6 +2131,17 @@ export class Call {
     if (this.gptLive && !this.gptLive.supportsTypedInput) {
       this.emit({ type: "error", message: "Typed messages are not supported with GPT-Live client delegation." });
       return;
+    }
+    if (this.gptLive) {
+      const pre = this.gptLive.beforeTyped();
+      try {
+        for (const frame of pre.frames) {
+          if (!this.active) return;
+          this.receive(frame);
+        }
+      } finally {
+        this.gptLive.afterDispatch();
+      }
     }
     if (text.length > (this.textLine ? TYPED_MAX : 4000)) {
       if (this.textLine) this.emit({ type: "error", message: `That message is too long (${text.length} characters; the most is ${TYPED_MAX}). Nothing was sent.` });

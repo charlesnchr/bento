@@ -148,6 +148,7 @@ export class GptLive {
   private userHasWords = false;
   private lastUserAt = 0;
   private lastUserEndMs = -1;
+  private spokenTurnId: number | null = null;
 
   private modelSpeaking = false;
   private quietSince: number | null = null;
@@ -155,15 +156,15 @@ export class GptLive {
 
   /** True while a backend Responses turn is in flight (either client-triggered or voice-delegated). */
   private responseInFlight = false;
-  /** True when the current in-flight response was triggered by our own `response.create` and not yet acknowledged by `response.created`. */
-  private unconfirmedClientCreate = false;
+  /** The turn ID of our latest client-sent `response.create`, kept until terminal response/conflict so a competing `response.created` can never erase it. */
+  private pendingClientCreate: { turnId: number | null } | null = null;
   /** The exact typed user turn ID for the currently active client-triggered response (null for spoken turns). */
   private inflightTurnId: number | null = null;
   /** Function calls received during the current response; dispatched only on `response.completed`. */
   private stagedCalls: StagedCall[] = [];
   /** Completed spoken-turn tool calls waiting for the active user transcript to settle before dispatch. */
   private deferredTools: DeferredBatch[] = [];
-  /** The exact typed turn ID for the tool call batch currently being dispatched to `Call.receive()`. */
+  /** The exact turn ID for the tool call batch currently being dispatched to `Call.receive()`. */
   private currentDispatchTurnId: number | null = null;
 
   private pendingCalls = new Map<string, boolean>();
@@ -189,6 +190,26 @@ export class GptLive {
     return this.currentDispatchTurnId;
   }
 
+  /** Records the CallProtocol turn ID created for the active synthetic spoken turn. */
+  onSpokenTurn(turnId: number | null): void {
+    this.spokenTurnId = turnId;
+  }
+
+  /** Closes any open synthetic spoken turn (and flushes its deferred tool calls) before a typed `say` turn begins. */
+  beforeTyped(): GptLiveStep {
+    const frames: string[] = [];
+    if (this.userActive) {
+      this.userActive = false;
+      this.userHasWords = false;
+      this.spokenTurnId = null;
+      frames.push('{"voiceActivity":{"type":"ACTIVITY_END"}}');
+      this.flushDeferredTools(frames);
+    } else if (this.deferredTools.length > 0) {
+      this.flushDeferredTools(frames);
+    }
+    return { frames, send: [] };
+  }
+
   /** Clears `answeredTurnId` after `Call` finishes processing a dispatched frame. */
   afterDispatch(): void {
     this.currentDispatchTurnId = null;
@@ -200,11 +221,12 @@ export class GptLive {
     this.userHasWords = false;
     this.lastUserAt = 0;
     this.lastUserEndMs = -1;
+    this.spokenTurnId = null;
     this.modelSpeaking = false;
     this.quietSince = null;
     this.lastModelAt = 0;
     this.responseInFlight = false;
-    this.unconfirmedClientCreate = false;
+    this.pendingClientCreate = null;
     this.inflightTurnId = null;
     this.stagedCalls = [];
     this.deferredTools = [];
@@ -306,7 +328,7 @@ export class GptLive {
         if (this.delegation === "client") {
           if (scheduling === "SILENT") continue;
           const msg = str(body, "message") ?? JSON.stringify(body);
-          if (this.lastClientDelegationId === id) this.lastClientDelegationId = null;
+          // Keep lastClientDelegationId across the "started" acknowledgement so the final task result can still use it.
           for (const part of commentaryParts(msg)) {
             out.push(JSON.stringify({ type: "session.commentary.append", delegation_id: id, content: part }));
           }
@@ -352,6 +374,7 @@ export class GptLive {
           frames.push('{"voiceActivity":{"type":"ACTIVITY_END"}}');
           this.userActive = false;
           this.userHasWords = false;
+          this.spokenTurnId = null;
           this.flushDeferredTools(frames);
         }
         if (!this.userActive) {
@@ -413,7 +436,7 @@ export class GptLive {
           this.lastClientDelegationId = id;
           const call: StagedCall = { id, name: TOOL, args: {} };
           if (this.userActive) {
-            this.deferredTools.push({ calls: [call], turnId: null, at: t });
+            this.deferredTools.push({ calls: [call], turnId: this.spokenTurnId, at: t });
           } else {
             frames.push(JSON.stringify({ toolCall: { functionCalls: [call] } }));
           }
@@ -426,9 +449,7 @@ export class GptLive {
         const et = str(ev, "type");
         if (et === "response.created" || et === "response.in_progress") {
           this.responseInFlight = true;
-          if (this.unconfirmedClientCreate) {
-            this.unconfirmedClientCreate = false;
-          } else if (et === "response.created") {
+          if (et === "response.created" && this.pendingClientCreate == null) {
             // Voice-initiated delegation (not a client-queued typed turn).
             this.inflightTurnId = null;
             this.stagedCalls = [];
@@ -450,15 +471,15 @@ export class GptLive {
           }
         } else if (et === "response.completed") {
           this.responseInFlight = false;
-          this.unconfirmedClientCreate = false;
+          this.pendingClientCreate = null;
           const turnId = this.inflightTurnId;
           this.inflightTurnId = null;
           const completedCalls = this.stagedCalls.splice(0);
           if (completedCalls.length > 0) {
             for (const c of completedCalls) this.pendingCalls.set(c.id, false);
             if (turnId == null && this.userActive) {
-              // Spoken turn is still settling: wait for ACTIVITY_END so trailing deltas join the request.
-              this.deferredTools.push({ calls: completedCalls, turnId: null, at: t });
+              // Spoken turn is still settling: bind to this spoken turn and wait for ACTIVITY_END so trailing deltas join it.
+              this.deferredTools.push({ calls: completedCalls, turnId: this.spokenTurnId, at: t });
             } else {
               this.currentDispatchTurnId = turnId;
               frames.push(JSON.stringify({ toolCall: { functionCalls: completedCalls } }));
@@ -467,7 +488,7 @@ export class GptLive {
           send.push(...this.flushResponses());
         } else if (et === "response.failed" || et === "response.incomplete") {
           this.responseInFlight = false;
-          this.unconfirmedClientCreate = false;
+          this.pendingClientCreate = null;
           this.inflightTurnId = null;
           // Discard staged calls from failed/incomplete responses before they ever reach Call.
           this.stagedCalls = [];
@@ -486,8 +507,8 @@ export class GptLive {
           /active response in progress/i.test(message);
         if (recoverableConflict && this.delegation === "responses") {
           warnings.push(`GPT-Live active response conflict: ${message}; retrying after current response`);
-          const retryTurnId = this.unconfirmedClientCreate ? this.inflightTurnId : null;
-          this.unconfirmedClientCreate = false;
+          const retryTurnId = this.pendingClientCreate?.turnId ?? null;
+          this.pendingClientCreate = null;
           this.inflightTurnId = null;
           this.responseInFlight = true;
           this.outboundQueue.unshift({ item: null, create: true, turnId: retryTurnId });
@@ -511,6 +532,7 @@ export class GptLive {
     if (this.userActive && (t - this.lastUserAt >= USER_END_QUIET || deferredExpired)) {
       this.userActive = false;
       this.userHasWords = false;
+      this.spokenTurnId = null;
       frames.push('{"voiceActivity":{"type":"ACTIVITY_END"}}');
       this.flushDeferredTools(frames);
     } else if (!this.userActive && this.deferredTools.length > 0) {
@@ -539,7 +561,7 @@ export class GptLive {
       const out = [JSON.stringify({ type: "response.item.create", item })];
       if (create) {
         this.responseInFlight = true;
-        this.unconfirmedClientCreate = true;
+        this.pendingClientCreate = { turnId };
         this.inflightTurnId = turnId;
         this.stagedCalls = [];
         out.push('{"type":"response.create"}');
@@ -563,7 +585,7 @@ export class GptLive {
       this.wantsReply = false;
       if (speak) {
         this.responseInFlight = true;
-        this.unconfirmedClientCreate = true;
+        this.pendingClientCreate = { turnId: null };
         this.inflightTurnId = null;
         this.stagedCalls = [];
         out.push('{"type":"response.create"}');
@@ -575,7 +597,7 @@ export class GptLive {
       if (next.item != null) out.push(JSON.stringify({ type: "response.item.create", item: next.item }));
       if (next.create) {
         this.responseInFlight = true;
-        this.unconfirmedClientCreate = true;
+        this.pendingClientCreate = { turnId: next.turnId };
         this.inflightTurnId = next.turnId;
         this.stagedCalls = [];
         out.push('{"type":"response.create"}');
