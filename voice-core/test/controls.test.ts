@@ -19,8 +19,9 @@ function sim(config: Record<string, unknown> = {}) {
 const plays = (s: Sim) => s.commands.filter((c) => c.type === "play").length;
 
 test("a stop or hang-up is the whole utterance, names and fillers aside", () => {
-  assert.equal(commandIn("Stop.", commands), "stop");
-  assert.equal(commandIn("Woodhouse, stop please", commands, ["Woodhouse"]), "stop");
+  assert.equal(commandIn("Stop.", commands), "hangUp");
+  assert.equal(commandIn("Woodhouse, stop please", commands, ["Woodhouse"]), "hangUp");
+  assert.equal(commandIn("Stop it.", commands), "stop");
   assert.equal(commandIn("Okay, that's enough!", commands), "stop");
   assert.equal(commandIn("Goodbye Woodhouse", commands, ["Woodhouse"]), "hangUp");
   assert.equal(commandIn("Hang up.", commands), "hangUp");
@@ -35,7 +36,7 @@ test("saying stop cuts the reply and drops the model's answer to it", () => {
   assert.equal(plays(s), 1);
   s.activity("ACTIVITY_START");
   s.interrupted();
-  s.heard("Stop.");
+  s.heard("Stop it.");
   assert.ok(s.commands.some((c) => c.type === "voiceCommand" && c.command === "stop"));
   assert.ok(s.commands.filter((c) => c.type === "flush").length >= 1);
   s.activity("ACTIVITY_END");
@@ -192,7 +193,7 @@ test("a result the user stopped isn't said again later", () => {
   s.audio(48_000);
   s.activity("ACTIVITY_START");
   s.interrupted();
-  s.heard("Stop.");
+  s.heard("Stop it.");
   s.activity("ACTIVITY_END");
   s.turnComplete();
   s.advance(10);

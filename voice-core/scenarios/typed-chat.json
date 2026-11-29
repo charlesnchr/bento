@@ -43,7 +43,6 @@
   "earcons": true,
   "voiceCommands": {
    "stop": [
-    "stop",
     "stop it",
     "stab it",
     "stabit",
@@ -59,6 +58,7 @@
     "pause"
    ],
    "hangUp": [
+    "stop",
     "hang up",
     "end call",
     "end the call",

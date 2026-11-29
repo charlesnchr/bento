@@ -36,8 +36,8 @@ export function defaults(): CallConfig {
     earcons: true,
     voiceCommands: {
       // "stab it" and "stabit" are how Gemini Live has transcribed "stop it".
-      stop: ["stop", "stop it", "stab it", "stabit", "stop talking", "stop there", "quiet", "be quiet", "hush", "shush", "shut up", "enough", "that's enough", "pause"],
-      hangUp: ["hang up", "end call", "end the call", "stop the call", "goodbye", "bye", "bye bye", "that's all", "that's all for now"],
+      stop: ["stop it", "stab it", "stabit", "stop talking", "stop there", "quiet", "be quiet", "hush", "shush", "shut up", "enough", "that's enough", "pause"],
+      hangUp: ["stop", "hang up", "end call", "end the call", "stop the call", "goodbye", "bye", "bye bye", "that's all", "that's all for now"],
       cancelAll: ["stop everything", "cancel everything", "cancel all tasks", "cancel all the tasks", "stop all tasks", "stop all the tasks", "abort everything"],
     },
     codingAgent: null,

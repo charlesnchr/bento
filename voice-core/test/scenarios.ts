@@ -135,7 +135,7 @@ export const scenarios: Record<string, () => Sim> = {
     s.audio(24_000);
     s.activity("ACTIVITY_START");
     s.interrupted();
-    s.heard("Woodhouse, stop.");
+    s.heard("Woodhouse, stop it.");
     s.activity("ACTIVITY_END");
     s.audio(9_600);
     s.turnComplete();
