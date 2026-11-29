@@ -277,6 +277,30 @@ describe("GPT-Live adapter in Call", () => {
     assert.equal(s.hermes()[0].request, "Check my calendar");
   });
 
+  test("rejected oversized typed input does not truncate an open spoken request", () => {
+    const s = gptSim({ handOff: "tone" });
+    s.advance(0.1);
+
+    s.gemini({ type: "session.input_transcript.delta", delta: "Check my calendar ", start_ms: 100, end_ms: 400 });
+    s.advance(0.1);
+    s.gemini({ type: "response.event", event: { type: "response.created" } });
+    s.gemini({
+      type: "response.event",
+      event: { type: "response.output_item.done", item: { type: "function_call", status: "completed", call_id: "c_trunc", name: "ask_hermes", arguments: '{"label":"Calendar"}' } },
+    });
+    s.gemini({ type: "response.event", event: { type: "response.completed" } });
+
+    // Oversized (>4000 char) typed message is rejected before touching the open spoken turn.
+    s.advance(0.3);
+    s.push({ type: "say", text: "x".repeat(4001) });
+    s.advance(0.3);
+    s.gemini({ type: "session.input_transcript.delta", delta: "for next Friday.", start_ms: 700, end_ms: 1000 });
+    s.advance(1.3);
+
+    assert.equal(s.hermes().length, 1);
+    assert.equal(s.hermes()[0].request, "Check my calendar for next Friday.");
+  });
+
   test("handles ask_hermes (silent), list_tasks, and async result delivery", () => {
     const s = gptSim({ handOff: "tone", codingAgent: { projects: ["Bento"] } });
     s.advance(0.1);

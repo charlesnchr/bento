@@ -2128,6 +2128,10 @@ export class Call {
     // A message written in a chat keeps its lines (a list, pasted code); one typed to a voice call is a turn as if said.
     const text = this.textLine ? String(raw ?? "").trim() : collapse(String(raw ?? ""));
     if (!this.active || text.length === 0) return;
+    if (text.length > (this.textLine ? TYPED_MAX : 4000)) {
+      if (this.textLine) this.emit({ type: "error", message: `That message is too long (${text.length} characters; the most is ${TYPED_MAX}). Nothing was sent.` });
+      return;
+    }
     if (this.gptLive && !this.gptLive.supportsTypedInput) {
       this.emit({ type: "error", message: "Typed messages are not supported with GPT-Live client delegation." });
       return;
@@ -2142,10 +2146,6 @@ export class Call {
       } finally {
         this.gptLive.afterDispatch();
       }
-    }
-    if (text.length > (this.textLine ? TYPED_MAX : 4000)) {
-      if (this.textLine) this.emit({ type: "error", message: `That message is too long (${text.length} characters; the most is ${TYPED_MAX}). Nothing was sent.` });
-      return;
     }
     const t = this.t;
     this.hush = null;
