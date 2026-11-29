@@ -38,6 +38,7 @@
 import { RESULT_ARRIVED, TASK_STARTED } from "./earcons.ts";
 import { base64Size, codePoints, decodeBase64, encodeBase64, gain, level, looksBase64, silent64 } from "./bytes.ts";
 import { Captions } from "./captions.ts";
+import { GptLive } from "./gptLive.ts";
 import { collapse, lastOrNull, take } from "./kt.ts";
 import { asksToCancel, commandIn } from "./commands.ts";
 import {
@@ -694,6 +695,8 @@ export class Call {
   private readonly captions: Captions | null;
   /** A typed chat (CallConfig.medium "text"): the text model in the Live socket's place. */
   private readonly textLine: TextLine | null;
+  /** Azure GPT-Live adapter (`api: "gpt-live"`): translates between Call's Gemini-shaped frames and GPT-Live. */
+  private readonly gptLive: GptLive | null;
 
   constructor(config: CallConfig) {
     this.c = config;
@@ -719,6 +722,7 @@ export class Call {
       refersBack: config.supervise,
     };
     if (typed) this.setup.typed = true;
+    this.gptLive = !typed && config.api === "gpt-live" ? new GptLive(config.platform, config.gptLive, config.instruction != null) : null;
     this.textLine = !typed ? null : new TextLine(config.text, {
       emit: (c) => this.emit(c),
       receive: (frame) => { if (this.active) this.receive(frame); },
@@ -872,24 +876,42 @@ export class Call {
     }
   }
 
+  private get modelName(): string {
+    return this.gptLive ? "GPT-Live" : "Gemini";
+  }
+
   private openSocket(): Sock {
     const sock = new Sock(this.nextSid++);
     // A typed chat's line stands where the socket would: nothing for the host to open.
     if (this.textLine) { sock.open = true; return sock; }
-    this.emit({ type: "ws.connect", sid: sock.sid, model: this.setup.model });
+    this.emit(this.gptLive
+      ? { type: "ws.connect", sid: sock.sid, model: this.setup.model, api: "gpt-live" }
+      : { type: "ws.connect", sid: sock.sid, model: this.setup.model });
     return sock;
   }
 
   private closeSocket(sock: Sock | null): void {
     if (sock == null || sock.closed) return;
+    const wasOpen = sock.open;
     sock.closed = true;
     if (this.textLine) { this.textLine.stop(); return; }
+    if (this.gptLive && wasOpen) this.emit({ type: "ws.send", sid: sock.sid, data: this.gptLive.closeFrame() });
     this.emit({ type: "ws.close", sid: sock.sid });
+  }
+
+  private sendRawOn(sock: Sock, wire: string): void {
+    if (sock.closed) return;
+    if (!sock.open) { sock.queued.push(wire); return; }
+    this.emit({ type: "ws.send", sid: sock.sid, data: wire });
   }
 
   private sendOn(sock: Sock, frame: string, recap = false, turnId: number | null = null): void {
     if (sock.closed) return;
     if (this.textLine) { this.textLine.send(frame, recap, turnId); return; }
+    if (this.gptLive) {
+      for (const wire of this.gptLive.translateOutgoing(frame, recap, turnId)) this.sendRawOn(sock, wire);
+      return;
+    }
     if (!sock.open) { sock.queued.push(frame); return; }
     this.emit({ type: "ws.send", sid: sock.sid, data: frame });
   }
@@ -907,7 +929,12 @@ export class Call {
     sock.open = true;
     // The setup goes first; anything sent while it connected follows.
     const queued = sock.queued.splice(0);
-    this.emit({ type: "ws.send", sid, data: setupFrame(this.setup, this.setupResume) });
+    if (this.gptLive) {
+      this.gptLive.resetSession();
+      this.emit({ type: "ws.send", sid, data: this.gptLive.setupFrame(this.setup, this.setupResume) });
+    } else {
+      this.emit({ type: "ws.send", sid, data: setupFrame(this.setup, this.setupResume) });
+    }
     for (const frame of queued) this.emit({ type: "ws.send", sid, data: frame });
   }
 
@@ -923,6 +950,20 @@ export class Call {
     if (!this.active || !this.socket || this.socket.sid !== sid) return;
     // A frame still buffered on a connection left for standby is the old session's.
     if (this.standby && !this.waking) return;
+    if (this.gptLive) {
+      const step = this.gptLive.onMessage(data, this.t);
+      if (step.warnings) for (const w of step.warnings) this.log("warn", w);
+      for (const wire of step.send) this.sendRawOn(this.socket, wire);
+      try {
+        for (const frame of step.frames) {
+          if (!this.active) break;
+          this.receive(frame);
+        }
+      } finally {
+        this.gptLive.afterDispatch();
+      }
+      return;
+    }
     this.receive(data);
   }
 
@@ -949,13 +990,26 @@ export class Call {
     if (!this.active || this.rotating || wasClosed) return;
     if (e.reason) this.log("warn", `the model's socket closed (${e.code ?? e.httpStatus}): ${e.reason}`);
     if (!this.waking && !this.standby && this.dropped(e)) return;
-    if (this.waking) this.stop(RECONNECT_FAILED);
-    else if (!this.standby) this.stop(endingMessage(e, this.goingAway));
+    if (this.waking) this.stop(this.gptLive ? "GPT-Live voice couldn't reconnect after standby. The call ended." : RECONNECT_FAILED);
+    else if (!this.standby) this.stop(endingMessage(e, this.goingAway, this.modelName));
   }
 
   private tick(): void {
     // Timers run in drain(); a rotation that never set up runs out here.
     if (this.rotation && this.t >= this.rotation.deadline - EPSILON) this.rotated(false);
+    if (this.gptLive && this.active && this.listening && !this.standby && !this.waking) {
+      const step = this.gptLive.tick(this.t);
+      if (step.warnings) for (const w of step.warnings) this.log("warn", w);
+      if (this.socket) for (const wire of step.send) this.sendRawOn(this.socket, wire);
+      try {
+        for (const frame of step.frames) {
+          if (!this.active) break;
+          this.receive(frame);
+        }
+      } finally {
+        this.gptLive.afterDispatch();
+      }
+    }
     if (this.c.mic.whileSpeaking === "wake") this.updateWakeword();
     // A confirmation the model never gave: results stop waiting for it, and the next one names its hand-offs.
     if (this.confirming && this.t - this.confirming.at >= this.c.limits.settleMax && !this.geminiSpeaking && this.t >= this.speechUntil) this.confirmed(false);
@@ -1028,7 +1082,7 @@ export class Call {
     this.log("info", "listening again");
     if (this.standby) { this.voiceWoke = true; this.comeBack(); }
     else {
-      for (const pcm of this.held) this.hear(audioFrame(pcm), pcm.length);
+      for (const pcm of this.held) this.hearPcm(pcm);
       this.held = [];
       this.heldBytes = 0;
       this.settled();
@@ -1095,8 +1149,8 @@ export class Call {
     if (this.unheard.some((u) => u.awaiting) && this.unspokenSince != null && t - this.unspokenSince >= this.c.limits.deliverMax && this.lineQuiet(t)) {
       this.silentAbout();
     }
-    if (!this.listening && t - this.started >= this.c.limits.connect) { this.stop("Gemini didn't answer. The call timed out."); return; }
-    if (this.waking && t - this.wakeStarted >= this.c.limits.connect) { this.stop(RECONNECT_FAILED); return; }
+    if (!this.listening && t - this.started >= this.c.limits.connect) { this.stop(`${this.modelName} didn't answer. The call timed out.`); return; }
+    if (this.waking && t - this.wakeStarted >= this.c.limits.connect) { this.stop(this.gptLive ? "GPT-Live voice couldn't reconnect after standby. The call ended." : RECONNECT_FAILED); return; }
     if (this.idleWhileHermesWorks(t)) { this.standBy(); return; }
     if (this.nothingLeft(t)) {
       this.log("info", `nothing said for ${Math.trunc(this.c.hangUpAfter)}s and nothing running: hanging up`);
@@ -1519,7 +1573,7 @@ export class Call {
     this.speechUntil = this.announcing?.until ?? 0;
     this.newSession();
     // Back for a result while dormant, not for the user: the model still hears nothing of the room.
-    if (!this.dormant) for (const pcm of this.held) this.hear(audioFrame(pcm), pcm.length);
+    if (!this.dormant) for (const pcm of this.held) this.hearPcm(pcm);
     for (const item of this.typedLater.splice(0)) this.send(item.frame, false, false, item.turnId);
     const away = this.saidAway.splice(0).map((a) => a.line);
     if (away.length > 0) {
@@ -1683,7 +1737,7 @@ export class Call {
     if (event.goAway !== undefined) { this.goingAway = true; this.rotate(); }
     const error = obj(event.error);
     if (error) {
-      this.stop("Gemini voice failed: " + (str(error, "message") ?? "unknown error") + ". No task was retried.");
+      this.stop(`${this.modelName} voice failed: ` + (str(error, "message") ?? "unknown error") + ". No task was retried.");
       return;
     }
     if (event.setupComplete !== undefined) {
@@ -1794,6 +1848,7 @@ export class Call {
     this.cancelledAll = false;
     if (this.hush?.afterEnd) this.hush = null;
     const turnId = this.protocol.activityStarted(at);
+    this.gptLive?.onSpokenTurn(turnId);
     this.lastSpeech = at;
     this.userTalking = true;
     this.talkingSince = at;
@@ -1863,7 +1918,7 @@ export class Call {
 
   /** A transcript fragment for the screen and the recap: adjacent fragments of one speaker join. */
   private heardWords(role: "user" | "assistant", text: string): void {
-    const speaker = role === "assistant" ? "Gemini" : undefined;
+    const speaker = role === "assistant" ? this.modelName : undefined;
     const last = lastOrNull(this.chat);
     if (!this.boundary && last != null && last.role === role && last.speaker === speaker) last.text += text;
     else { this.chat.push(speaker ? { role, speaker, text } : { role, text }); this.line++; }
@@ -1884,7 +1939,7 @@ export class Call {
       this.log("info", `the call starts with ${Math.trunc(before.length / 32)} ms said before it connected`);
       for (let at = 0; at < before.length; at += OPENING_CHUNK) {
         const chunk = before.subarray(at, Math.min(before.length, at + OPENING_CHUNK));
-        this.hear(audioFrame(chunk), chunk.length);
+        this.hearPcm(chunk);
       }
     }
     if (!this.textLine) this.emit({ type: "mic.start" });
@@ -1908,7 +1963,32 @@ export class Call {
       while (this.heldBytes > this.c.limits.wakePreRoll * 32_000 && this.held.length > 1) this.heldBytes -= this.held.shift()!.length;
       return;
     }
+    if (this.gptLive) {
+      this.hearPcm(this.pcmForModel(pcm64));
+      return;
+    }
     this.hear(this.forModel(pcm64), base64Size(pcm64));
+  }
+
+  /** Microphone PCM16 at 16 kHz for the model (upsampled to 24 kHz for GPT-Live) and for the captioner. */
+  private hearPcm(pcm: Uint8Array): void {
+    if (this.gptLive) {
+      if (this.active && !this.standby && this.socket && !this.socket.closed) {
+        for (const wire of this.gptLive.audioFrames(pcm)) this.sendRawOn(this.socket, wire);
+      }
+      if (this.active && this.captions) this.captions.feed(audioFrame(pcm), pcm.length, this.t);
+      return;
+    }
+    this.hear(audioFrame(pcm), pcm.length);
+  }
+
+  /** What the model hears of a frame as 16 kHz PCM bytes (used by GPT-Live before 16->24 kHz upsampling). */
+  private pcmForModel(pcm64: string): Uint8Array {
+    const policy = this.c.mic;
+    if (policy.whileSpeaking === "wake") this.updateWakeword();
+    if (policy.whileSpeaking !== "send" && this.replyAudible()) return new Uint8Array(base64Size(pcm64));
+    const pcm = decodeBase64(pcm64)!;
+    return policy.gainDb !== 0 ? gain(pcm, policy.gainDb) : pcm;
   }
 
   /** Microphone audio for the model ([bytes] of it, as a frame), and for the captioner: it hears what the model hears. */
@@ -2052,6 +2132,21 @@ export class Call {
       if (this.textLine) this.emit({ type: "error", message: `That message is too long (${text.length} characters; the most is ${TYPED_MAX}). Nothing was sent.` });
       return;
     }
+    if (this.gptLive && !this.gptLive.supportsTypedInput) {
+      this.emit({ type: "error", message: "Typed messages are not supported with GPT-Live client delegation." });
+      return;
+    }
+    if (this.gptLive) {
+      const pre = this.gptLive.beforeTyped();
+      try {
+        for (const frame of pre.frames) {
+          if (!this.active) return;
+          this.receive(frame);
+        }
+      } finally {
+        this.gptLive.afterDispatch();
+      }
+    }
     const t = this.t;
     this.hush = null;
     this.boundary = true;
@@ -2168,8 +2263,8 @@ export class Call {
     const name = str(call, "name");
     const id = str(call, "id");
     const delegators = this.c.codingAgent ? [TOOL, CODE_TOOL] : [TOOL];
-    // A typed chat's model answers the exact turn it was sent: messages queued while it wrote never shift it.
-    const exactTurn = this.textLine ? (this.textLine.answeredTurn?.turnId ?? null) : null;
+    // A typed chat's model (and GPT-Live queued typed turns) answers the exact turn it was sent: messages queued while it wrote never shift it.
+    const exactTurn = this.textLine ? (this.textLine.answeredTurn?.turnId ?? null) : (this.gptLive?.answeredTurnId ?? null);
     const d = this.protocol.delegation(name, id, this.textLine ? this.textLine.asOf : this.t, delegators, exactTurn);
     if (d == null) {
       if (id && id.length < 200 && name != null && !delegators.includes(name) && name.length < 200) {
@@ -2637,9 +2732,9 @@ export class Call {
     return true;
   }
 
-  /** A call can't take a second response (Vertex, and a typed chat's model): its "started" answer is its last. */
+  /** A call can't take a second response (Vertex, GPT-Live, and a typed chat's model): its "started" answer is its last. */
   private get later(): boolean {
-    return this.c.api === "vertex" || this.textLine != null;
+    return this.c.api === "vertex" || this.c.api === "gpt-live" || this.textLine != null;
   }
 
   /** Where a task's result will come from, as its "started" answer says. */
@@ -2725,11 +2820,12 @@ export class Call {
     this.defer(() => {
       if (!this.jobs.has(key)) return;
       const surface = { platform: this.c.platform, device: this.c.device };
+      const frontEnd = this.gptLive ? "Azure GPT-Live" : "Gemini Live";
       const call: Command = {
         type: "tool.call", run: key, kind: "hermes", agent: task.agent,
         message: this.textLine
           ? (task.agent === "t3" ? typedCodingMessage(request, this.c.today, surface) : typedMessage(request, this.c.today, surface))
-          : (task.agent === "t3" ? codingMessage(request, this.c.today, surface) : voiceMessage(request, this.c.today, surface)),
+          : (task.agent === "t3" ? codingMessage(request, this.c.today, surface, frontEnd) : voiceMessage(request, this.c.today, surface, frontEnd)),
         request: request.task, taskId: task.id, label: task.label, followUp: request.followUp,
       };
       if (task.project != null) call.project = task.project;
@@ -4351,7 +4447,7 @@ export class Call {
     const to = this.socket;
     if (!to) return;
     if (to.closed) {
-      if (!this.rotating) { this.stop("Lost the connection to Gemini. Completed actions were not undone."); return; }
+      if (!this.rotating) { this.stop(`Lost the connection to ${this.modelName}. Completed actions were not undone.`); return; }
       if (resend) this.resend.push(frame);
       return;
     }
@@ -4423,13 +4519,13 @@ function audioFrameOf(pcm64: string): string {
 }
 
 /** What the user hears when the socket ends without an error event. */
-function endingMessage(e: { code?: number; reason?: string; httpStatus?: number }, goingAway: boolean): string {
-  if (goingAway) return "Gemini ended the call at its time limit. Start again to continue.";
+function endingMessage(e: { code?: number; reason?: string; httpStatus?: number }, goingAway: boolean, provider = "Gemini"): string {
+  if (goingAway) return `${provider} ended the call at its time limit. Start again to continue.`;
   const keyRejected = e.httpStatus === 401 || e.httpStatus === 403 || (e.code === 1007 && (e.reason ?? "").toLowerCase().includes("api key"));
-  if (keyRejected) return "Gemini rejected the API key. Check it in Settings → Dictation.";
+  if (keyRejected) return provider === "Gemini" ? "Gemini rejected the API key. Check it in Settings → Dictation." : `${provider} rejected the API key.`;
   const detail = [e.httpStatus != null ? `HTTP ${e.httpStatus}` : null, e.code != null && e.code !== 1000 ? `close ${e.code}` : null].filter((d) => d != null);
-  if (detail.length === 0) return "Gemini voice disconnected. No task was retried.";
-  return `Gemini voice failed (${detail.join(", ")}). No task was retried.`;
+  if (detail.length === 0) return `${provider} voice disconnected. No task was retried.`;
+  return `${provider} voice failed (${detail.join(", ")}). No task was retried.`;
 }
 
 /**

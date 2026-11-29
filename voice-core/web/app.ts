@@ -37,7 +37,22 @@ interface Core {
 }
 type Command = Record<string, any> & { type: string };
 interface WakeModelInfo { id: string; label: string }
-interface ServerConfig { route: string; model: string; captionsModel?: string; textModel?: string; version: string; hermes: boolean; t3: string[] | null; wakeModels?: WakeModelInfo[] }
+interface GptLiveInfo { model: string; backendModel: string }
+interface ServerConfig { route: string; model: string; captionsModel?: string; textModel?: string; gptLive?: GptLiveInfo | null; version: string; hermes: boolean; t3: string[] | null; wakeModels?: WakeModelInfo[] }
+
+const GEMINI_VOICES = ["Charon", "Puck", "Kore", "Fenrir", "Aoede", "Orus", "Leda", "Zephyr", "Iapetus", "Algenib"];
+const GPT_LIVE_VOICES = ["cedar", "marin", "alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse"];
+const SWITCH_VOICE_TOOL = {
+  name: "switch_voice_model",
+  description: "Switches the active voice model between Gemini Live and Azure GPT-Live for this conversation. Use when the user asks to switch to GPT-Live or Gemini Live.",
+  parameters: {
+    type: "OBJECT",
+    properties: {
+      provider: { type: "STRING", enum: ["gemini", "gpt-live"], description: "Target voice model: gemini (Gemini Live) or gpt-live (Azure GPT-Live)." },
+    },
+    required: ["provider"],
+  },
+};
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const now = () => performance.now() / 1000;
@@ -138,6 +153,11 @@ const OPENING_MAX_BYTES = 10 * 32_000;
 let wakeLastTel: WakeTelemetry | null = null;
 /** What the session on screen is: a voice call, or a typed chat (the core's medium "text"). */
 let medium: "voice" | "text" = "voice";
+/** The active voice call's API (`"gemini"`, `"vertex"`, or `"gpt-live"`). */
+let activeApi: "gemini" | "vertex" | "gpt-live" = "gemini";
+/** Pending voice-triggered switch to another voice provider once the brief acknowledgement finishes. */
+let pendingSwitchTimer = 0;
+let pendingSwitchTarget: "gemini" | "gpt-live" | null = null;
 /** A chat's model is writing its answer. */
 let thinking = false;
 /** A chat's requests to the text model that are under way. */
@@ -328,9 +348,9 @@ function log(kind: string, text: string, cls = "") {
   if (stick) pane.scrollTop = pane.scrollHeight;
 }
 
-/** A frame from or to Gemini, with audio cut out, short enough to read. */
+/** A frame from or to the voice model, with audio cut out, short enough to read. */
 function brief(data: string): string {
-  return data.replace(/"data":"[A-Za-z0-9+/=]{40,}"/g, (m) => `"data":"…${Math.round(((m.length - 9) * 3) / 4)} bytes"`).slice(0, 600);
+  return data.replace(/"(data|audio|delta)":"[A-Za-z0-9+/=]{40,}"/g, (m, k) => `"${k}":"…${Math.round(((m.length - k.length - 5) * 3) / 4)} bytes"`).slice(0, 600);
 }
 
 function escapeHtml(text: string): string {
@@ -378,6 +398,10 @@ function scrollDown(force = false) {
 /** The core's number for the line the last row shows, until another row follows it. */
 let openLine: number | null = null;
 
+function assistantSpeaker(): string {
+  return medium === "voice" && activeApi === "gpt-live" ? "GPT-Live" : "Gemini";
+}
+
 /** Words go on the row the core says they belong to: it starts a new line for each turn, however long the gap. */
 function transcript(role: "user" | "assistant", text: string, line: number) {
   $("empty").hidden = true;
@@ -388,7 +412,7 @@ function transcript(role: "user" | "assistant", text: string, line: number) {
     const row = document.createElement("div");
     row.className = `line ${role}`;
     row.dataset.role = role;
-    row.innerHTML = `<span class="who">${role === "user" ? "You" : "Gemini"}</span><span class="text"></span>`;
+    row.innerHTML = `<span class="who">${role === "user" ? "You" : assistantSpeaker()}</span><span class="text"></span>`;
     row.querySelector(".text")!.textContent = text.trimStart();
     pane.append(row);
     openLine = line;
@@ -933,10 +957,11 @@ function run(commands: Command[], eventTime = now(), eventType?: string) {
   wakeGate.observeCommands(commands, eventTime, eventType);
   for (const c of commands) {
     switch (c.type) {
-      case "ws.connect": connect(c.sid, c.purpose === "captions"); break;
+      case "ws.connect": connect(c.sid, c.purpose === "captions", c.api); break;
       case "ws.send": {
         sockets.get(c.sid)?.send(c.data);
-        if (!c.data.startsWith('{"realtimeInput":{"audio"')) log("out", `ws ${c.sid} → ${brief(c.data)}`, "out");
+        const isAudio = c.data.startsWith('{"realtimeInput":{"audio"') || c.data.startsWith('{"type":"session.input_audio.append"');
+        if (!isAudio) log("out", `ws ${c.sid} → ${brief(c.data)}`, "out");
         else if (!captionSockets.has(c.sid)) counts.sent++;
         break;
       }
@@ -1012,7 +1037,7 @@ function run(commands: Command[], eventTime = now(), eventType?: string) {
       case "caption": caption(c.text); break;
       case "transcript":
         transcript(c.role, c.text, c.line);
-        remember(c.role, c.text, c.role === "assistant" ? "Gemini" : undefined, lastLine === c.line);
+        remember(c.role, c.text, c.role === "assistant" ? assistantSpeaker() : undefined, lastLine === c.line);
         lastLine = c.line;
         break;
       case "task": {
@@ -1081,11 +1106,13 @@ function onMic(samples: Int16Array, level: number) {
   }
 }
 
-function connect(sid: number, captions: boolean) {
-  const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/live${captions ? "?for=captions" : ""}`);
+function connect(sid: number, captions: boolean, api?: string) {
+  const query = captions ? "?for=captions" : api === "gpt-live" ? "?api=gpt-live" : "";
+  const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/live${query}`);
   sockets.set(sid, ws);
   if (captions) captionSockets.add(sid);
-  log("out", `ws ${sid} connect (${server.route}${captions ? ", captions" : ""})`, "out");
+  const label = api === "gpt-live" ? "azure gpt-live" : server.route;
+  log("out", `ws ${sid} connect (${label}${captions ? ", captions" : ""})`, "out");
   ws.onopen = () => push({ type: "ws.open", sid });
   ws.onmessage = (m) => push({ type: "ws.message", sid, data: typeof m.data === "string" ? m.data : "" });
   ws.onclose = (e) => {
@@ -1154,6 +1181,30 @@ async function steerRun(c: Command) {
 async function tool(c: Command) {
   if (c.kind === "host") {
     log("out", `host tool ${c.name} ${JSON.stringify(c.args)}`, "out");
+    if (c.name === "switch_voice_model") {
+      const target = c.args?.provider === "gpt-live" ? "gpt-live" : "gemini";
+      const label = target === "gpt-live" ? "Azure GPT-Live" : "Gemini Live";
+      const current = activeApi === "gpt-live" ? "gpt-live" : "gemini";
+      if (target === "gpt-live" && !server.gptLive) {
+        push({ type: "tool.result", run: c.run, text: "Azure GPT-Live is not configured on this server." });
+        return;
+      }
+      if (developerOverrides().hasApi) {
+        push({ type: "tool.result", run: c.run, text: "Cannot switch voice models because Developer config JSON explicitly sets \"api\"." });
+        return;
+      }
+      if (target === current) {
+        push({ type: "tool.result", run: c.run, text: `Already using ${label}.` });
+        return;
+      }
+      if (hasActiveTasks()) {
+        push({ type: "tool.result", run: c.run, text: "Cannot switch voice models while tasks are active or waiting. Wait for them to finish or cancel them first." });
+        return;
+      }
+      push({ type: "tool.result", run: c.run, text: `Switching to ${label} now. Say a short handover like "Switching to ${label}".` });
+      scheduleProviderSwitch(target);
+      return;
+    }
     const answer = c.name === "tv_volume" ? `The TV is at ${(fakeTvLevel = Number(c.args?.level ?? fakeTvLevel))}.`
       : c.name === "tv_pause" ? (c.args?.pause === false ? "Playing." : "Paused.") : "Done.";
     setTimeout(() => push({ type: "tool.result", run: c.run, text: answer }), 300);
@@ -1231,39 +1282,129 @@ function developerOverrides() {
   try {
     const given = JSON.parse($<HTMLTextAreaElement>("config").value);
     if (!given || typeof given !== "object") {
-      return { nonWebPlatform: null as string | null, hasAttention: false, hasHangUp: false, hasStandby: false, hasMicWhileSpeaking: false };
+      return { nonWebPlatform: null as string | null, hasApi: false, hasAttention: false, hasHangUp: false, hasStandby: false, hasMicWhileSpeaking: false };
     }
     const nonWebPlatform = typeof given.platform === "string" && given.platform !== "web" ? given.platform : null;
     const mic = given.mic && typeof given.mic === "object" ? given.mic : null;
     return {
       nonWebPlatform,
+      hasApi: given.api !== undefined,
       hasAttention: given.attention !== undefined,
       hasHangUp: given.hangUpAfter !== undefined,
       hasStandby: given.standbyAfter !== undefined,
       hasMicWhileSpeaking: mic != null && mic.whileSpeaking !== undefined,
     };
   } catch {
-    return { nonWebPlatform: null as string | null, hasAttention: false, hasHangUp: false, hasStandby: false, hasMicWhileSpeaking: false };
+    return { nonWebPlatform: null as string | null, hasApi: false, hasAttention: false, hasHangUp: false, hasStandby: false, hasMicWhileSpeaking: false };
   }
 }
 
-function readConfig(): Record<string, unknown> {
+function hasActiveTasks(): boolean {
+  return [...tasks.values()].some(isActiveTask);
+}
+
+function selectedProvider(): "gemini" | "gpt-live" {
+  const el = document.getElementById("provider") as HTMLSelectElement | null;
+  if (el?.value === "gpt-live" && server?.gptLive) return "gpt-live";
+  return "gemini";
+}
+
+function updateRouteBadge(api?: string) {
+  if (!server) return;
+  const eff = api ?? (selectedProvider() === "gpt-live" ? "gpt-live" : server.route);
+  if (eff === "gpt-live" && server.gptLive) {
+    $("route").textContent = `Azure · ${server.gptLive.model}`;
+  } else {
+    $("route").textContent = `${server.route === "vertex" ? "Vertex" : "Gemini API"} · ${server.model.split("/").pop()}`;
+  }
+}
+
+function syncVoiceOptions(provider: "gemini" | "gpt-live") {
+  const select = $<HTMLSelectElement>("voice");
+  const voices = provider === "gpt-live" ? GPT_LIVE_VOICES : GEMINI_VOICES;
+  const storageKey = provider === "gpt-live" ? "voice.gpt-live-voice" : "voice.voice";
+  const saved = localStorage.getItem(storageKey);
+  select.innerHTML = "";
+  for (const v of voices) select.add(new Option(v, v));
+  select.value = saved && voices.includes(saved) ? saved : voices[0];
+}
+
+function setProvider(provider: "gemini" | "gpt-live") {
+  const next = provider === "gpt-live" && server?.gptLive ? "gpt-live" : "gemini";
+  $<HTMLSelectElement>("provider").value = next;
+  localStorage.setItem("voice.provider", next);
+  syncVoiceOptions(next);
+  updateRouteBadge();
+}
+
+function cancelProviderSwitch() {
+  window.clearInterval(pendingSwitchTimer);
+  pendingSwitchTimer = 0;
+  pendingSwitchTarget = null;
+}
+
+function scheduleProviderSwitch(target: "gemini" | "gpt-live") {
+  cancelProviderSwitch();
+  pendingSwitchTarget = target;
+  const scheduledAt = now();
+  let heardAudio = false;
+  pendingSwitchTimer = window.setInterval(() => {
+    if (!callId || pendingSwitchTarget !== target) { cancelProviderSwitch(); return; }
+    if (audio.queued > 0.05) heardAudio = true;
+    const elapsedS = now() - scheduledAt;
+    const done = (heardAudio && audio.queued < 0.05 && elapsedS >= 0.8) || elapsedS >= 3.0;
+    if (!done) return;
+    cancelProviderSwitch();
+    if (hasActiveTasks()) {
+      toast("Kept current voice model while tasks are active");
+      return;
+    }
+    if (developerOverrides().hasApi) {
+      toast("Voice model is locked by Developer config JSON");
+      return;
+    }
+    setProvider(target);
+    note(`Switching to ${target === "gpt-live" ? "Azure GPT-Live" : "Gemini Live"}…`);
+    push({ type: "stop" });
+    void start(true).catch((err) => { toast(err.message); log("error", err.message, "err"); });
+  }, 150);
+}
+
+function readConfig(typed = false): Record<string, unknown> {
   const given = JSON.parse($<HTMLTextAreaElement>("config").value);
+  const provider = selectedProvider();
+  const useGptLive = given.api === "gpt-live" || (given.api === undefined && provider === "gpt-live");
   const config: Record<string, unknown> = {
-    model: server.model, api: server.route === "vertex" ? "vertex" : "gemini", today: new Date().toISOString().slice(0, 10),
+    model: useGptLive ? (server.gptLive?.model ?? "gpt-live-1") : server.model,
+    api: useGptLive ? "gpt-live" : (server.route === "vertex" ? "vertex" : "gemini"),
+    today: new Date().toISOString().slice(0, 10),
     ...given, trace: checked("trace"),
   };
+  if (useGptLive && config.gptLive === undefined && server.gptLive?.backendModel) {
+    config.gptLive = { backendModel: server.gptLive.backendModel };
+  }
   if (checked("ptt")) config.muted = true;
-  if (given.voice === undefined) config.voice = $<HTMLSelectElement>("voice").value;
+  if (given.voice === undefined) {
+    if (useGptLive && provider !== "gpt-live") {
+      config.voice = localStorage.getItem("voice.gpt-live-voice") || GPT_LIVE_VOICES[0];
+    } else if (!useGptLive && provider === "gpt-live") {
+      config.voice = localStorage.getItem("voice.voice") || GEMINI_VOICES[0];
+    } else {
+      config.voice = $<HTMLSelectElement>("voice").value;
+    }
+  }
   if (config.steering === undefined) config.steering = ["hermes", "t3"];
   // A web config saved before hand-offs were named in words gets that too.
   if (config.handOff === undefined && config.platform === "web") config.handOff = "named";
   // And one saved before the page followed the user's lead (supervise) gets that.
   if (config.supervise === undefined && config.platform === "web") config.supervise = true;
   if (checked("coding") && (server.t3 || checked("fakehermes")) && config.codingAgent === undefined) config.codingAgent = { projects: server.t3 ?? [] };
-  if (checked("captions") && server.captionsModel && config.captions === undefined) config.captions = { model: server.captionsModel };
+  if (!useGptLive && checked("captions") && server.captionsModel && config.captions === undefined) config.captions = { model: server.captionsModel };
   // Apply each Settings signaling field independently for web configs unless set in Developer JSON / preset.
   const nonWeb = typeof given.platform === "string" && given.platform !== "web";
+  if (!typed && !nonWeb && server.gptLive && given.hostTools === undefined && given.api === undefined) {
+    config.hostTools = [SWITCH_VOICE_TOOL];
+  }
   if (!nonWeb) {
     const signaling = $<HTMLSelectElement>("signaling").value;
     if (given.attention === undefined && (signaling === "window" || signaling === "echo")) {
@@ -1299,7 +1440,7 @@ async function start(carryOn = false, typed = false): Promise<boolean> {
     if (callId) return false;
     let given: Record<string, unknown>;
     try {
-      given = readConfig();
+      given = readConfig(typed);
     } catch (err) {
       toast(`The developer settings aren't valid JSON: ${(err as Error).message}`);
       return false;
@@ -1329,6 +1470,8 @@ async function start(carryOn = false, typed = false): Promise<boolean> {
       if (wakeArmed) audio.stopMic();
     }
     medium = typed ? "text" : "voice";
+    activeApi = given.api === "gpt-live" ? "gpt-live" : given.api === "vertex" ? "vertex" : "gemini";
+    if (!typed) updateRouteBadge(activeApi);
     thinking = false;
     $("version").textContent = core.version;
     $("log").innerHTML = "";
@@ -1406,10 +1549,12 @@ async function callButton() {
 }
 
 function hangUp() {
+  cancelProviderSwitch();
   if (callId) push({ type: "stop", message: "You hung up." });
 }
 
 function end() {
+  cancelProviderSwitch();
   window.clearInterval(ticker);
   window.clearInterval(traceTimer);
   stopWords.stop();
@@ -1846,9 +1991,19 @@ function settingsFromStorage() {
       syncWakeUi();
     }
   });
-  const voice = localStorage.getItem("voice.voice");
-  if (voice) $<HTMLSelectElement>("voice").value = voice;
-  $("voice").addEventListener("change", () => localStorage.setItem("voice.voice", $<HTMLSelectElement>("voice").value));
+  const savedProvider = localStorage.getItem("voice.provider");
+  const initialProvider = savedProvider === "gpt-live" && server.gptLive ? "gpt-live" : "gemini";
+  $<HTMLSelectElement>("provider").value = initialProvider;
+  syncVoiceOptions(initialProvider);
+  updateRouteBadge();
+  $("provider").addEventListener("change", () => {
+    const p = $<HTMLSelectElement>("provider").value === "gpt-live" ? "gpt-live" : "gemini";
+    setProvider(p);
+  });
+  $("voice").addEventListener("change", () => {
+    const key = selectedProvider() === "gpt-live" ? "voice.gpt-live-voice" : "voice.voice";
+    localStorage.setItem(key, $<HTMLSelectElement>("voice").value);
+  });
   const mode = localStorage.getItem("voice.mode");
   if (mode) $<HTMLSelectElement>("mode").value = mode;
   $("mode").addEventListener("change", () => {
@@ -2032,7 +2187,12 @@ async function main() {
   applyTheme(localStorage.getItem("voice.theme") ?? "system");
   applyDensity(localStorage.getItem("voice.density"));
   server = await (await fetch("/config")).json();
-  $("route").textContent = `${server.route === "vertex" ? "Vertex" : "Gemini API"} · ${server.model.split("/").pop()}`;
+  if (!server.gptLive) {
+    const opt = $<HTMLSelectElement>("provider").querySelector<HTMLOptionElement>('option[value="gpt-live"]');
+    if (opt) opt.disabled = true;
+    $("provider-help").textContent = "Azure GPT-Live is not configured on this server.";
+  }
+  updateRouteBadge();
   $("version").textContent = server.version;
   $("build").textContent = `core ${server.version}`;
   settingsFromStorage();

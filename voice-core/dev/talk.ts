@@ -27,6 +27,7 @@ const option = (name: string, fallback: string) => {
 };
 const SERVER = option("server", "http://127.0.0.1:8770");
 const PRESET = option("preset", "web");
+const API_FLAG = option("api", "");
 const QUIET = Number(option("quiet", "4"));
 /** Tasks still running: the call waits for them before it hangs up. */
 const running = new Set<string>();
@@ -38,7 +39,7 @@ const DELAYS = option("delay", "2").split(",").map(Number);
 const REPLY = option("reply", "") ? readFileSync(option("reply", ""), "utf8").trim() : null;
 const EXTRA = JSON.parse(option("config", "{}"));
 let faked = 0;
-const optionValues = new Set(["--server", "--preset", "--quiet", "--max", "--out", "--delay", "--reply", "--config"].filter((o) => args.includes(o)).map((o) => args[args.indexOf(o) + 1]));
+const optionValues = new Set(["--server", "--preset", "--api", "--quiet", "--max", "--out", "--delay", "--reply", "--config"].filter((o) => args.includes(o)).map((o) => args[args.indexOf(o) + 1]));
 const plan = args.filter((a) => !a.startsWith("--") && !optionValues.has(a)).map((a) => {
   const m = a.match(/^@([\d.]+):(.*)$/);
   return m ? { at: Number(m[1]), file: m[2] } : { at: null as number | null, file: a };
@@ -85,7 +86,11 @@ const config = await (await get(`${SERVER}/config`)).json();
 const context = vm.createContext({});
 vm.runInContext(await (await get(`${SERVER}/voice-core.js`)).text(), context);
 const core = context.VoiceCore;
-console.log(`core ${core.version}, ${config.route} ${config.model.split("/").pop()}, preset ${PRESET}, Hermes ${flag("hermes") ? "real" : "fake"}`);
+const requestedApi = API_FLAG || (typeof EXTRA.api === "string" ? EXTRA.api : "");
+const useGptLive = requestedApi === "gpt-live";
+const baseApi = useGptLive ? "gpt-live" : config.route === "vertex" ? "vertex" : "gemini";
+const baseModel = useGptLive ? (config.gptLive?.model ?? "gpt-live-1") : config.model;
+console.log(`core ${core.version}, ${useGptLive ? "azure" : config.route} ${baseModel.split("/").pop()}, preset ${PRESET}, Hermes ${flag("hermes") ? "real" : "fake"}`);
 
 const t0 = performance.now() / 1000;
 const now = () => performance.now() / 1000;
@@ -113,7 +118,8 @@ function run(commands: Record<string, any>[]) {
   for (const c of commands) {
     switch (c.type) {
       case "ws.connect": {
-        const ws = new WebSocket(`${SERVER.replace(/^http/, "ws")}/live${c.purpose === "captions" ? "?for=captions" : ""}`, { headers: ACCESS });
+        const query = c.purpose === "captions" ? "?for=captions" : c.api === "gpt-live" ? "?api=gpt-live" : "";
+        const ws = new WebSocket(`${SERVER.replace(/^http/, "ws")}/live${query}`, { headers: ACCESS });
         sockets.set(c.sid, ws);
         ws.on("open", () => push({ type: "ws.open", sid: c.sid }));
         ws.on("error", (err) => say(`(socket ${c.sid}: ${err.message})`)); // "close" follows
@@ -232,9 +238,12 @@ function writeReply(path: string) {
 
 // The microphone: room noise, with each WAV said when its time comes.
 
-const created = JSON.parse(core.create(JSON.stringify({ model: config.model, api: config.route === "vertex" ? "vertex" : "gemini", today: new Date().toISOString().slice(0, 10), trace: true, steering: ["hermes", "t3"], ...PRESETS[PRESET],
+const created = JSON.parse(core.create(JSON.stringify({
+  model: baseModel, api: baseApi, today: new Date().toISOString().slice(0, 10), trace: true, steering: ["hermes", "t3"], ...PRESETS[PRESET],
+  ...(useGptLive && config.gptLive?.backendModel ? { gptLive: { backendModel: config.gptLive.backendModel } } : {}),
   ...(flag("coding") ? { codingAgent: { projects: config.t3 ?? [] } } : {}),
-  ...(flag("captions") ? { captions: { model: config.captionsModel } } : {}), ...EXTRA }), now()));
+  ...(flag("captions") && !useGptLive ? { captions: { model: config.captionsModel } } : {}), ...EXTRA,
+}), now()));
 callId = created.id;
 run(created.commands);
 

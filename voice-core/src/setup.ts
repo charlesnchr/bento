@@ -10,6 +10,10 @@ import { tidy } from "./taskNames.ts";
 
 export const MODEL = "models/gemini-3.8-live";
 export const VOICE = "Charon";
+/** Azure GPT-Live defaults (`api: "gpt-live"`). */
+export const GPT_LIVE_MODEL = "gpt-live-1";
+export const GPT_LIVE_VOICE = "cedar";
+export const GPT_LIVE_BACKEND_MODEL = "gpt-5.4-mini";
 /** The text model a typed chat runs on (CallConfig.medium "text"). */
 export const TEXT_MODEL = "models/gemini-4-neon";
 /** Gemini's transcription model, for captions of the user's speech (captions.ts). */
@@ -124,11 +128,46 @@ const HAND_OFF_NAMED =
   "on it, unless Bento's answer asks you to: when it does, tell the user in a few words what you started and who has it " +
   "(\"Hermes is checking your calendar\").";
 
-export function instructionFor(platform: string, api: "gemini" | "vertex" = "gemini", byHost = false, named = false): string {
+export function instructionFor(platform: string, api: "gemini" | "vertex" | "gpt-live" = "gemini", byHost = false, named = false): string {
   let text = INSTRUCTION.replace("in Bento on Android.", `in Bento on ${platform}.`);
+  if (api === "gpt-live") text = text.replace("You are Gemini Live,", "You are Azure GPT-Live,");
   if (named) text = text.replace(HAND_OFF_TONE, HAND_OFF_NAMED);
   if (byHost) return text.replace(RESULT_LATER, RESULT_BY_BENTO);
-  return api === "vertex" ? text.replace(RESULT_LATER, RESULT_LATER_TURN) : text;
+  return api === "vertex" || api === "gpt-live" ? text.replace(RESULT_LATER, RESULT_LATER_TURN) : text;
+}
+
+/**
+ * Concise voice-layer instruction for Azure GPT-Live (`gpt-live-1`). GPT-Live handles speech and
+ * simple direct answers itself, and delegates tool calls, Hermes/coding tasks, task status/control
+ * and host tools to its backend (or client).
+ */
+export function gptLiveVoiceInstruction(
+  platform: string,
+  hostTools: HostTool[] = [],
+  hasCoding = false,
+  delegation: "responses" | "client" = "responses",
+): string {
+  const hostHint = hostTools.length > 0
+    ? ` Also delegate requests for ${hostTools.map((t) => t.name).join(", ")}.`
+    : "";
+  const codeHint = hasCoding ? " code changes or repository work," : "";
+  if (delegation === "client") {
+    return `You are Azure GPT-Live, the continuous voice front end in Bento on ${platform}. Be brief. ` +
+      "Answer yourself, at once, what you can from what you know and the conversation: stable facts, explanations, advice, " +
+      "jokes, stories, simple arithmetic and small talk. Delegate requested web search or current information, tools, " +
+      `computer actions,${codeHint} the user's own data (email, calendar, files, notes, memory), or long, careful work to the client. ` +
+      "Bento sends delegated spoken requests directly to Hermes, which interprets them and uses its own tools. " +
+      "When a client result arrives, tell the user the outcome briefly in your own words without adding what it does not say. " +
+      "Do not respond to ambient speech, your own voice, or background audio. Never claim an action succeeded before its result.";
+  }
+  return `You are Azure GPT-Live, the continuous voice front end in Bento on ${platform}. Be brief. ` +
+    "Answer yourself, at once, what you can from what you know and the conversation: stable facts, explanations, advice, " +
+    "jokes, stories, simple arithmetic and small talk. Delegate to your backend whenever the user asks for web search or " +
+    `current information, tools, computer actions,${codeHint} the user's own data (email, calendar, files, notes, memory), ` +
+    "long or careful work, or anything about running or past tasks (starting, checking, listing, following up, answering a " +
+    `task's question, or cancelling a task).${hostHint} When your backend returns an answer or task result, speak it briefly ` +
+    "in your own words without filler, and stay quiet when the backend says nothing. Do not respond to ambient speech, your " +
+    "own voice, or background audio. Never claim an action succeeded before your backend confirms it.";
 }
 
 /**
@@ -181,7 +220,7 @@ export interface HostTool {
 }
 
 export interface Setup {
-  api: "gemini" | "vertex";
+  api: "gemini" | "vertex" | "gpt-live";
   model: string;
   voice: string;
   instruction: string;
@@ -225,19 +264,17 @@ export interface Resume {
   recap: string;
 }
 
-/**
- * `{"setup": …}`. A resumed call's instructions end with the fixed resume line. [handle] picks the
- * session up on a new socket when Gemini rotates the connection.
- */
-export function setupFrame(s: Setup, resume: Resume | null = null, handle: string | null = null): string {
+/** Builds the tool declarations shared by Gemini Live, typed chat, and GPT-Live's Responses backend. */
+export function toolDeclarations(s: Setup): Record<string, unknown>[] {
   const worded = (description: string) => (s.typed
     ? description.replace("latest spoken request", "latest message").replace("Bento sends the transcript.", "Bento sends their message as they wrote it.")
     : description);
   const refersBack = s.refersBack ? { refers_back: { type: "BOOLEAN", description: REFERS_BACK_DESCRIPTION } } : {};
-  const declarations: unknown[] = [
+  const laterMessage = s.api === "vertex" || s.api === "gpt-live";
+  const declarations: Record<string, unknown>[] = [
     {
       name: TOOL,
-      description: worded(s.api === "vertex" ? TOOL_DESCRIPTION.replace(SECOND_RESPONSE, LATER_MESSAGE) : TOOL_DESCRIPTION),
+      description: worded(laterMessage ? TOOL_DESCRIPTION.replace(SECOND_RESPONSE, LATER_MESSAGE) : TOOL_DESCRIPTION),
       behavior: "NON_BLOCKING",
       parameters: {
         type: "OBJECT",
@@ -281,6 +318,15 @@ export function setupFrame(s: Setup, resume: Resume | null = null, handle: strin
     if (t.parameters !== undefined) d.parameters = t.parameters;
     declarations.push(d);
   }
+  return declarations;
+}
+
+/**
+ * `{"setup": …}`. A resumed call's instructions end with the fixed resume line. [handle] picks the
+ * session up on a new socket when Gemini rotates the connection.
+ */
+export function setupFrame(s: Setup, resume: Resume | null = null, handle: string | null = null): string {
+  const declarations = toolDeclarations(s);
   const resumption: Record<string, unknown> = {};
   if (handle != null) resumption.handle = handle;
   return JSON.stringify({
@@ -450,8 +496,8 @@ function priorSection(context: string, header: string, refersBack = false): stri
 }
 
 /** What Hermes gets for a spoken request (the Mac's wording). */
-export function voiceMessage(request: Spoken, today: string, surface: Surface): string {
-  return `User's transcribed request from Bento's Gemini Live voice session on ${surface.platform}:\n` + request.task +
+export function voiceMessage(request: Spoken, today: string, surface: Surface, frontEnd = "Gemini Live"): string {
+  return `User's transcribed request from Bento's ${frontEnd} voice session on ${surface.platform}:\n` + request.task +
     "\nInterpret this spoken request and write your own precise tool queries; do not mechanically pass filler words to tools. " +
     (request.followUp ? "It follows up your earlier work in this conversation: continue from it. " : "") +
     "Perform only this request. The transcript may be imperfect; clarify ambiguity instead of guessing actions. " +
@@ -490,8 +536,8 @@ export function typedCodingMessage(request: Spoken, today: string, surface: Surf
 }
 
 /** What the coding agent gets for a spoken request. */
-export function codingMessage(request: Spoken, today: string, surface: Surface): string {
-  return `Transcribed request from the user's voice call on ${surface.platform} (Bento's Gemini Live front end):\n` + request.task +
+export function codingMessage(request: Spoken, today: string, surface: Surface, frontEnd = "Gemini Live"): string {
+  return `Transcribed request from the user's voice call on ${surface.platform} (Bento's ${frontEnd} front end):\n` + request.task +
     "\n\nYou are the coding agent this request asks for: do the work yourself in this thread, and don't start another " +
     "agent, T3 session or thread for it, even if the user's words say to spin one up. " +
     "The transcript may be imperfect: interpret it, and when it is ambiguous, stop and ask instead of guessing. " +

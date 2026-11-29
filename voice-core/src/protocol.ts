@@ -394,12 +394,12 @@ export class CallProtocol {
     let first = turn;
     let allTyped = turn.typed;
     const excluded = new Set<number>([turn.id]);
-    if (this.join > 0) {
+    if (this.join > 0 && !turn.typed) {
       for (let i = this.turns.indexOf(turn) - 1; i >= 0; i--) {
         const earlier = this.turns[i];
         const end = earlier.ended;
         // A turn whose words may be another's (a transcript that came late) is never joined on.
-        if (earlier.consumed || earlier.ambiguous || end == null || earlier.text.trim().length === 0 || first.started - end > this.join) break;
+        if (earlier.consumed || earlier.ambiguous || earlier.typed || end == null || earlier.text.trim().length === 0 || first.started - end > this.join) break;
         if (this.spokeBetween(earlier.started, first.started)) break;
         if (earlier.text.length + task.length > this.maxTurn) break;
         earlier.consumed = true;
@@ -411,12 +411,12 @@ export class CallProtocol {
     }
     // Later breaths: what the user went on to say while the call settled, when the model acted on the first breath alone.
     const joined = [turn.id];
-    if (this.join > 0) {
+    if (this.join > 0 && !turn.typed) {
       let last = turn;
       for (let i = this.turns.indexOf(turn) + 1; i < this.turns.length; i++) {
         const later = this.turns[i];
         const end = last.ended;
-        if (end == null || later.consumed || later.ambiguous || later.ended == null || later.text.trim().length === 0) break;
+        if (end == null || later.consumed || later.ambiguous || later.typed || later.ended == null || later.text.trim().length === 0) break;
         if (later.started - end > this.join || this.spokeBetween(end, later.started) || later.text.length + task.length > this.maxTurn) break;
         later.consumed = true;
         excluded.add(later.id);

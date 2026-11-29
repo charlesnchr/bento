@@ -36,6 +36,7 @@ import * as esbuild from "esbuild";
 import { SocksProxyAgent } from "socks-proxy-agent";
 import WebSocket, { WebSocketServer } from "ws";
 import { build, OUT } from "../scripts/build.mjs";
+import { discoverAzureLive } from "./azure.mjs";
 import { envFile, serviceAccount } from "./google.mjs";
 import { chatRequestBody, DEFAULT_REASONING_EFFORT } from "./hermes.mjs";
 import * as T3 from "./t3.mjs";
@@ -53,10 +54,13 @@ const ROUTE = process.env.VOICE_CORE_ROUTE ?? (process.env.GEMINI_API_KEY ? "gem
 const SOCKS = process.env.VOICE_CORE_SOCKS ?? "socks5h://127.0.0.1:11080";
 const LOCATION = process.env.VOICE_CORE_LOCATION ?? "us-central1"; // 3.8 Live has no global endpoint
 const LIVE_MODEL = "gemini-3.8-live";
+const GPT_LIVE_MODEL = process.env.VOICE_CORE_GPT_LIVE_MODEL ?? "gpt-live-1";
+const GPT_LIVE_BACKEND_MODEL = process.env.VOICE_CORE_GPT_LIVE_BACKEND_MODEL ?? "gpt-5.4-mini";
 const CAPTIONS_MODEL = "gemini-3.5-transcribe-live";
 const CAPTIONS_LOCATION = "global"; // us-central1 doesn't serve it (2026-11-22)
 /** The text model a typed chat runs on (the core's `medium: "text"`), at the global endpoint. */
 const TEXT_MODEL = process.env.VOICE_CORE_TEXT_MODEL ?? "gemini-4-neon";
+const azureLive = discoverAzureLive({ env: process.env, hermesEnv });
 const TRACES = join(root, "traces");
 const ORT_DIR = join(root, "node_modules/onnxruntime-web/dist");
 const wakeModels = discoverWakeModels({
@@ -78,8 +82,15 @@ if (ROUTE === "vertex") {
   captionsModel = `projects/${hermesEnv.VERTEX_PROJECT_ID}/locations/${CAPTIONS_LOCATION}/publishers/google/models/${CAPTIONS_MODEL}`;
 }
 
-/** A socket to the Live model, or with [captions] to the transcription model. */
-async function upstream(captions = false) {
+/** A socket to the Live model, Azure GPT-Live, or with [captions] to the transcription model. */
+async function upstream({ captions = false, api = null } = {}) {
+  if (api === "gpt-live") {
+    if (!azureLive) throw new Error("Azure GPT-Live credentials are not configured on this server");
+    return new WebSocket(`${azureLive.endpoint.replace(/^https:/, "wss:")}/openai/v1/live/sessions`, {
+      headers: { "api-key": azureLive.key },
+      maxPayload: 8 * 1024 * 1024,
+    });
+  }
   if (ROUTE === "vertex") {
     const host = captions ? "aiplatform.googleapis.com" : `${LOCATION}-aiplatform.googleapis.com`;
     return new WebSocket(`wss://${host}/ws/google.cloud.aiplatform.v1.LlmBidiService/BidiGenerateContent`, {
@@ -386,7 +397,8 @@ const server = createServer(async (req, res) => {
       res.writeHead(200, { "content-type": "application/json" });
       const projects = T3.available() ? (await T3.projects().catch(() => [])).map((p) => p.title) : null;
       const models = wakeWorkerReady ? [...wakeModels.values()].map(({ id, label }) => ({ id, label })) : [];
-      return res.end(JSON.stringify({ route: ROUTE, model, captionsModel, textModel: TEXT_MODEL, version: coreVersion, hermes: Boolean(HERMES_URL && HERMES_KEY), t3: projects, wakeModels: models }));
+      const gptLive = azureLive ? { model: GPT_LIVE_MODEL, backendModel: GPT_LIVE_BACKEND_MODEL } : null;
+      return res.end(JSON.stringify({ route: ROUTE, model, captionsModel, textModel: TEXT_MODEL, gptLive, version: coreVersion, hermes: Boolean(HERMES_URL && HERMES_KEY), t3: projects, wakeModels: models }));
     }
     if (path.startsWith("/wake/models/") && path.endsWith(".onnx")) {
       const id = decodeURIComponent(path.slice("/wake/models/".length, -".onnx".length));
@@ -474,11 +486,25 @@ const server = createServer(async (req, res) => {
 
 // The relay: frames pass through untouched both ways; the browser hears how the far end closed.
 
+/** Browser WebSocket upgrades must originate from the same host serving the page (CLI clients send no Origin). */
+function sameOrigin(req) {
+  const origin = req.headers.origin;
+  if (!origin) return true;
+  const host = req.headers.host;
+  if (!host) return false;
+  try { return new URL(origin).host.toLowerCase() === host.toLowerCase(); } catch { return false; }
+}
+
 const relay = new WebSocketServer({ noServer: true, maxPayload: 8 * 1024 * 1024 });
 server.on("upgrade", (req, socket, head) => {
   const url = new URL(req.url, "http://x");
-  if (url.pathname !== "/live" || !allowed(req)) { socket.destroy(); return; }
+  if (url.pathname !== "/live" || !allowed(req) || !sameOrigin(req)) {
+    socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+    socket.destroy();
+    return;
+  }
   const captions = url.searchParams.get("for") === "captions";
+  const api = url.searchParams.get("api");
   relay.handleUpgrade(req, socket, head, async (browser) => {
     // Frames the browser sends before the far end is open (the setup, at once) wait here.
     const early = [];
@@ -489,7 +515,7 @@ server.on("upgrade", (req, socket, head) => {
     });
     browser.on("close", () => far?.close());
     try {
-      far = await upstream(captions);
+      far = await upstream({ captions, api });
     } catch (err) {
       browser.close(4500, `relay: ${err.message}`.slice(0, 120));
       return;
@@ -510,5 +536,5 @@ server.on("upgrade", (req, socket, head) => {
 
 server.listen(PORT, HOST, () => {
   const models = wakeWorkerReady ? ([...wakeModels.keys()].join(", ") || "none") : "disabled (onnxruntime-web missing)";
-  console.log(`voice core dev server on http://${HOST}:${PORT} (core ${coreVersion}, model route ${ROUTE}${ROUTE === "vertex" ? " via " + SOCKS : ""}, Hermes ${HERMES_URL ? "on" : "off"}, wake models: ${models})`);
+  console.log(`voice core dev server on http://${HOST}:${PORT} (core ${coreVersion}, model route ${ROUTE}${ROUTE === "vertex" ? " via " + SOCKS : ""}, GPT-Live ${azureLive ? GPT_LIVE_MODEL : "off"}, Hermes ${HERMES_URL ? "on" : "off"}, wake models: ${models})`);
 });

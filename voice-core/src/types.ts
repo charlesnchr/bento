@@ -55,8 +55,17 @@ export type WhileSpeaking = "send" | "silence" | "wake";
 /**
  * Which Live API the socket speaks. Vertex has no `willContinue`, so a call can't take a second
  * response there: a task's "started" answer closes its call, and the result goes in as a turn.
+ * `gpt-live` speaks Azure OpenAI GPT-Live (`/openai/v1/live/sessions`, 24 kHz PCM16 input/output).
  */
-export type Api = "gemini" | "vertex";
+export type Api = "gemini" | "vertex" | "gpt-live";
+
+/** Options for Azure GPT-Live (`api: "gpt-live"`). */
+export interface GptLiveConfig {
+  /** Backend Responses model for tool calling and async result delivery (default `gpt-5.4-mini`). */
+  backendModel?: string;
+  /** `"responses"` (default, full tool parity) or `"client"` (direct client delegation via commentary). */
+  delegation?: "responses" | "client";
+}
 
 /**
  * Spoken commands the core acts on itself, from the user's transcribed words. An utterance that is
@@ -228,6 +237,8 @@ export interface CallConfig {
   supervise: boolean;
   /** Captions of the user's speech (a host passes `{}` for the defaults); null for none. */
   captions: Captions | null;
+  /** Azure GPT-Live options, used when `api` is `"gpt-live"`. */
+  gptLive?: GptLiveConfig;
   limits: Limits;
 }
 
@@ -292,8 +303,9 @@ export type Command =
   /**
    * Open a socket to the model; `sid` names it in later commands and events. The host owns the URL
    * and credentials. With `purpose: "captions"` it goes to the transcription model `model` instead.
+   * With `api: "gpt-live"` it connects to Azure GPT-Live (`/openai/v1/live/sessions`).
    */
-  | { type: "ws.connect"; sid: number; model: string; purpose?: "captions" }
+  | { type: "ws.connect"; sid: number; model: string; purpose?: "captions"; api?: Api }
   | { type: "ws.send"; sid: number; data: string }
   | { type: "ws.close"; sid: number }
   /**
