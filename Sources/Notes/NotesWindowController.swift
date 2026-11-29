@@ -958,8 +958,8 @@ final class NotesWindowController: NSObject, NSWindowDelegate, NSTextViewDelegat
         case #selector(NSResponder.deleteForward(_:)):
             if !tv.vimCapturesKeys, range.length == 0, range.location < text.length, text.character(at: range.location) == 10,
                range.location + 1 < text.length, let nextImg = layoutManager.imageLayout(forParagraphAt: range.location + 1) {
-                // On a blank line right before an image (`Text\n\nIMG`), delete the blank line first.
-                if range.location > 0, text.character(at: range.location - 1) == 10 {
+                // On a blank line right before an image (`\nIMG` or `Text\n\nIMG`), delete the blank line first.
+                if range.location == 0 || text.character(at: range.location - 1) == 10 {
                     tv.apply(EditResult(edits: [TextEdit(range: NSRange(location: range.location, length: 1), replacement: "")],
                                         selection: range))
                     return true
@@ -1031,7 +1031,7 @@ final class NotesWindowController: NSObject, NSWindowDelegate, NSTextViewDelegat
             }
             result = MarkdownCommands.moveLines(text, selection: sel, up: cmd == .moveUp)
         case .link:
-            if tv.selectedSingleImage() != nil { break }
+            if tv.selectionOverlapsImage(sel) { break }
             let pb = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let url = pb.flatMap { s -> String? in
                 guard !s.contains(" "), !s.contains("\n"), let u = URL(string: s), u.scheme == "http" || u.scheme == "https" else { return nil }

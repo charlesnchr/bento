@@ -17,42 +17,57 @@ extension NoteTextView: VimHost {
         let text = ts.string as NSString
         for e in result.edits {
             guard e.range.location != NSNotFound, NSMaxRange(e.range) <= text.length else { continue }
+            let start = e.range.location
+            let end = NSMaxRange(e.range)
+            let charBefore: UInt16? = start > 0 ? text.character(at: start - 1) : nil
+            let charAfter: UInt16? = end < text.length ? text.character(at: end) : nil
+
+            // Check any image line immediately starting at `end` (cannot leave text directly before it).
+            if end < text.length, let img = lm.imageLayout(forParagraphAt: end), end == img.contentRange.location {
+                let endsWithNewline = e.replacement.hasSuffix("\n")
+                let staysLineStart = e.replacement.isEmpty && (start == 0 || charBefore == 10)
+                if !(endsWithNewline || staysLineStart) {
+                    NSSound.beep()
+                    return false
+                }
+            }
+            // Check any image line immediately ending at `start` (cannot leave text directly after it).
+            if start > 0, let img = lm.imageLayout(forParagraphAt: start - 1), start == NSMaxRange(img.contentRange) {
+                let startsWithNewline = e.replacement.hasPrefix("\n")
+                let staysLineEnd = e.replacement.isEmpty && (charAfter == nil || charAfter == 10)
+                if !(startsWithNewline || staysLineEnd) {
+                    NSSound.beep()
+                    return false
+                }
+            }
+            // Zero-length insertion strictly inside an image line's content is always refused.
             if e.range.length == 0 {
-                if let img = lm.imageLayout(forParagraphAt: min(e.range.location, text.length - 1)),
-                   e.range.location >= img.contentRange.location, e.range.location <= NSMaxRange(img.contentRange) {
-                    let atBoundary = e.range.location == img.contentRange.location || e.range.location == NSMaxRange(img.contentRange)
-                    let isLineInsert = e.replacement.hasPrefix("\n") || e.replacement.hasSuffix("\n")
-                    if !(atBoundary && isLineInsert) {
-                        NSSound.beep()
-                        return false
-                    }
+                if start < text.length, let img = lm.imageLayout(forParagraphAt: start),
+                   start > img.contentRange.location, start < NSMaxRange(img.contentRange) {
+                    NSSound.beep()
+                    return false
                 }
                 continue
             }
-            var loc = text.paragraphRange(for: NSRange(location: e.range.location, length: 0)).location
-            while loc < NSMaxRange(e.range) {
+            // Every image line whose content overlaps `e.range` must be covered whole, and never case-mangled.
+            var loc = text.paragraphRange(for: NSRange(location: start, length: 0)).location
+            while loc < end {
                 let para = text.paragraphRange(for: NSRange(location: loc, length: 0))
-                if let img = lm.imageLayout(forParagraphAt: para.location) {
-                    let coversImage = e.range.location <= img.contentRange.location && NSMaxRange(e.range) >= NSMaxRange(img.contentRange)
+                if let img = lm.imageLayout(forParagraphAt: para.location),
+                   NSIntersectionRange(e.range, img.contentRange).length > 0 {
+                    let coversImage = start <= img.contentRange.location && end >= NSMaxRange(img.contentRange)
                     if !coversImage {
-                        if result.edits.count == 1, e.replacement.isEmpty,
-                           e.range.location >= img.contentRange.location, NSMaxRange(e.range) <= NSMaxRange(img.contentRange) {
-                            return apply(NoteImage.removal(text, fullRange: img.fullRange, contentRange: img.contentRange))
-                        }
+                        NSSound.beep()
+                        return false
+                    }
+                    let oldSlice = text.substring(with: e.range)
+                    if e.replacement != oldSlice && e.replacement.lowercased() == oldSlice.lowercased() {
                         NSSound.beep()
                         return false
                     }
                 }
                 if para.length == 0 { break }
                 loc = NSMaxRange(para)
-            }
-            if NSMaxRange(e.range) < text.length,
-               let nextImg = lm.imageLayout(forParagraphAt: NSMaxRange(e.range)),
-               NSMaxRange(e.range) == nextImg.contentRange.location,
-               e.range.location < nextImg.contentRange.location,
-               !e.replacement.hasSuffix("\n") {
-                NSSound.beep()
-                return false
             }
         }
         return apply(result)
@@ -161,8 +176,20 @@ extension NoteTextView: VimHost {
             NSSound.beep()
             return true
         }
-        vim.handle(key)
+        vimHandleKey(key, vim)
         return true
+    }
+
+    /// Dispatches a normal/visual Vim key, promoting `x`/`X` on an image line to `dd` so
+    /// both the deletion and the register hold the complete image line.
+    private func vimHandleKey(_ key: VimKey, _ vim: VimEngine) {
+        if vim.mode == .normal, vim.pendingText.isEmpty, !key.ctrl, (key.char == "x" || key.char == "X"),
+           let lm = notesLayoutManager, lm.imageLayout(forParagraphAt: selectedRange().location) != nil {
+            vim.handle(VimKey("d"))
+            vim.handle(VimKey("d"))
+            return
+        }
+        vim.handle(key)
     }
 
     /// Keys as if pressed, for the dev harness and tests: typed text in insert mode, commands
@@ -171,7 +198,7 @@ extension NoteTextView: VimHost {
         guard let vim else { return }
         for k in VimKey.parse(keys) {
             guard vim.mode == .insert else {
-                vim.handle(k)
+                vimHandleKey(k, vim)
                 continue
             }
             if k.isEscape {

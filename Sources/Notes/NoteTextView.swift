@@ -351,6 +351,29 @@ final class NoteTextView: NSTextView {
         return (sel == layout.contentRange || sel == layout.fullRange) ? layout : nil
     }
 
+    /// Whether `range` overlaps the content of any image line.
+    func selectionOverlapsImage(_ range: NSRange) -> Bool {
+        guard let lm = notesLayoutManager, let ts = textStorage, ts.length > 0 else { return false }
+        let text = ts.string as NSString
+        if range.length == 0 {
+            guard range.location < ts.length, let layout = lm.imageLayout(forParagraphAt: range.location) else { return false }
+            return range.location >= layout.contentRange.location && range.location <= NSMaxRange(layout.contentRange)
+        }
+        let clamped = NSIntersectionRange(range, NSRange(location: 0, length: ts.length))
+        guard clamped.length > 0 else { return false }
+        var cur = text.paragraphRange(for: NSRange(location: clamped.location, length: 0)).location
+        while cur < NSMaxRange(clamped) {
+            let para = text.paragraphRange(for: NSRange(location: cur, length: 0))
+            if let layout = lm.imageLayout(forParagraphAt: para.location),
+               NSIntersectionRange(clamped, layout.contentRange).length > 0 {
+                return true
+            }
+            if para.length == 0 { break }
+            cur = NSMaxRange(para)
+        }
+        return false
+    }
+
     /// Rendered view-coordinate rects of all image lines overlapping `range`.
     private func imageRects(overlapping range: NSRange) -> [NSRect] {
         guard let lm = notesLayoutManager, let ts = textStorage, ts.length > 0 else { return [] }
@@ -514,7 +537,7 @@ final class NoteTextView: NSTextView {
         guard let s = NoteTextView.plainText(from: pb), !s.isEmpty else { NSSound.beep(); return }
         // Pasting a URL over selected text links it, like Raycast's editor (never wrap an image).
         let sel = selectedRange()
-        if sel.length > 0, selectedSingleImage() == nil, let url = NoteTextView.singleURL(s),
+        if sel.length > 0, !selectionOverlapsImage(sel), let url = NoteTextView.singleURL(s),
            !(string as NSString).substring(with: sel).contains("\n") {
             apply(MarkdownCommands.insertLink(string as NSString, selection: sel, url: url))
             return

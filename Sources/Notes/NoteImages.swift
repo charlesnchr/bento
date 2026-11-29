@@ -275,20 +275,31 @@ final class NoteImageStore {
 
     /// An independent local file copy with the image's proper extension (for Preview, Share,
     /// and dragging out to Finder or other apps). Never hard-linked into the content-addressed
-    /// store so external edits cannot mutate the cached blob.
+    /// store so external in-place edits cannot mutate the cached blob.
     func exportURL(_ hash: String) -> URL? {
         guard let src = file(hash), fm.fileExists(atPath: src.path), let dir,
               let d = data(hash) else { return nil }
         let ext = NoteImage.mimeType(d).map(NoteImage.fileExtension(forMime:)) ?? "png"
         let exportDir = dir.appendingPathComponent("export", isDirectory: true)
         let dst = exportDir.appendingPathComponent("image-\(hash.prefix(12)).\(ext)")
-        if fm.fileExists(atPath: dst.path), let existing = try? Data(contentsOf: dst), NoteImage.sha256(existing) == hash {
+        if fm.fileExists(atPath: dst.path), !sharesInode(src, dst),
+           let existing = try? Data(contentsOf: dst), NoteImage.sha256(existing) == hash {
             return dst
         }
         try? fm.createDirectory(at: exportDir, withIntermediateDirectories: true)
         try? fm.removeItem(at: dst)
         if (try? fm.copyItem(at: src, to: dst)) != nil { return dst }
         return (try? d.write(to: dst, options: .atomic)) != nil ? dst : nil
+    }
+
+    private func sharesInode(_ a: URL, _ b: URL) -> Bool {
+        guard let attrA = try? fm.attributesOfItem(atPath: a.path),
+              let attrB = try? fm.attributesOfItem(atPath: b.path),
+              let inoA = attrA[.systemFileNumber] as? NSNumber,
+              let inoB = attrB[.systemFileNumber] as? NSNumber,
+              let devA = attrA[.systemNumber] as? NSNumber,
+              let devB = attrB[.systemNumber] as? NSNumber else { return false }
+        return inoA == inoB && devA == devB
     }
 
     /// Adds an image made here (converting and hashing it: slow, call it off the main

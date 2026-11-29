@@ -249,12 +249,24 @@ import Testing
         let url = try #require(store.exportURL(hash))
         #expect(url.pathExtension == "jpg")
         #expect(try Data(contentsOf: url) == jpg)
-        // Mutating the exported file must not alter the content-addressed blob in the store.
-        try Data("modified-externally".utf8).write(to: url, options: .atomic)
+        // Mutating the exported file IN PLACE must not alter the content-addressed blob in the store.
+        let fh = try FileHandle(forUpdating: url)
+        try fh.seek(toOffset: 0)
+        try fh.write(contentsOf: Data("corrupted!".utf8))
+        try fh.close()
         #expect(store.data(hash) == jpg)
         // Re-exporting restores the unmodified blob bytes.
         let refreshed = try #require(store.exportURL(hash))
         #expect(try Data(contentsOf: refreshed) == jpg)
+        // A pre-existing hard link at the export path is replaced with an independent copy.
+        try FileManager.default.removeItem(at: refreshed)
+        try FileManager.default.linkItem(at: dir.appendingPathComponent(hash), to: refreshed)
+        let unlinked = try #require(store.exportURL(hash))
+        let fh2 = try FileHandle(forUpdating: unlinked)
+        try fh2.seek(toOffset: 0)
+        try fh2.write(contentsOf: Data("corrupted2".utf8))
+        try fh2.close()
+        #expect(store.data(hash) == jpg)
     }
 
     @Test func occurrencesPreserveOrderAndRepeats() {
@@ -311,8 +323,17 @@ import Testing
         #expect(loaded.rect.height == 180)
         #expect(tailAfter.rect.minY >= loaded.rect.maxY + 5.5)
         #expect(abs((tailAfter.rect.minY - tailBefore.rect.minY) - (180 - 72)) < 1.0)
-        // Extra line fragment after the trailing newline keeps positive body-line height, not 180pt.
-        #expect(lm.extraLineFragmentRect.height > 10 && lm.extraLineFragmentRect.height < 40)
+
+        // Extra line fragment immediately following an image + trailing newline keeps normal body height.
+        let trailingStorage = NSTextStorage(string: "\(imgLineB)\n")
+        let trailingLM = NotesLayoutManager()
+        let trailingTC = NSTextContainer(size: NSSize(width: 300, height: CGFloat.greatestFiniteMagnitude))
+        trailingTC.lineFragmentPadding = 0
+        trailingLM.addTextContainer(trailingTC)
+        trailingStorage.addLayoutManager(trailingLM)
+        st.styleAll(trailingStorage)
+        trailingLM.ensureLayout(for: trailingTC)
+        #expect(trailingLM.extraLineFragmentRect.height > 10 && trailingLM.extraLineFragmentRect.height < 40)
     }
 
     @MainActor
@@ -367,9 +388,13 @@ import Testing
         #expect(pb.data(forType: .png) == png)
         #expect(pb.string(forType: .string) == nil)
 
-        // Link formatting and URL paste never wrap the hidden image markdown in [..](url).
+        // Link formatting (single image and mixed selection) and URL paste never wrap image markdown.
         w.runFormatting(.link)
         #expect(tv.string == "top\n\(imgLine)\n\nbottom")
+        tv.setSelectedRange(NSRange(location: 0, length: NSMaxRange(imgContent) + 4))
+        w.runFormatting(.link)
+        #expect(tv.string == "top\n\(imgLine)\n\nbottom")
+        tv.setSelectedRange(imgContent)
         let urlPB = NSPasteboard(name: NSPasteboard.Name("com.charles.bento.test.url.\(UUID().uuidString)"))
         defer { urlPB.releaseGlobally() }
         urlPB.clearContents()
@@ -423,17 +448,43 @@ import Testing
         #expect(tv.string == "top\nbottom")
         #expect(tv.selectedRange() == NSRange(location: 4, length: 0))
 
-        // Vim mode: clicking an image stays in normal mode; `r`/`J` don't corrupt it; `x` deletes it cleanly.
-        tv.undoManager?.undo()
-        #expect(tv.string == "top\n\(imgLine)\n\nbottom")
+        // Forward Delete on a leading blank line (`\nIMG`) removes the blank line cleanly.
+        tv.apply(EditResult(edits: [TextEdit(range: NSRange(location: 0, length: (tv.string as NSString).length), replacement: "\n\(imgLine)")],
+                            selection: NSRange(location: 0, length: 0)))
+        tv.doCommand(by: #selector(NSResponder.deleteForward(_:)))
+        #expect(tv.string == imgLine)
+
+        // Vim mode around images: `r`, `gUU`, and `J` into text don't corrupt images; `x` + `p` round-trips
+        // the full image; `dd` works on lines immediately above and below an image.
+        tv.apply(EditResult(edits: [TextEdit(range: NSRange(location: 0, length: (tv.string as NSString).length), replacement: "top\n\(imgLine)\nbottom")],
+                            selection: NSRange(location: 0, length: 0)))
         c.updateSettings { $0.vimMode = true }
+        // `J` on "top" above the image is refused.
+        tv.setSelectedRange(NSRange(location: 0, length: 0))
+        tv.vimFeed("J")
+        #expect(tv.string == "top\n\(imgLine)\nbottom")
+        // Click image -> normal mode; `r`, `gUU`, and `J` on image followed by text leave it intact.
         tv.mouseDown(with: click1)
         #expect(w.vim.mode == .normal)
         tv.vimFeed("rz")
-        #expect(tv.string == "top\n\(imgLine)\n\nbottom")
+        #expect(tv.string == "top\n\(imgLine)\nbottom")
+        tv.vimFeed("gUU")
+        #expect(tv.string == "top\n\(imgLine)\nbottom")
         tv.vimFeed("J")
-        #expect(tv.string == "top\n\(imgLine)\n\nbottom")
+        #expect(tv.string == "top\n\(imgLine)\nbottom")
+        // `x` deletes the whole image and yanks it linewise so `p` restores it.
         tv.vimFeed("x")
-        #expect(tv.string == "top\n\nbottom")
+        #expect(tv.string == "top\nbottom")
+        tv.setSelectedRange(NSRange(location: 0, length: 0))
+        tv.vimFeed("p")
+        #expect(tv.string == "top\n\(imgLine)\nbottom")
+        // `dd` on the line above an image works.
+        tv.setSelectedRange(NSRange(location: 0, length: 0))
+        tv.vimFeed("dd")
+        #expect(tv.string == "\(imgLine)\nbottom")
+        // `dd` on the last line after an image (no trailing newline) works.
+        tv.setSelectedRange(NSRange(location: (imgLine as NSString).length + 1, length: 0))
+        tv.vimFeed("dd")
+        #expect(tv.string == imgLine)
     }
 }
