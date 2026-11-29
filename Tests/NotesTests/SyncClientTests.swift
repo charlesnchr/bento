@@ -30,10 +30,14 @@ private final class NotesStallingSyncStub: @unchecked Sendable {
     private var connections: [NWConnection] = []
     private var _wsAttempts = 0
     private var _pollFetches = 0
+    private var _restPuts = 0
+    private var _wsPuts = 0
 
     private(set) var port: UInt16 = 0
     var wsAttempts: Int { lock.withLock { _wsAttempts } }
     var pollFetches: Int { lock.withLock { _pollFetches } }
+    var restPuts: Int { lock.withLock { _restPuts } }
+    var wsPuts: Int { lock.withLock { _wsPuts } }
 
     init(
         stallSnapshots: Int,
@@ -155,6 +159,7 @@ private final class NotesStallingSyncStub: @unchecked Sendable {
             return
         }
         if reqLine.hasPrefix("PUT /v1/notes/") {
+            lock.withLock { _restPuts += 1 }
             putEntered?.signal()
             let hold = holdPut
             let replyBody = Data(putBody.utf8)
@@ -268,6 +273,7 @@ private final class NotesStallingSyncStub: @unchecked Sendable {
                             self.sendWsText(conn, snap)
                         }
                     } else if text.contains("\"type\":\"put\"") {
+                        self.lock.withLock { self._wsPuts += 1 }
                         self.wsPutReceived?.signal()
                         if let ack = self.wsAckPayload { self.sendWsText(conn, ack) }
                     }
@@ -994,7 +1000,8 @@ private func makeNotesTokenFile() throws -> URL {
         #expect(repo.notes["note-A"]?.seq == 11)
         #expect(repo.lastSeq == 13)
 
-        // Outcome 2 (server restored to seq 10 after B@13 replay): detects rollback (10 < 13) and resends B.
+        // Outcome 2 (server restored to seq 10 after B@13 replay, including across relaunch):
+        // detects rollback (10 < 13) and resends B.
         let repoR = MemoryRepo()
         let engineR = SyncEngine(repo: repoR)
         engineR.device = "MacA"
@@ -1008,11 +1015,15 @@ private func makeNotesTokenFile() throws -> URL {
         engineR.ack(id: "note-B", seq: 12, accepted: true, version: 200)
         #expect(repoR.lastSeq == 10)
         #expect(engineR.highWaterSeq == 13)
-        #expect(engineR.applySnapshot([], seq: 10))
+        // Fresh engine instance simulating app relaunch (confirmedSeq == nil, falls back to persisted note seqs).
+        let relaunched = SyncEngine(repo: repoR)
+        relaunched.device = "MacA"
+        #expect(relaunched.highWaterSeq == 13)
+        #expect(relaunched.applySnapshot([], seq: 10))
         #expect(repoR.lastSeq == 0)
         #expect(repoR.notes["note-B"]?.dirty == true)
-        #expect(!engineR.applySnapshot([], seq: 10))
-        #expect(engineR.notesToSend().contains(where: { $0.id == "note-B" }))
+        #expect(!relaunched.applySnapshot([], seq: 10))
+        #expect(relaunched.notesToSend().contains(where: { $0.id == "note-B" }))
 
         // Case 2 (putFailed replay)
         let repo2 = MemoryRepo()
@@ -1031,5 +1042,91 @@ private func makeNotesTokenFile() throws -> URL {
         engine2.putFailed(id: "note-B", version: 200)
         #expect(repo2.lastSeq == 10)
         #expect(engine2.highWaterSeq == 12)
+    }
+
+    @Test func zeroBaselineSnapshotRevalidatesAfterConcurrentRestPutAck() async throws {
+        final class Flag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = false
+            func get() -> Bool { lock.withLock { value } }
+            func set(_ v: Bool) { lock.withLock { value = v } }
+        }
+        let allowWs = Flag()
+        let firstWsUpgraded = DispatchSemaphore(value: 0)
+        let releaseFirstWsSnapshot = DispatchSemaphore(value: 0)
+        let holdSecondPoll = DispatchSemaphore(value: 0)
+        let stub = try NotesStallingSyncStub(
+            stallSnapshots: 0,
+            rejectWsProvider: { !allowWs.get() },
+            pollBody: #"{"notes":[],"seq":0}"#,
+            holdPollOnFetch: 2,
+            holdPoll: holdSecondPoll,
+            putBody: #"{"accepted":true,"note":{"id":"note-B","body":"local-B","created_at":2,"updated_at":150,"deleted":false,"device":"MacA","seq":2}}"#,
+            wsSnapshotWithSinceProvider: { attempt, since in
+                if attempt == 1 {
+                    return #"{"type":"snapshot","notes":[{"id":"note-A","body":"remote-A-1","created_at":3,"updated_at":100,"deleted":false,"device":"Other","seq":1}],"seq":1}"#
+                } else if since == 0 {
+                    return #"{"type":"snapshot","notes":[{"id":"note-A","body":"remote-A-1","created_at":3,"updated_at":100,"deleted":false,"device":"Other","seq":1},{"id":"note-B","body":"local-B","created_at":2,"updated_at":150,"deleted":false,"device":"MacA","seq":2}],"seq":2}"#
+                } else {
+                    return #"{"type":"snapshot","notes":[],"seq":2}"#
+                }
+            },
+            wsUpgradedOnAttempt: 1,
+            wsUpgraded: firstWsUpgraded,
+            holdWsSnapshotOnAttempt: 1,
+            holdWsSnapshot: releaseFirstWsSnapshot
+        )
+        let tokenURL = try makeNotesTokenFile()
+        let repo = MemoryRepo()
+        let engine = SyncEngine(repo: repo)
+        engine.device = "MacA"
+        var resets = 0
+        engine.onServerReset = { resets += 1 }
+        let client = SyncClient(engine: engine)
+        defer {
+            holdSecondPoll.signal()
+            releaseFirstWsSnapshot.signal()
+            client.stop()
+            stub.stop()
+            try? FileManager.default.removeItem(at: tokenURL)
+        }
+
+        // Empty initial poll at seq 0 enters Polling with lastSeq == 0 and highWaterSeq == 0.
+        client.configure(SyncSettings(enabled: true, server: "http://127.0.0.1:\(stub.port)", tokenFile: tokenURL.path))
+        let polling = await waitUntil(timeout: 15) {
+            client.status.state == .polling && stub.pollFetches >= 1 && client.status.lastSync != nil
+        }
+        #expect(polling)
+        #expect(repo.lastSeq == 0)
+        #expect(engine.highWaterSeq == 0)
+
+        // Start WS probe at baseline 0 and hold its snapshot at seq 1 (carrying note-A@1).
+        allowWs.set(true)
+        client.syncNow()
+        let gotFirstWs = await Task.detached { firstWsUpgraded.wait(timeout: .now() + 10) == .success }.value
+        #expect(gotFirstWs)
+
+        // Concurrent REST PUT for note-B is accepted at seq 2: highWaterSeq becomes 2 while lastSeq stays 0.
+        repo.save(local("note-B", "local-B", updated: 150, dirty: true))
+        client.localChange()
+        let putAcked = await waitUntil(timeout: 10) {
+            stub.restPuts == 1 && engine.highWaterSeq == 2 && repo.notes["note-B"]?.dirty == false
+        }
+        #expect(putAcked)
+        #expect(repo.lastSeq == 0)
+
+        // Release the older snapshot at seq 1: must revalidate from baseline 0 (not fire a false rollback),
+        // fetch unseen note-A@1, keep note-B clean, and not send note-B again.
+        releaseFirstWsSnapshot.signal()
+        let connected = await waitUntil(timeout: 10) {
+            client.status.state == .connected && repo.notes["note-A"]?.body == "remote-A-1"
+        }
+        #expect(connected)
+        #expect(resets == 0)
+        #expect(repo.notes["note-A"]?.seq == 1)
+        #expect(repo.notes["note-B"]?.dirty == false)
+        #expect(repo.lastSeq == 2)
+        #expect(stub.restPuts == 1)
+        #expect(stub.wsPuts == 0)
     }
 }

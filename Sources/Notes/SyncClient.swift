@@ -370,7 +370,7 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
             wsInflight.removeAll()
             let notes = (obj["notes"] as? [Any] ?? []).compactMap(NoteWire.decode)
             let seq = (obj["seq"] as? NSNumber)?.int64Value ?? 0
-            let needRevalidate = helloBaselineSeq > 0 && seq < engine.highWaterSeq && seq >= helloBaselineSeq
+            let needRevalidate = seq < engine.highWaterSeq && seq >= helloBaselineSeq
             let missedPending = pendingSince.map { helloSinceSeq > $0 } ?? false
             if needRevalidate || missedPending {
                 // Either a concurrent REST PUT ack raised highWaterSeq while this hello was in flight,
@@ -728,7 +728,7 @@ final class SyncClient: NSObject, URLSessionWebSocketDelegate {
                 }
                 let notes = (obj["notes"] as? [Any] ?? []).compactMap(NoteWire.decode)
                 let seq = (obj["seq"] as? NSNumber)?.int64Value ?? 0
-                let needRevalidate = baseline > 0 && seq < self.engine.highWaterSeq && seq >= baseline
+                let needRevalidate = seq < self.engine.highWaterSeq && seq >= baseline
                 let missedPending = self.pendingSince.map { since > $0 } ?? false
                 if needRevalidate || missedPending {
                     // Either a concurrent REST PUT ack raised highWaterSeq while this poll was in flight,

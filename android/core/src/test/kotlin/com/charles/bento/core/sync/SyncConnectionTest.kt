@@ -1569,7 +1569,7 @@ class SyncConnectionTest {
             assertEquals(11L, onEngine { repo.note("note-A")?.seq })
             assertEquals(13L, onEngine { repo.lastSeq })
 
-            // Outcome 2 (server restored to seq 10 after B@13 replay, even across relaunch):
+            // Outcome 2 (server restored to seq 10 after B@13 replay, including across relaunch):
             // rollback must be detected and B marked dirty so it is resent to the restored server.
             val repoR = com.charles.bento.core.notes.InMemoryNoteRepository()
             val engineR = com.charles.bento.core.notes.SyncEngine(repoR).also { it.device = "A" }
@@ -1588,12 +1588,15 @@ class SyncConnectionTest {
             engineR.ack(id = "note-B", seq = 12, accepted = true, version = 200)
             assertEquals(10L, repoR.lastSeq)
             assertEquals(13L, engineR.highWaterSeq)
+            // Fresh engine instance simulating app relaunch (confirmedSeq == null, falls back to persisted note seqs).
+            val relaunched = com.charles.bento.core.notes.SyncEngine(repoR).also { it.device = "A" }
+            assertEquals(13L, relaunched.highWaterSeq)
             // Restored server returns seq 10: must detect rollback (10 < 13) and queue note-B for resend.
-            assertTrue(engineR.applySnapshot(emptyList(), seq = 10))
+            assertTrue(relaunched.applySnapshot(emptyList(), seq = 10))
             assertEquals(0L, repoR.lastSeq)
             assertEquals(true, repoR.note("note-B")?.dirty)
-            assertFalse(engineR.applySnapshot(emptyList(), seq = 10))
-            assertTrue(engineR.notesToSend().any { it.id == "note-B" })
+            assertFalse(relaunched.applySnapshot(emptyList(), seq = 10))
+            assertTrue(relaunched.notesToSend().any { it.id == "note-B" })
 
             // Case 2 (putFailed replay): second in-flight PUT fails with 413; fetch cursor stays 10 while highWaterSeq tracks 12.
             val repo2 = com.charles.bento.core.notes.InMemoryNoteRepository()
@@ -1615,6 +1618,85 @@ class SyncConnectionTest {
             assertEquals(12L, engine2.highWaterSeq)
         } finally {
             holdPoll2.countDown()
+            stub.stop()
+        }
+    }
+
+    @Test
+    fun zeroBaselineSnapshotRevalidatesAfterConcurrentRestPutAck() = runBlocking {
+        val allowWs = java.util.concurrent.atomic.AtomicBoolean(false)
+        val firstWsUpgraded = java.util.concurrent.CountDownLatch(1)
+        val releaseFirstWsSnapshot = java.util.concurrent.CountDownLatch(1)
+        val holdSecondPoll = java.util.concurrent.CountDownLatch(1)
+        val stub = StallingSyncStub(
+            stallSnapshots = 0,
+            rejectWsProvider = { !allowWs.get() },
+            pollBody = """{"notes":[],"seq":0}""",
+            holdPollOnFetch = 2,
+            holdPollBody = holdSecondPoll,
+            putStatusCode = 200,
+            putBody = """{"accepted":true,"note":{"id":"note-B","body":"local-B","created_at":2,"updated_at":150,"deleted":false,"device":"A","seq":2}}""",
+            wsSnapshotWithSinceProvider = { attempt, since ->
+                if (attempt == 1) {
+                    """{"type":"snapshot","notes":[{"id":"note-A","body":"remote-A-1","created_at":3,"updated_at":100,"deleted":false,"device":"Other","seq":1}],"seq":1}"""
+                } else if (since == 0L) {
+                    """{"type":"snapshot","notes":[{"id":"note-A","body":"remote-A-1","created_at":3,"updated_at":100,"deleted":false,"device":"Other","seq":1},{"id":"note-B","body":"local-B","created_at":2,"updated_at":150,"deleted":false,"device":"A","seq":2}],"seq":2}"""
+                } else {
+                    """{"type":"snapshot","notes":[],"seq":2}"""
+                }
+            },
+            wsUpgradedOnAttempt = 1,
+            wsUpgraded = firstWsUpgraded,
+            holdWsSnapshotOnAttempt = 1,
+            holdWsSnapshot = releaseFirstWsSnapshot,
+        )
+        try {
+            val repo = com.charles.bento.core.notes.InMemoryNoteRepository()
+            val notesSync = com.charles.bento.core.notes.NotesCollectionSync(repo, "A")
+            var resets = 0
+            notesSync.engine.onServerReset = { resets++ }
+            val conn = SyncConnection(
+                notesSync, http, scope,
+                { SyncEndpoint("http://127.0.0.1:${stub.port}", token) },
+            ).also { connections += it }
+
+            onEngine { conn.start() }
+            waitFor("polling at seq 0", timeoutMs = 20_000) {
+                conn.status.value.state == SyncState.Polling && stub.pollFetches >= 1 && conn.status.value.lastSync != null
+            }
+            assertEquals(0L, onEngine { repo.lastSeq })
+            assertEquals(0L, onEngine { notesSync.engine.highWaterSeq })
+
+            // Start WS probe at baseline 0 and hold its snapshot at seq 1 (carrying note-A@1).
+            allowWs.set(true)
+            onEngine { conn.syncNow() }
+            assertTrue(firstWsUpgraded.await(10, TimeUnit.SECONDS), "expected WS attempt 1 upgrade")
+
+            // Concurrent REST PUT for note-B is accepted at seq 2: highWaterSeq becomes 2 while lastSeq stays 0.
+            onEngine {
+                repo.save(com.charles.bento.core.notes.Note(id = "note-B", body = "local-B", createdAt = 2, updatedAt = 150, dirty = true))
+                conn.localChange()
+            }
+            waitFor("REST PUT accepted at seq 2", timeoutMs = 10_000) {
+                stub.restPuts == 1 && notesSync.engine.highWaterSeq == 2L && repo.note("note-B")?.dirty == false
+            }
+            assertEquals(0L, onEngine { repo.lastSeq })
+
+            // Release older snapshot at seq 1: must revalidate from baseline 0 (no false rollback),
+            // fetch unseen note-A@1, keep note-B clean, and not send note-B again.
+            releaseFirstWsSnapshot.countDown()
+            waitFor("WS connected with unseen note-A", timeoutMs = 10_000) {
+                conn.status.value.isLive && repo.note("note-A")?.body == "remote-A-1"
+            }
+            assertEquals(0, onEngine { resets }, "zero-baseline revalidation must not fire a server reset")
+            assertEquals(1L, onEngine { repo.note("note-A")?.seq })
+            assertEquals(false, onEngine { repo.note("note-B")?.dirty })
+            assertEquals(2L, onEngine { repo.lastSeq })
+            assertEquals(1, stub.restPuts)
+            assertEquals(0, stub.wsPuts)
+        } finally {
+            holdSecondPoll.countDown()
+            releaseFirstWsSnapshot.countDown()
             stub.stop()
         }
     }
@@ -1661,6 +1743,10 @@ private class StallingSyncStub(
     @Volatile var firstStalledSawEof = false
         private set
     @Volatile var pollFetches = 0
+        private set
+    @Volatile var restPuts = 0
+        private set
+    @Volatile var wsPuts = 0
         private set
     @Volatile private var stopped = false
     private val sockets = java.util.Collections.synchronizedList(mutableListOf<java.net.Socket>())
@@ -1721,6 +1807,7 @@ private class StallingSyncStub(
                 return
             }
             if (reqLine.startsWith("PUT /v1/")) {
+                restPuts++
                 putEntered?.countDown()
                 holdPut?.await(10, TimeUnit.SECONDS)
                 val body = putBody.toByteArray()
@@ -1857,10 +1944,13 @@ private class StallingSyncStub(
                     }
                     while (!stopped) {
                         val msg = readWsText() ?: break
-                        if (msg.contains("\"type\":\"put\"") && wsAckPayload != null) {
-                            wsPutReceived?.countDown()
-                            holdWsAck?.await(10, TimeUnit.SECONDS)
-                            writeWsText(wsAckPayload)
+                        if (msg.contains("\"type\":\"put\"")) {
+                            wsPuts++
+                            if (wsAckPayload != null) {
+                                wsPutReceived?.countDown()
+                                holdWsAck?.await(10, TimeUnit.SECONDS)
+                                writeWsText(wsAckPayload)
+                            }
                         }
                     }
                 }

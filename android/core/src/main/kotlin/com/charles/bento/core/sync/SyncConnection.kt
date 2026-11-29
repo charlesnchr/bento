@@ -330,7 +330,7 @@ class SyncConnection(
                 wsInflight.clear()
                 val docs = (obj["notes"] as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }
                 val seq = obj.wireLong("seq") ?: 0
-                val needRevalidate = helloBaselineSeq > 0L && seq < sync.highWaterSeq && seq >= helloBaselineSeq
+                val needRevalidate = seq < sync.highWaterSeq && seq >= helloBaselineSeq
                 val missedPending = pendingSince?.let { helloSinceSeq > it } == true
                 if (needRevalidate || missedPending) {
                     // Either a concurrent REST PUT ack raised highWaterSeq while this hello was in flight,
@@ -683,7 +683,7 @@ class SyncConnection(
                     val baseline = sync.highWaterSeq
                     var r = fetchSince(since)
                     if (status.value.state != SyncState.Polling) return@launch
-                    val needRevalidate = r is Fetch.Ok && baseline > 0L && r.seq < sync.highWaterSeq && r.seq >= baseline
+                    val needRevalidate = r is Fetch.Ok && r.seq < sync.highWaterSeq && r.seq >= baseline
                     val missedPending = r is Fetch.Ok && pendingSince?.let { since > it } == true
                     if (needRevalidate || missedPending) {
                         // Either a concurrent REST PUT ack raised highWaterSeq while this poll was in flight,
