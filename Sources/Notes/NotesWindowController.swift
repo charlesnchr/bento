@@ -26,6 +26,7 @@ final class NotesWindowController: NSObject, NSWindowDelegate, NSTextViewDelegat
     private var footerHeight: NSLayoutConstraint!
     let palette = PalettePanel()
     private let inlineMenu = InlineMenu()
+    private var imagePreview: NoteImagePreviewController?
     private enum InlineTrigger { case slash, emoji }
     private var inline: (kind: InlineTrigger, start: Int)?
 
@@ -215,15 +216,87 @@ final class NotesWindowController: NSObject, NSWindowDelegate, NSTextViewDelegat
         let images = controller.images, imageSync = controller.imageSync
         styler.imageSize = { images.size($0) }
         layoutManager.image = { imageSync.image($0) }
+        layoutManager.imageAvailable = { images.has($0) }
         layoutManager.imageLoading = { imageSync.isLoading($0) }
         textView.onImages = { [weak self] in self?.insertImages($0) }
+        textView.imageData = { images.data($0) }
+        textView.imageForHash = { imageSync.image($0) }
+        textView.imageExportURL = { images.exportURL($0) }
+        textView.onCopyImage = { [weak self] hash in self?.copyImage(hash) }
+        textView.onSaveImage = { [weak self] hash in self?.saveImage(hash) }
+        textView.onOpenImageExternally = { [weak self] hash in self?.openImageExternally(hash) }
+        textView.onPreviewImage = { [weak self] hash in self?.previewImage(hash) }
+        textView.onRetryImage = { [weak self] hash in self?.controller.imageSync.retryFetch(hash) }
+        textView.onShareImage = { [weak self] hash, rect in self?.shareImage(hash, from: rect) }
+        textView.onDeleteImage = { [weak self] full, content in self?.deleteImage(fullRange: full, contentRange: content) }
         NotificationCenter.default.publisher(for: NoteImageStore.didLoad)
             .sink { [weak self] n in
                 guard let self, let hash = n.object as? String else { return }
                 self.styler.restyleImages(self.storage, hash: hash)
                 self.textView.needsDisplay = true
+                self.imagePreview?.refreshIfShowing(hash: hash)
+                if self.settings.autoResize { self.autoResize() }
             }
             .store(in: &cancellables)
+    }
+
+    func copyImage(_ hash: String) {
+        guard let data = controller.images.data(hash), NoteImage.copyToPasteboard(data: data) else {
+            NSSound.beep()
+            return
+        }
+        HUD.show("Copied Image", symbol: "doc.on.clipboard")
+    }
+
+    func saveImage(_ hash: String, in parentWindow: NSWindow? = nil) {
+        guard let data = controller.images.data(hash) else { NSSound.beep(); return }
+        let mime = NoteImage.mimeType(data) ?? "image/png"
+        let ext = NoteImage.fileExtension(forMime: mime)
+        let save = NSSavePanel()
+        save.nameFieldStringValue = "image-\(hash.prefix(8)).\(ext)"
+        save.allowedContentTypes = [NoteImage.utType(forMime: mime)]
+        save.canCreateDirectories = true
+        save.beginSheetModal(for: parentWindow ?? panel) { resp in
+            guard resp == .OK, let url = save.url else { return }
+            do { try data.write(to: url, options: .atomic) } catch {
+                NSAlert(error: error).runModal()
+            }
+        }
+    }
+
+    func openImageExternally(_ hash: String) {
+        guard let url = controller.images.exportURL(hash) else { NSSound.beep(); return }
+        NSWorkspace.shared.open(url)
+    }
+
+    func shareImage(_ hash: String, from rect: NSRect) {
+        guard let url = controller.images.exportURL(hash) else { NSSound.beep(); return }
+        let picker = NSSharingServicePicker(items: [url])
+        picker.show(relativeTo: rect, of: textView, preferredEdge: .maxY)
+    }
+
+    func previewImage(_ hash: String) {
+        let hashes = NoteImage.hashes(in: storage.string)
+        let list = hashes.contains(hash) ? hashes : [hash]
+        let images = controller.images, imageSync = controller.imageSync
+        let preview = imagePreview ?? NoteImagePreviewController()
+        imagePreview = preview
+        preview.onCopy = { [weak self] h in self?.copyImage(h) }
+        preview.onSave = { [weak self, weak preview] h in self?.saveImage(h, in: preview?.window) }
+        preview.onOpenExternally = { [weak self] h in self?.openImageExternally(h) }
+        preview.onClose = { [weak self] in
+            guard let self, self.panel.isVisible else { return }
+            self.panel.makeKey()
+            self.panel.makeFirstResponder(self.textView)
+        }
+        preview.show(hashes: list, selectedHash: hash, relativeTo: panel,
+                     image: { imageSync.image($0) }, data: { images.data($0) })
+    }
+
+    func deleteImage(fullRange: NSRange, contentRange: NSRange) {
+        let text = textView.string as NSString
+        guard NSMaxRange(fullRange) <= text.length, NSMaxRange(contentRange) <= text.length else { return }
+        textView.apply(NoteImage.removal(text, fullRange: fullRange, contentRange: contentRange))
     }
 
     /// The text container's width, which images are scaled down to.
@@ -350,6 +423,7 @@ final class NotesWindowController: NSObject, NSWindowDelegate, NSTextViewDelegat
     /// `app`: hand focus to it (see `AppActivation.orderOut`).
     func hide(activating app: NSRunningApplication? = nil) {
         closeInline()
+        imagePreview?.close()
         palette.close()
         controller.flushPendingSave()
         AppActivation.orderOut(panel, activating: app)
@@ -370,6 +444,7 @@ final class NotesWindowController: NSObject, NSWindowDelegate, NSTextViewDelegat
     /// Loads a note into the editor.
     func load(_ note: Note, selection: NSRange?) {
         closeInline()
+        imagePreview?.close()
         if textView.hasMarkedText() { textView.unmarkText() } // the IME's range would point into the old text
         textView.breakUndoCoalescing() // typing in the previous note must not continue into this one
         saveFolds()
@@ -627,10 +702,78 @@ final class NotesWindowController: NSObject, NSWindowDelegate, NSTextViewDelegat
 
     func textView(_ textView: NSTextView, willChangeSelectionFromCharacterRange old: NSRange, toCharacterRange new: NSRange) -> NSRange {
         guard !loadingNote else { return new }
+        return adjustSelection(new, from: old)
+    }
+
+    private func isImageLine(at lineStart: Int) -> Bool {
+        guard lineStart >= 0, lineStart < storage.length,
+              let d = storage.attribute(.notesBlock, at: lineStart, effectiveRange: nil) as? BlockDecoration,
+              case .image = d.kind else { return false }
+        return true
+    }
+
+    private func adjustSelection(_ new: NSRange, from old: NSRange) -> NSRange {
+        let text = storage.string as NSString
         // never on hidden lines: a caret skips them, a selection reaching into them covers them
-        let adjusted = styler.folds.adjust(new, from: old, in: storage.string as NSString).range
+        let folded = styler.folds.adjust(new, from: old, in: text).range
+        let adjusted = textView.vimCapturesKeys
+            ? folded
+            : Self.adjustImageSelection(folded, from: old, in: text, isImageLine: isImageLine(at:))
         guard adjusted.length == 0 else { return adjusted }
         return NSRange(location: snap(adjusted.location, previous: old.location) ?? adjusted.location, length: 0)
+    }
+
+    /// Keeps selections atomic around image lines: a caret stepping onto an image selects the
+    /// whole image; moving out of a selected image steps onto the neighbouring line; range
+    /// selections never split an image line's markdown.
+    static func adjustImageSelection(_ new: NSRange, from old: NSRange, in text: NSString, isImageLine: (Int) -> Bool) -> NSRange {
+        guard text.length > 0 else { return new }
+        func imageBounds(at loc: Int) -> (full: NSRange, content: NSRange)? {
+            let probe: Int
+            if loc < text.length {
+                probe = loc
+            } else if loc == text.length, text.character(at: text.length - 1) != 10 {
+                probe = text.length - 1
+            } else {
+                return nil
+            }
+            let full = text.lineRange(for: NSRange(location: probe, length: 0))
+            guard isImageLine(full.location) else { return nil }
+            return (full, MarkdownParser.contentRange(full, in: text))
+        }
+
+        if new.length == 0 {
+            guard let img = imageBounds(at: new.location) else { return new }
+            if old == img.content {
+                if new.location == img.content.location {
+                    if img.content.location > 0 {
+                        let prev = img.content.location - 1
+                        if let prevImg = imageBounds(at: prev) { return prevImg.content }
+                        return NSRange(location: prev, length: 0)
+                    }
+                    return img.content
+                }
+                if new.location == NSMaxRange(img.content) {
+                    if img.full.length > img.content.length {
+                        let next = NSMaxRange(img.full)
+                        if let nextImg = imageBounds(at: next) { return nextImg.content }
+                        return NSRange(location: next, length: 0)
+                    }
+                    return img.content
+                }
+            }
+            return img.content
+        }
+
+        var start = new.location
+        var end = NSMaxRange(new)
+        if let img = imageBounds(at: start), start > img.content.location, start < NSMaxRange(img.content) {
+            start = img.content.location
+        }
+        if end > start, let img = imageBounds(at: end - 1), end > img.content.location, end < NSMaxRange(img.content) {
+            end = NSMaxRange(img.content)
+        }
+        return NSRange(location: start, length: max(0, end - start))
     }
 
     /// The user's edits never change hidden text piecemeal: an edit must leave a collapsed
@@ -725,6 +868,40 @@ final class NotesWindowController: NSObject, NSWindowDelegate, NSTextViewDelegat
             default: break
             }
         }
+        if !tv.vimCapturesKeys, let img = tv.selectedSingleImage() {
+            switch sel {
+            case #selector(NSResponder.deleteBackward(_:)), #selector(NSResponder.deleteForward(_:)):
+                deleteImage(fullRange: img.fullRange, contentRange: img.contentRange)
+                return true
+            case #selector(NSResponder.insertNewline(_:)):
+                let shift = NSApp.currentEvent?.modifierFlags.contains(.shift) == true
+                if shift {
+                    tv.apply(EditResult(edits: [TextEdit(range: NSRange(location: img.contentRange.location, length: 0), replacement: "\n")],
+                                        selection: NSRange(location: img.contentRange.location, length: 0)))
+                } else {
+                    let after = NSMaxRange(img.contentRange)
+                    tv.apply(EditResult(edits: [TextEdit(range: NSRange(location: after, length: 0), replacement: "\n")],
+                                        selection: NSRange(location: after + 1, length: 0)))
+                }
+                return true
+            case #selector(NSResponder.moveLeft(_:)), #selector(NSResponder.moveUp(_:)):
+                if img.contentRange.location > 0 {
+                    let target = adjustSelection(NSRange(location: img.contentRange.location - 1, length: 0), from: range)
+                    tv.setSelectedRange(target)
+                    tv.scrollRangeToVisible(target)
+                }
+                return true
+            case #selector(NSResponder.moveRight(_:)), #selector(NSResponder.moveDown(_:)):
+                if img.fullRange.length > img.contentRange.length {
+                    let target = adjustSelection(NSRange(location: NSMaxRange(img.fullRange), length: 0), from: range)
+                    tv.setSelectedRange(target)
+                    tv.scrollRangeToVisible(target)
+                }
+                return true
+            default:
+                break
+            }
+        }
         switch sel {
         case #selector(NSResponder.insertNewline(_:)):
             if NSApp.currentEvent?.modifierFlags.contains(.shift) == true { return false }
@@ -738,11 +915,23 @@ final class NotesWindowController: NSObject, NSWindowDelegate, NSTextViewDelegat
             if let r = MarkdownCommands.indent(text, selection: range, outdent: true) { tv.apply(r) }
             return true
         case #selector(NSResponder.deleteBackward(_:)):
+            if !tv.vimCapturesKeys, range.length == 0, range.location > 0, text.character(at: range.location - 1) == 10,
+               let prevImg = layoutManager.imageLayout(forParagraphAt: range.location - 1) {
+                tv.setSelectedRange(prevImg.contentRange)
+                tv.scrollRangeToVisible(prevImg.contentRange)
+                return true
+            }
             // (first: a heading right after a collapsed section keeps its marker)
             if let r = styler.folds.backspace(text, selection: range) { applyFoldEdit(r); return true }
             if let r = MarkdownCommands.backspace(text, selection: range) { tv.apply(r); return true }
             return false
         case #selector(NSResponder.deleteForward(_:)):
+            if !tv.vimCapturesKeys, range.length == 0, range.location < text.length, text.character(at: range.location) == 10,
+               range.location + 1 < text.length, let nextImg = layoutManager.imageLayout(forParagraphAt: range.location + 1) {
+                tv.setSelectedRange(nextImg.contentRange)
+                tv.scrollRangeToVisible(nextImg.contentRange)
+                return true
+            }
             if let r = styler.folds.deleteForward(text, selection: range) { applyFoldEdit(r); return true }
             if let r = MarkdownCommands.deleteForward(text, selection: range) { tv.apply(r); return true }
             return false

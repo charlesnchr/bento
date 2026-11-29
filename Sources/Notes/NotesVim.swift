@@ -254,6 +254,7 @@ extension NoteTextView: VimHost {
             return NSRect(x: origin.x, y: origin.y, width: w, height: vimLineHeight)
         }
         if loc < ts.length {
+            if let lm = notesLayoutManager, lm.imageLayout(forParagraphAt: loc) != nil { return nil }
             let chars = text.rangeOfComposedCharacterSequence(at: loc)
             let glyphs = lm.glyphRange(forCharacterRange: chars, actualCharacterRange: nil)
             let line = lm.lineFragmentRect(forGlyphAt: glyphs.location, effectiveRange: nil)

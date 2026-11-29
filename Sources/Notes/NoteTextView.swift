@@ -1,5 +1,6 @@
 import AppKit
 import UniformTypeIdentifiers
+import BentoCore
 
 /// The editor: plain-markdown NSTextView (TextKit 1) with markdown input rules,
 /// clickable checkboxes, ⌘-click links and markdown/HTML copy.
@@ -10,7 +11,20 @@ final class NoteTextView: NSTextView {
     var onToggleHeading: ((Int) -> Void)?
     /// Images pasted or dropped at the selection.
     var onImages: (([ImageSource]) -> Void)?
+    /// Image data, preview, and export URL providers (wired by NotesWindowController).
+    var imageData: ((String) -> Data?)?
+    var imageForHash: ((String) -> NSImage?)?
+    var imageExportURL: ((String) -> URL?)?
+    var onCopyImage: ((String) -> Void)?
+    var onSaveImage: ((String) -> Void)?
+    var onOpenImageExternally: ((String) -> Void)?
+    var onPreviewImage: ((String) -> Void)?
+    var onRetryImage: ((String) -> Void)?
+    var onShareImage: ((String, NSRect) -> Void)?
+    var onDeleteImage: ((NSRange, NSRange) -> Void)?
     var placeholder = "Start writing…"
+    private var pendingImageDrag: (hash: String, start: NSPoint)?
+    private var draggingImage = false
     /// Vim keybindings, while they're on (`notes.vimMode`); see NotesVim.swift.
     var vim: VimEngine? {
         didSet {
@@ -63,6 +77,14 @@ final class NoteTextView: NSTextView {
 
     override func keyDown(with event: NSEvent) {
         if let vim, vimKeyDown(event, vim) { return }
+        if !hasMarkedText(),
+           event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
+           event.characters == " ",
+           let img = selectedSingleImage(),
+           imageData?(img.hash) != nil {
+            onPreviewImage?(img.hash)
+            return
+        }
         super.keyDown(with: event)
     }
 
@@ -70,7 +92,10 @@ final class NoteTextView: NSTextView {
 
     override func setSelectedRanges(_ ranges: [NSValue], affinity: NSSelectionAffinity, stillSelecting: Bool) {
         let block = vim == nil ? nil : vimCursorRect()
+        let oldImageRects = imageRects(overlapping: selectedRange())
         super.setSelectedRanges(ranges, affinity: affinity, stillSelecting: stillSelecting)
+        let newImageRects = imageRects(overlapping: selectedRange())
+        for r in oldImageRects + newImageRects { setNeedsDisplay(r.insetBy(dx: -4, dy: -4)) }
         guard vim != nil else { return }
         for r in [block, vimCursorRect()].compactMap({ $0 }) { setNeedsDisplay(r.insetBy(dx: -2, dy: -2)) }
     }
@@ -93,6 +118,7 @@ final class NoteTextView: NSTextView {
     // MARK: Mouse
 
     override func mouseDown(with event: NSEvent) {
+        pendingImageDrag = nil
         let p = convert(event.locationInWindow, from: nil)
         if let lineStart = checkbox(at: p) {
             onToggleTask?(lineStart, event.modifierFlags.contains(.command))
@@ -108,16 +134,115 @@ final class NoteTextView: NSTextView {
             NSWorkspace.shared.open(url)
             return
         }
+        if event.clickCount == 1, let overlay = imageOverlayHit(at: p) {
+            window?.makeFirstResponder(self)
+            switch overlay.button {
+            case .copy: onCopyImage?(overlay.layout.hash)
+            case .preview: onPreviewImage?(overlay.layout.hash)
+            }
+            return
+        }
+        if let hit = imageHit(at: p) {
+            window?.makeFirstResponder(self)
+            if event.clickCount >= 2 {
+                if !vimCapturesKeys { setSelectedRange(hit.contentRange) }
+                if hit.loaded { onPreviewImage?(hit.hash) }
+                return
+            }
+            if vimCapturesKeys {
+                setSelectedRange(NSRange(location: hit.contentRange.location, length: 0))
+                return
+            }
+            if event.modifierFlags.contains(.shift) {
+                let cur = selectedRange()
+                let start = min(cur.location, hit.contentRange.location)
+                let end = max(NSMaxRange(cur), NSMaxRange(hit.contentRange))
+                setSelectedRange(NSRange(location: start, length: end - start))
+            } else {
+                setSelectedRange(hit.contentRange)
+                if hit.loaded { pendingImageDrag = (hit.hash, p) }
+            }
+            return
+        }
         super.mouseDown(with: event)
     }
 
-    /// Chevrons and checkboxes work on the first click into the window when it isn't key.
+    override func mouseDragged(with event: NSEvent) {
+        if let drag = pendingImageDrag {
+            let p = convert(event.locationInWindow, from: nil)
+            if hypot(p.x - drag.start.x, p.y - drag.start.y) >= 5 {
+                pendingImageDrag = nil
+                if let url = imageExportURL?(drag.hash) {
+                    let item = NSDraggingItem(pasteboardWriter: url as NSURL)
+                    let preview = imageForHash?(drag.hash) ?? NSImage(contentsOf: url) ?? NSImage()
+                    let maxSide: CGFloat = 160
+                    let scale = preview.size.width > 0 ? min(1, maxSide / max(preview.size.width, preview.size.height)) : 1
+                    let size = NSSize(width: max(24, preview.size.width * scale), height: max(24, preview.size.height * scale))
+                    item.setDraggingFrame(NSRect(x: p.x - size.width / 2, y: p.y - size.height / 2, width: size.width, height: size.height), contents: preview)
+                    draggingImage = true
+                    beginDraggingSession(with: [item], event: event, source: self)
+                }
+                return
+            }
+            return
+        }
+        super.mouseDragged(with: event)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        pendingImageDrag = nil
+        super.mouseUp(with: event)
+    }
+
+    override func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+        if draggingImage { return context == .outsideApplication ? [.copy] : [] }
+        return super.draggingSession(session, sourceOperationMaskFor: context)
+    }
+
+    override func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        draggingImage = false
+        super.draggingSession(session, endedAt: screenPoint, operation: operation)
+    }
+
+    /// Chevrons, checkboxes and images work on the first click into the window when it isn't key.
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
         if let event {
             let p = convert(event.locationInWindow, from: nil)
-            if foldChevron(at: p) != nil || checkbox(at: p) != nil { return true }
+            if foldChevron(at: p) != nil || checkbox(at: p) != nil || imageHit(at: p) != nil { return true }
         }
         return super.acceptsFirstMouse(for: event)
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let p = convert(event.locationInWindow, from: nil)
+        guard let hit = imageHit(at: p) else { return super.menu(for: event) }
+        if !vimCapturesKeys {
+            let sel = selectedRange()
+            if sel.length == 0 || !NSLocationInRange(hit.contentRange.location, sel) || sel == hit.contentRange {
+                setSelectedRange(hit.contentRange)
+            }
+        }
+        let viewRect = hit.rect.offsetBy(dx: textContainerOrigin.x, dy: textContainerOrigin.y)
+        let menu = NSMenu()
+        if hit.loaded {
+            menu.addItem(ClosureMenuItem(title: "Copy Image") { [weak self] in self?.onCopyImage?(hit.hash) })
+            menu.addItem(ClosureMenuItem(title: "Cut Image") { [weak self] in
+                self?.onCopyImage?(hit.hash)
+                self?.onDeleteImage?(hit.fullRange, hit.contentRange)
+            })
+            menu.addItem(ClosureMenuItem(title: "View Full Size") { [weak self] in self?.onPreviewImage?(hit.hash) })
+            menu.addItem(ClosureMenuItem(title: "Save Image…") { [weak self] in self?.onSaveImage?(hit.hash) })
+            menu.addItem(ClosureMenuItem(title: "Open in Preview") { [weak self] in self?.onOpenImageExternally?(hit.hash) })
+            menu.addItem(ClosureMenuItem(title: "Share…") { [weak self] in self?.onShareImage?(hit.hash, viewRect) })
+        } else {
+            let copyItem = NSMenuItem(title: "Copy Image", action: nil, keyEquivalent: "")
+            copyItem.isEnabled = false
+            menu.addItem(copyItem)
+            menu.addItem(ClosureMenuItem(title: "Retry Download") { [weak self] in self?.onRetryImage?(hit.hash) })
+        }
+        menu.addItem(.separator())
+        menu.addItem(ClosureMenuItem(title: "Delete Image") { [weak self] in self?.onDeleteImage?(hit.fullRange, hit.contentRange) })
+        return menu
     }
 
     private func charIndex(at viewPoint: NSPoint) -> Int? {
@@ -181,6 +306,63 @@ final class NoteTextView: NSTextView {
         return best.map { ($0.start, $0.target) }
     }
 
+    /// Image whose rendered box contains `viewPoint`, or nil.
+    func imageHit(at viewPoint: NSPoint) -> NotesLayoutManager.ImageLayout? {
+        guard let lm = notesLayoutManager, let ts = textStorage, ts.length > 0, let tc = textContainer else { return nil }
+        let origin = textContainerOrigin
+        let pt = NSPoint(x: viewPoint.x - origin.x, y: viewPoint.y - origin.y)
+        let band = NSRect(x: 0, y: max(0, pt.y - 2), width: max(1, tc.size.width), height: 4)
+        lm.ensureLayout(forBoundingRect: band, in: tc)
+        let glyphs = lm.glyphRange(forBoundingRect: band, in: tc)
+        guard glyphs.length > 0 else { return nil }
+        let chars = lm.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
+        let text = ts.string as NSString
+        var loc = text.paragraphRange(for: NSRange(location: min(chars.location, text.length - 1), length: 0)).location
+        while loc < text.length, loc <= NSMaxRange(chars) {
+            let para = text.paragraphRange(for: NSRange(location: loc, length: 0))
+            if let layout = lm.imageLayout(forParagraphAt: loc), layout.rect.contains(pt) {
+                return layout
+            }
+            if para.length == 0 { break }
+            loc = NSMaxRange(para)
+        }
+        return nil
+    }
+
+    /// Hover action button (Copy / View Full Size) under `viewPoint`, if any.
+    func imageOverlayHit(at viewPoint: NSPoint) -> (layout: NotesLayoutManager.ImageLayout, button: NotesLayoutManager.ImageOverlayButton)? {
+        guard let hit = imageHit(at: viewPoint), hit.loaded, let lm = notesLayoutManager else { return nil }
+        let pt = NSPoint(x: viewPoint.x - textContainerOrigin.x, y: viewPoint.y - textContainerOrigin.y)
+        for (button, rect) in lm.imageOverlayButtons(for: hit.rect) where rect.contains(pt) {
+            return (hit, button)
+        }
+        return nil
+    }
+
+    /// The single selected image when `selectedRange()` covers exactly one image line.
+    func selectedSingleImage() -> NotesLayoutManager.ImageLayout? {
+        let sel = selectedRange()
+        guard sel.length > 0, let lm = notesLayoutManager, let ts = textStorage, sel.location < ts.length,
+              let layout = lm.imageLayout(forParagraphAt: sel.location) else { return nil }
+        return (sel == layout.contentRange || sel == layout.fullRange) ? layout : nil
+    }
+
+    /// Rendered view-coordinate rects of all image lines overlapping `range`.
+    private func imageRects(overlapping range: NSRange) -> [NSRect] {
+        guard let lm = notesLayoutManager, let ts = textStorage, ts.length > 0 else { return [] }
+        let loc = min(range.location, ts.length - 1)
+        let clamped = NSIntersectionRange(NSRange(location: loc, length: max(1, range.length)), NSRange(location: 0, length: ts.length))
+        guard clamped.length > 0 else { return [] }
+        let origin = textContainerOrigin
+        var out: [NSRect] = []
+        ts.enumerateAttribute(.notesBlock, in: clamped, options: []) { v, r, _ in
+            guard let d = v as? BlockDecoration, case .image = d.kind,
+                  let layout = lm.imageLayout(forParagraphAt: r.location) else { return }
+            out.append(layout.rect.offsetBy(dx: origin.x, dy: origin.y))
+        }
+        return out
+    }
+
     func link(at viewPoint: NSPoint) -> URL? {
         guard let i = charIndex(at: viewPoint), let s = textStorage?.attribute(.notesLink, at: i, effectiveRange: nil) as? String else { return nil }
         return URL(string: s.contains("://") || s.hasPrefix("mailto:") ? s : "https://" + s)
@@ -189,8 +371,15 @@ final class NoteTextView: NSTextView {
     override func mouseMoved(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
         setHoveredHeading(headingLine(at: p))
-        if checkbox(at: p) != nil || foldChevron(at: p) != nil || (event.modifierFlags.contains(.command) && link(at: p) != nil) {
+        let imgHit = imageHit(at: p)
+        let overlay = imgHit != nil ? imageOverlayHit(at: p) : nil
+        setHoveredImage(imgHit?.paragraphStart, button: overlay?.button)
+        if checkbox(at: p) != nil || foldChevron(at: p) != nil || overlay != nil || (event.modifierFlags.contains(.command) && link(at: p) != nil) {
             NSCursor.pointingHand.set()
+            return
+        }
+        if imgHit != nil {
+            NSCursor.arrow.set()
             return
         }
         super.mouseMoved(with: event)
@@ -198,8 +387,12 @@ final class NoteTextView: NSTextView {
 
     override func cursorUpdate(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
-        if foldChevron(at: p) != nil || checkbox(at: p) != nil {
+        if foldChevron(at: p) != nil || checkbox(at: p) != nil || imageOverlayHit(at: p) != nil {
             NSCursor.pointingHand.set()
+            return
+        }
+        if imageHit(at: p) != nil {
+            NSCursor.arrow.set()
             return
         }
         super.cursorUpdate(with: event)
@@ -207,6 +400,7 @@ final class NoteTextView: NSTextView {
 
     override func mouseExited(with event: NSEvent) {
         setHoveredHeading(nil)
+        setHoveredImage(nil, button: nil)
         super.mouseExited(with: event)
     }
 
@@ -227,11 +421,50 @@ final class NoteTextView: NSTextView {
         setNeedsDisplay(NSRect(x: visibleRect.minX, y: visibleRect.minY, width: textContainerOrigin.x, height: visibleRect.height))
     }
 
-    // MARK: Pasteboard: copy markdown (+ HTML for rich-text targets), paste plain text
+    private func setHoveredImage(_ start: Int?, button: NotesLayoutManager.ImageOverlayButton?) {
+        guard let lm = notesLayoutManager, lm.hoveredImage != start || lm.hoveredImageButton != button else { return }
+        let prev = lm.hoveredImage
+        lm.hoveredImage = start
+        lm.hoveredImageButton = button
+        for loc in Set([prev, start].compactMap { $0 }) {
+            if let layout = lm.imageLayout(forParagraphAt: loc) {
+                setNeedsDisplay(layout.rect.offsetBy(dx: textContainerOrigin.x, dy: textContainerOrigin.y).insetBy(dx: -4, dy: -4))
+            }
+        }
+    }
 
-    override var writablePasteboardTypes: [NSPasteboard.PasteboardType] { [.string, .html] }
+    // MARK: Pasteboard: copy image or markdown (+ HTML for rich-text targets), paste plain text
+
+    override var writablePasteboardTypes: [NSPasteboard.PasteboardType] {
+        if let img = selectedSingleImage(), imageData?(img.hash) != nil { return NoteTextView.imageTypes }
+        return [.string, .html]
+    }
+
+    override func copy(_ sender: Any?) {
+        if let img = selectedSingleImage(), imageData?(img.hash) != nil {
+            onCopyImage?(img.hash)
+            return
+        }
+        super.copy(sender)
+    }
+
+    override func cut(_ sender: Any?) {
+        if let img = selectedSingleImage() {
+            if imageData?(img.hash) != nil {
+                onCopyImage?(img.hash)
+            } else {
+                super.copy(sender)
+            }
+            onDeleteImage?(img.fullRange, img.contentRange)
+            return
+        }
+        super.cut(sender)
+    }
 
     override func writeSelection(to pboard: NSPasteboard, types: [NSPasteboard.PasteboardType]) -> Bool {
+        if let img = selectedSingleImage(), let data = imageData?(img.hash) {
+            return NoteImage.copyToPasteboard(data: data, pasteboard: pboard)
+        }
         let md = (string as NSString).substring(with: selectedRange())
         guard !md.isEmpty else { return false }
         pboard.declareTypes([.string, .html], owner: nil)
