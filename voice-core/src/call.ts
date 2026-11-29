@@ -909,7 +909,7 @@ export class Call {
     if (sock.closed) return;
     if (this.textLine) { this.textLine.send(frame, recap, turnId); return; }
     if (this.gptLive) {
-      for (const wire of this.gptLive.translateOutgoing(frame, recap)) this.sendRawOn(sock, wire);
+      for (const wire of this.gptLive.translateOutgoing(frame, recap, turnId)) this.sendRawOn(sock, wire);
       return;
     }
     if (!sock.open) { sock.queued.push(frame); return; }
@@ -952,10 +952,15 @@ export class Call {
     if (this.standby && !this.waking) return;
     if (this.gptLive) {
       const step = this.gptLive.onMessage(data, this.t);
+      if (step.warnings) for (const w of step.warnings) this.log("warn", w);
       for (const wire of step.send) this.sendRawOn(this.socket, wire);
-      for (const frame of step.frames) {
-        if (!this.active) break;
-        this.receive(frame);
+      try {
+        for (const frame of step.frames) {
+          if (!this.active) break;
+          this.receive(frame);
+        }
+      } finally {
+        this.gptLive.afterDispatch();
       }
       return;
     }
@@ -994,10 +999,15 @@ export class Call {
     if (this.rotation && this.t >= this.rotation.deadline - EPSILON) this.rotated(false);
     if (this.gptLive && this.active && this.listening && !this.standby && !this.waking) {
       const step = this.gptLive.tick(this.t);
+      if (step.warnings) for (const w of step.warnings) this.log("warn", w);
       if (this.socket) for (const wire of step.send) this.sendRawOn(this.socket, wire);
-      for (const frame of step.frames) {
-        if (!this.active) break;
-        this.receive(frame);
+      try {
+        for (const frame of step.frames) {
+          if (!this.active) break;
+          this.receive(frame);
+        }
+      } finally {
+        this.gptLive.afterDispatch();
       }
     }
     if (this.c.mic.whileSpeaking === "wake") this.updateWakeword();
@@ -2117,6 +2127,10 @@ export class Call {
     // A message written in a chat keeps its lines (a list, pasted code); one typed to a voice call is a turn as if said.
     const text = this.textLine ? String(raw ?? "").trim() : collapse(String(raw ?? ""));
     if (!this.active || text.length === 0) return;
+    if (this.gptLive && !this.gptLive.supportsTypedInput) {
+      this.emit({ type: "error", message: "Typed messages are not supported with GPT-Live client delegation." });
+      return;
+    }
     if (text.length > (this.textLine ? TYPED_MAX : 4000)) {
       if (this.textLine) this.emit({ type: "error", message: `That message is too long (${text.length} characters; the most is ${TYPED_MAX}). Nothing was sent.` });
       return;
@@ -2237,8 +2251,8 @@ export class Call {
     const name = str(call, "name");
     const id = str(call, "id");
     const delegators = this.c.codingAgent ? [TOOL, CODE_TOOL] : [TOOL];
-    // A typed chat's model answers the exact turn it was sent: messages queued while it wrote never shift it.
-    const exactTurn = this.textLine ? (this.textLine.answeredTurn?.turnId ?? null) : null;
+    // A typed chat's model (and GPT-Live queued typed turns) answers the exact turn it was sent: messages queued while it wrote never shift it.
+    const exactTurn = this.textLine ? (this.textLine.answeredTurn?.turnId ?? null) : (this.gptLive?.answeredTurnId ?? null);
     const d = this.protocol.delegation(name, id, this.textLine ? this.textLine.asOf : this.t, delegators, exactTurn);
     if (d == null) {
       if (id && id.length < 200 && name != null && !delegators.includes(name) && name.length < 200) {

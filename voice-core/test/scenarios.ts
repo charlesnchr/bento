@@ -460,7 +460,7 @@ export const scenarios: Record<string, () => Sim> = {
       },
     });
     s.gemini({ type: "response.event", event: { type: "response.completed" } });
-    s.advance(0.4);
+    s.advance(1.3);
     s.gemini({ type: "session.output_transcript.delta", delta: "Hermes is checking Copenhagen weather.", start_ms: 1200, end_ms: 1800 });
     s.gemini({ type: "session.output_audio.delta", delta: loud24k.toString("base64") });
     s.gemini({ type: "response.event", event: { type: "response.completed" } });

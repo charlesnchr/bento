@@ -486,10 +486,23 @@ const server = createServer(async (req, res) => {
 
 // The relay: frames pass through untouched both ways; the browser hears how the far end closed.
 
+/** Browser WebSocket upgrades must originate from the same host serving the page (CLI clients send no Origin). */
+function sameOrigin(req) {
+  const origin = req.headers.origin;
+  if (!origin) return true;
+  const host = req.headers.host;
+  if (!host) return false;
+  try { return new URL(origin).host.toLowerCase() === host.toLowerCase(); } catch { return false; }
+}
+
 const relay = new WebSocketServer({ noServer: true, maxPayload: 8 * 1024 * 1024 });
 server.on("upgrade", (req, socket, head) => {
   const url = new URL(req.url, "http://x");
-  if (url.pathname !== "/live" || !allowed(req)) { socket.destroy(); return; }
+  if (url.pathname !== "/live" || !allowed(req) || !sameOrigin(req)) {
+    socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+    socket.destroy();
+    return;
+  }
   const captions = url.searchParams.get("for") === "captions";
   const api = url.searchParams.get("api");
   relay.handleUpgrade(req, socket, head, async (browser) => {

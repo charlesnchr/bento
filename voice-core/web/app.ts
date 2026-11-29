@@ -1189,15 +1189,18 @@ async function tool(c: Command) {
         push({ type: "tool.result", run: c.run, text: "Azure GPT-Live is not configured on this server." });
         return;
       }
+      if (developerOverrides().hasApi) {
+        push({ type: "tool.result", run: c.run, text: "Cannot switch voice models because Developer config JSON explicitly sets \"api\"." });
+        return;
+      }
       if (target === current) {
         push({ type: "tool.result", run: c.run, text: `Already using ${label}.` });
         return;
       }
-      if ([...tasks.values()].some((v) => v.c.state === "running")) {
-        push({ type: "tool.result", run: c.run, text: "Cannot switch voice models while tasks are running. Wait for them to finish or cancel them first." });
+      if (hasActiveTasks()) {
+        push({ type: "tool.result", run: c.run, text: "Cannot switch voice models while tasks are active or waiting. Wait for them to finish or cancel them first." });
         return;
       }
-      setProvider(target);
       push({ type: "tool.result", run: c.run, text: `Switching to ${label} now. Say a short handover like "Switching to ${label}".` });
       scheduleProviderSwitch(target);
       return;
@@ -1279,20 +1282,25 @@ function developerOverrides() {
   try {
     const given = JSON.parse($<HTMLTextAreaElement>("config").value);
     if (!given || typeof given !== "object") {
-      return { nonWebPlatform: null as string | null, hasAttention: false, hasHangUp: false, hasStandby: false, hasMicWhileSpeaking: false };
+      return { nonWebPlatform: null as string | null, hasApi: false, hasAttention: false, hasHangUp: false, hasStandby: false, hasMicWhileSpeaking: false };
     }
     const nonWebPlatform = typeof given.platform === "string" && given.platform !== "web" ? given.platform : null;
     const mic = given.mic && typeof given.mic === "object" ? given.mic : null;
     return {
       nonWebPlatform,
+      hasApi: given.api !== undefined,
       hasAttention: given.attention !== undefined,
       hasHangUp: given.hangUpAfter !== undefined,
       hasStandby: given.standbyAfter !== undefined,
       hasMicWhileSpeaking: mic != null && mic.whileSpeaking !== undefined,
     };
   } catch {
-    return { nonWebPlatform: null as string | null, hasAttention: false, hasHangUp: false, hasStandby: false, hasMicWhileSpeaking: false };
+    return { nonWebPlatform: null as string | null, hasApi: false, hasAttention: false, hasHangUp: false, hasStandby: false, hasMicWhileSpeaking: false };
   }
+}
+
+function hasActiveTasks(): boolean {
+  return [...tasks.values()].some(isActiveTask);
 }
 
 function selectedProvider(): "gemini" | "gpt-live" {
@@ -1347,13 +1355,22 @@ function scheduleProviderSwitch(target: "gemini" | "gpt-live") {
     const done = (heardAudio && audio.queued < 0.05 && elapsedS >= 0.8) || elapsedS >= 3.0;
     if (!done) return;
     cancelProviderSwitch();
+    if (hasActiveTasks()) {
+      toast("Kept current voice model while tasks are active");
+      return;
+    }
+    if (developerOverrides().hasApi) {
+      toast("Voice model is locked by Developer config JSON");
+      return;
+    }
+    setProvider(target);
     note(`Switching to ${target === "gpt-live" ? "Azure GPT-Live" : "Gemini Live"}…`);
     push({ type: "stop" });
     void start(true).catch((err) => { toast(err.message); log("error", err.message, "err"); });
   }, 150);
 }
 
-function readConfig(): Record<string, unknown> {
+function readConfig(typed = false): Record<string, unknown> {
   const given = JSON.parse($<HTMLTextAreaElement>("config").value);
   const provider = selectedProvider();
   const useGptLive = given.api === "gpt-live" || (given.api === undefined && provider === "gpt-live");
@@ -1385,7 +1402,7 @@ function readConfig(): Record<string, unknown> {
   if (!useGptLive && checked("captions") && server.captionsModel && config.captions === undefined) config.captions = { model: server.captionsModel };
   // Apply each Settings signaling field independently for web configs unless set in Developer JSON / preset.
   const nonWeb = typeof given.platform === "string" && given.platform !== "web";
-  if (!nonWeb && server.gptLive && given.hostTools === undefined) {
+  if (!typed && !nonWeb && server.gptLive && given.hostTools === undefined && given.api === undefined) {
     config.hostTools = [SWITCH_VOICE_TOOL];
   }
   if (!nonWeb) {
@@ -1423,7 +1440,7 @@ async function start(carryOn = false, typed = false): Promise<boolean> {
     if (callId) return false;
     let given: Record<string, unknown>;
     try {
-      given = readConfig();
+      given = readConfig(typed);
     } catch (err) {
       toast(`The developer settings aren't valid JSON: ${(err as Error).message}`);
       return false;
@@ -1432,7 +1449,6 @@ async function start(carryOn = false, typed = false): Promise<boolean> {
       if (!server.textModel) { toast("This server has no text model for a chat: start a call to type to it"); return false; }
       given = { ...given, medium: "text", muted: false };
       delete given.captions;
-      delete given.hostTools;
     }
     $<HTMLButtonElement>("call").disabled = true;
     $<HTMLButtonElement>("hero-call").disabled = true;

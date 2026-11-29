@@ -86,29 +86,31 @@ export function discoverAzureLive({
 
   const probeEnv = existsSync(probePath) ? envFile(probePath) : {};
 
-  const endpoint = normalizeAzureEndpoint(
-    env.VOICE_CORE_AZURE_ENDPOINT ||
-    env.BENTO_AZURE_ENDPOINT ||
-    env.AZURE_LIVE_ENDPOINT ||
-    runtimeAzure.endpoint ||
-    probeEnv.VOICE_PROBE_AZURE_ENDPOINT ||
-    (allEnv.AZURE_RESOURCE_NAME ? `https://${allEnv.AZURE_RESOURCE_NAME}.openai.azure.com` : "") ||
-    allEnv.AZURE_OPENAI_ENDPOINT ||
-    "",
-  );
-  if (!endpoint) return null;
-
   let yamlText = "";
   try { if (existsSync(hermesConfigPath)) yamlText = readFileSync(hermesConfigPath, "utf8"); } catch {}
 
+  const explicitEndpoint = normalizeAzureEndpoint(
+    env.VOICE_CORE_AZURE_ENDPOINT || env.BENTO_AZURE_ENDPOINT || env.AZURE_LIVE_ENDPOINT || "",
+  );
+  const runtimeEndpoint = normalizeAzureEndpoint(runtimeAzure.endpoint || "");
+  const probeEndpoint = normalizeAzureEndpoint(probeEnv.VOICE_PROBE_AZURE_ENDPOINT || "");
+  const resourceEndpoint = normalizeAzureEndpoint(
+    allEnv.AZURE_RESOURCE_NAME ? `https://${allEnv.AZURE_RESOURCE_NAME}.openai.azure.com` : "",
+  );
+  const openaiEndpoint = normalizeAzureEndpoint(allEnv.AZURE_OPENAI_ENDPOINT || "");
+
+  const endpoint = explicitEndpoint || runtimeEndpoint || probeEndpoint || resourceEndpoint || openaiEndpoint;
+  if (!endpoint) return null;
+
+  // Pair keys strictly with the chosen endpoint so an override for resource B never inherits resource A's key.
   const keyCandidates = [
     env.VOICE_CORE_AZURE_API_KEY,
     env.BENTO_AZURE_API_KEY,
     env.AZURE_LIVE_API_KEY,
-    runtimeAzure.api_key_env ? allEnv[runtimeAzure.api_key_env] : null,
-    probeEnv.VOICE_PROBE_AZURE_KEY_NAME ? allEnv[probeEnv.VOICE_PROBE_AZURE_KEY_NAME] : null,
+    runtimeEndpoint === endpoint && runtimeAzure.api_key_env ? allEnv[runtimeAzure.api_key_env] : null,
+    probeEndpoint === endpoint && probeEnv.VOICE_PROBE_AZURE_KEY_NAME ? allEnv[probeEnv.VOICE_PROBE_AZURE_KEY_NAME] : null,
     ...hermesKeyNames(endpoint, yamlText).map((n) => allEnv[n]),
-    normalizeAzureEndpoint(allEnv.AZURE_OPENAI_ENDPOINT) === endpoint ? allEnv.AZURE_OPENAI_API_KEY : null,
+    openaiEndpoint === endpoint ? allEnv.AZURE_OPENAI_API_KEY : null,
   ];
   const key = keyCandidates.find((v) => typeof v === "string" && v.length > 0 && !v.startsWith("$"));
   if (!key) return null;
