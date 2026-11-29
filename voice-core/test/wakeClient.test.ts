@@ -803,7 +803,7 @@ test("WakeAudioGate: rejected 1-byte PCM, deliverMax drop, and voice 'stop' over
   stopped.push({ type: "brief.ready", id: stopReq.id, text: "All green.", pcm: briefPcm }, 1.5);
   assert.ok(stopped.commands.some((c) => c.type === "play" && c.source === "announcer"), "brief should play before stop");
   stopped.push({ type: "ws.message", sid: stopped.getSid(), data: JSON.stringify({ voiceActivity: { type: "ACTIVITY_START" } }) }, 1.6);
-  stopped.push({ type: "ws.message", sid: stopped.getSid(), data: JSON.stringify({ serverContent: { inputTranscription: { text: "stop" } } }) }, 1.7);
+  stopped.push({ type: "ws.message", sid: stopped.getSid(), data: JSON.stringify({ serverContent: { inputTranscription: { text: "stop it" } } }) }, 1.7);
   stopped.push({ type: "ws.message", sid: stopped.getSid(), data: JSON.stringify({ voiceActivity: { type: "ACTIVITY_END" } }) }, 1.8);
   stopped.push({ type: "ws.message", sid: stopped.getSid(), data: JSON.stringify({ serverContent: { turnComplete: true } }) }, 1.9);
   assertCleanPlaybackEndWake(stopped, 2.4, "voice stop");

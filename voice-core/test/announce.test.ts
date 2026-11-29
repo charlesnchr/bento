@@ -299,7 +299,7 @@ test("saying stop over a brief drops it, as the stop button does", () => {
     const s = quietRoom({}, 3);
     s.advance(0.5);
     s.activity("ACTIVITY_START");
-    s.heard("Stop.");
+    s.heard("Stop it.");
     s.activity("ACTIVITY_END");
     assert.ok(s.commands.some((c) => c.type === "voiceCommand" && c.command === "stop"));
     s.turnComplete();
@@ -775,7 +775,7 @@ test("a long-waited brief the user stops: the model is told nothing about it and
   s.advance(0.5);
   const before = notes(s).length;
   s.activity("ACTIVITY_START");
-  s.heard("Stop.");
+  s.heard("Stop it.");
   s.activity("ACTIVITY_END");
   assert.ok(s.commands.some((c) => c.type === "voiceCommand" && c.command === "stop"));
   s.turnComplete();
