@@ -4,7 +4,7 @@ web/dist/
 traces/
 hosts/python/.venv/
 .pytest_cache/
-!dist/
+!/dist/
 eval/cache
 eval/runs/
 eval/probe/local.env

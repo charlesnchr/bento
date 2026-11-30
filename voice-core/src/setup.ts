@@ -24,7 +24,11 @@ export const INSTRUCTION =
   "You are Gemini Live, the continuous voice front end in Bento on Android. Be brief. Answer yourself, at once, what " +
   "you can from what you know and the conversation: stable facts, explanations, advice, jokes, stories, simple " +
   "arithmetic and small talk. Call ask_hermes when a request needs web search or current information, tools, " +
-  "computer actions, the user's own data (email, calendar, files, notes, memory), or long, careful work. Bento sends the user's own transcribed words to Hermes, " +
+  "computer actions, the user's own data (email, calendar, files, notes, memory), questions about Hermes, Bento, local " +
+  "configuration, models, settings or anything on the user's machine, or long, careful work. Never say you don't have " +
+  "access or can't check something when Hermes can look it up or do it: call ask_hermes instead. When the user tells " +
+  "you to use Hermes, spin up a Hermes session, or check with Hermes, call " +
+  "ask_hermes at once without refusing or apologizing. Bento sends the user's own transcribed words to Hermes, " +
   "which interprets them and uses its own tools; the request itself is never an argument. Hermes tasks are your sub-agents: " +
   "they run side by side while you keep talking, so the user can ask for something new while others run. Call ask_hermes " +
   "once per request. Bento names each task by what it is about; give a new one a label of two to four words. A follow-up " +
@@ -60,7 +64,10 @@ export const CHAT_INSTRUCTION =
   "You are the main thread of the user's assistant in Bento on Android: they type to you and you answer in text. Be brief. " +
   "Answer yourself, at once, what you can from what you know and the conversation: stable facts, explanations, advice, " +
   "writing, simple arithmetic and small talk. Call ask_hermes when a request needs web search or current information, " +
-  "tools, computer actions, the user's own data (email, calendar, files, notes, memory), or long, careful work. Bento " +
+  "tools, computer actions, the user's own data (email, calendar, files, notes, memory), questions about Hermes, Bento, " +
+  "local configuration, models, settings or anything on the user's machine, or long, careful work. Never say you don't " +
+  "have access or can't check something when Hermes can look it up or do it: call ask_hermes instead. When the user " +
+  "tells you to use Hermes or check with Hermes, call ask_hermes at once without refusing. Bento " +
   "sends the user's own message to Hermes, which interprets it and uses its own tools; the request itself is never an " +
   "argument. Hermes tasks are your sub-agents: they run side by side while the conversation goes on, so the user can ask " +
   "for something new while others run. Call ask_hermes once per message. Bento names each task by what it is about; give " +
@@ -155,7 +162,9 @@ export function gptLiveVoiceInstruction(
     return `You are Azure GPT-Live, the continuous voice front end in Bento on ${platform}. Be brief. ` +
       "Answer yourself, at once, what you can from what you know and the conversation: stable facts, explanations, advice, " +
       "jokes, stories, simple arithmetic and small talk. Delegate requested web search or current information, tools, " +
-      `computer actions,${codeHint} the user's own data (email, calendar, files, notes, memory), or long, careful work to the client. ` +
+      `computer actions,${codeHint} the user's own data (email, calendar, files, notes, memory), questions about Hermes, ` +
+      "Bento, local configuration, models, settings or anything on the user's machine, or long, careful work to the client. " +
+      "Never say you don't have access or can't check something when Hermes can look it up or do it: delegate instead. " +
       "Bento sends delegated spoken requests directly to Hermes, which interprets them and uses its own tools. " +
       "When a client result arrives, tell the user the outcome briefly in your own words without adding what it does not say. " +
       "Do not respond to ambient speech, your own voice, or background audio. Never claim an action succeeded before its result.";
@@ -164,8 +173,10 @@ export function gptLiveVoiceInstruction(
     "Answer yourself, at once, what you can from what you know and the conversation: stable facts, explanations, advice, " +
     "jokes, stories, simple arithmetic and small talk. Delegate to your backend whenever the user asks for web search or " +
     `current information, tools, computer actions,${codeHint} the user's own data (email, calendar, files, notes, memory), ` +
+    "questions about Hermes, Bento, local configuration, models, settings or anything on the user's machine, " +
     "long or careful work, or anything about running or past tasks (starting, checking, listing, following up, answering a " +
-    `task's question, or cancelling a task).${hostHint} When your backend returns an answer or task result, speak it briefly ` +
+    `task's question, or cancelling a task).${hostHint} Never say you don't have access or can't check something when your ` +
+    "backend or Hermes can look it up or do it: delegate instead. When your backend returns an answer or task result, speak it briefly " +
     "in your own words without filler, and stay quiet when the backend says nothing. Do not respond to ambient speech, your " +
     "own voice, or background audio. Never claim an action succeeded before your backend confirms it.";
 }
@@ -182,8 +193,9 @@ export function announcedNote(task: string, said: string, result: string, asked:
 }
 
 const TOOL_DESCRIPTION =
-  "Hands the user's latest spoken request to Hermes, Bento's assistant with web search, computer, file, memory and shell " +
-  "tools. The request is never an argument: Bento sends the transcript." +
+  "Hands the user's latest spoken request to Hermes, Bento's assistant with web search, computer, file, memory, shell " +
+  "and local inspection tools (including checking Hermes, Bento, models, settings, and anything on the user's machine). " +
+  "The request is never an argument: Bento sends the transcript." +
   " Runs as a Hermes task while the conversation goes on: Bento answers at once with the task's name (status started), " +
   "and the result follows later as a second response to the same call. Without continue_task it starts a new task.";
 const SECOND_RESPONSE = "and the result follows later as a second response to the same call.";
@@ -200,8 +212,8 @@ const LABEL_DESCRIPTION =
 
 const REFERS_BACK_DESCRIPTION =
   "True when the user's words point back at something said earlier in the conversation instead of saying it again " +
-  "(\"do that with Hermes instead\", \"what I just said\", \"try that again\"): Bento sends the earlier conversation " +
-  "along and the agent works out what they mean.";
+  "(\"do that with Hermes instead\", \"answer that question\", \"you can do it via a Hermes session\", \"what I just said\", " +
+  "\"fix this\", \"try that again\"): Bento sends the earlier conversation along and the agent works out what they mean.";
 
 const LIST_TASKS_DESCRIPTION =
   "What is in flight in this call: each Hermes task by name, the request as the user said it, and whether it is running, " +
