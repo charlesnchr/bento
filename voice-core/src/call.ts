@@ -3064,7 +3064,7 @@ export class Call {
         message = this.textLine
           ? `Not executed: the user didn't ask to cancel "${task.label}". They wrote "${said}". Nothing was cancelled. If they may ` +
             (askByName ? `have meant to cancel it, ask them to confirm by naming "${task.label}", then call cancel_task again.` : "have meant to cancel it, ask them to confirm, then call cancel_task again.")
-          : `Not executed: the user didn't ask to cancel "${task.label}". They said "${said}", and "stop" or ` +
+          : `Not executed: the user didn't ask to cancel "${task.label}". They said "${said}", and "stop it" or ` +
             "\"quiet\" only means stop talking. Nothing was cancelled: say nothing more now. If they did mean to cancel it, ask them " +
             "to confirm, then call cancel_task again.";
       } else {

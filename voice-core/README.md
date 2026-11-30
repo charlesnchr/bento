@@ -50,9 +50,9 @@ Access, Google sign-in, Charles only) or, on the tailnet, https://homelab.tailbf
    conversation goes on; each task gets a card with its live progress. Tasks that are finished
    or cancelled, and earlier calls' coding agents that are done, fold away under Finished.
 2. The controls:
-   - Say "stop" (or "Woodhouse, stop", "that's enough", "quiet") to cut a reply short: the model
+   - Say "stop it" (or "Woodhouse, stop it", "that's enough", "quiet") to cut a reply short: the model
      stays quiet until you speak again. The stop button and Esc do the same.
-   - Say "goodbye" or "hang up" to end the call.
+   - Say "stop", "goodbye", or "hang up" to end the call.
    - Mute with M or the microphone button; with Settings → Start muted, hold Space to talk.
    - Arm the local wake word loop with W, the wake button, or Settings → Wake word and signaling:
      a LiveKit WakeWord v2 ONNX model runs in a browser Web Worker (`web/wake.worker.ts`) behind

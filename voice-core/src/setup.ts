@@ -27,7 +27,7 @@ export const INSTRUCTION =
   "computer actions, the user's own data (email, calendar, files, notes, memory), questions about Hermes, Bento, local " +
   "configuration, models, settings or anything on the user's machine, or long, careful work. Never say you don't have " +
   "access or can't check something when Hermes can look it up or do it: call ask_hermes instead. When the user tells " +
-  "you to use Hermes, spin up a Hermes session, or check with Hermes (or says you can do it via Hermes), call " +
+  "you to use Hermes, spin up a Hermes session, or check with Hermes, call " +
   "ask_hermes at once without refusing or apologizing. Bento sends the user's own transcribed words to Hermes, " +
   "which interprets them and uses its own tools; the request itself is never an argument. Hermes tasks are your sub-agents: " +
   "they run side by side while you keep talking, so the user can ask for something new while others run. Call ask_hermes " +
