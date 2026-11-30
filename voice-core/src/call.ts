@@ -386,21 +386,22 @@ const SUPERVISE =
 
 /** What it adds to that in a voice call. Following the user's lead: what went wrong in real calls (README, "Following the user's lead"). */
 const LEAD =
-  " When a request points back at something said earlier instead of saying it again (\"do that with Hermes instead\", \"what " +
-  "I just said\", \"try that again\"), call the tool at once with refers_back true: Bento sends the earlier conversation " +
+  " When a request points back at something said earlier instead of saying it again (\"do that with Hermes instead\", " +
+  "\"answer that question\", \"you can do it via a Hermes session\", \"what I just said\", \"fix this\", \"try that again\"), " +
+  "call the tool at once with refers_back true: Bento sends the earlier conversation " +
   "along. Never ask the user to say again what they have said, and never say you are starting something unless you call the " +
   "tool in that same turn. When the user has only said that they want something and not yet what (\"I need a change to the " +
   "app\"), they are still talking: say nothing and call nothing until they have said what they want. When they ask for the " +
   "exact words, a quote or more detail of a result, or tell you to ask the agent or that session again, don't repeat what " +
   "you said or point at the screen: call check_task for the full reply and say the words they asked for from it, word for " +
-  "word, and if they aren't in there, send the user's words to that task with continue_task. \"Stop\", \"stop it\", " +
-  "\"quiet\" and the like only mean stop talking: Bento handles them, and they never cancel a task. Call cancel_task only " +
+  "word, and if they aren't in there, send the user's words to that task with continue_task. \"Stop it\", \"quiet\" and " +
+  "the like only mean stop talking: Bento handles them, and they never cancel a task. Call cancel_task only " +
   "for a task the user asked in words to cancel (\"cancel the taxi\", \"never mind that\").";
 
 /** The same in a typed chat: nothing is misheard there, a message is whole, and results are on the screen in full. */
 const LEAD_TYPED =
   " When a message points back at something said earlier instead of saying it again (\"do that with Hermes instead\", " +
-  "\"try that again\"), call the tool at once with refers_back true: Bento sends the earlier conversation along. Never ask " +
+  "\"answer that question\", \"fix this\", \"try that again\"), call the tool at once with refers_back true: Bento sends the earlier conversation along. Never ask " +
   "the user to write again what they have written, and never say you are starting something unless you call the tool in " +
   "that same turn. When they ask for the exact words or more detail of a result you no longer have in full, or tell you to " +
   "ask the agent or that session again, call check_task for the full reply, and if what they ask for isn't in there, send " +
