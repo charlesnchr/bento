@@ -47,6 +47,8 @@ final class VoiceApp {
     private let settingsSync = SettingsSync()
     /// The dictionary and cleanup settings in the `voice` sync collection, while a voice module runs.
     let voiceSync = VoiceSync()
+    /// Uploads completed meetings (notes, transcripts, audio) to `bento-meetings`, when configured.
+    let meetingSync = MeetingSync()
     private(set) var statusLine = "Starting up…"
     private(set) var indicator: VoiceIndicator = .idle
     private(set) var meetingState: MeetingController.MenuState = .idle
@@ -140,13 +142,18 @@ final class VoiceApp {
         if on { enabled.insert(feature) } else { enabled.remove(feature) }
         guard enabled != was else { return }
         if feature == .meetings {
-            if on, !meetingsRecovered {
-                // Finish the notes of meetings a quit or crash interrupted, once.
-                meetings?.recoverAtLaunch()
-                meetingsRecovered = true
-            } else if !on {
+            if on {
+                ConfigStore.shared.materialize("meetings", default: MeetingsSettings())
+                meetingSync.start()
+                if !meetingsRecovered {
+                    // Finish the notes of meetings a quit or crash interrupted, once.
+                    meetings?.recoverAtLaunch()
+                    meetingsRecovered = true
+                }
+            } else {
                 // Save where things stand, as at quit, then stop the recording; its
                 // notes finish in the background (at quit they finish at next launch).
+                meetingSync.stop()
                 meetings?.prepareForTermination()
                 meetings?.stop()
                 meetingsWindow?.close()
@@ -220,6 +227,7 @@ final class VoiceApp {
             "microphone": AVCaptureDevice.authorizationStatus(for: .audio).rawValue,
             "runtime": VertexRuntimeConfig.state().isRequested,
             "voiceSync": voiceSync.status.summary,
+            "meetingSync": meetingSync.status.summary,
             "transcription": [
                 "engine": settings.transcriptionEngine.rawValue,
                 "localFallback": settings.usesLocalFallback,

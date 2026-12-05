@@ -617,6 +617,7 @@ private struct GeminiKeyRows: View {
 
 struct MeetingsSettingsView: View {
     @StateObject private var revision = SettingsRevision()
+    @StateObject private var meetingsConfig = ConfigSection("meetings", default: MeetingsSettings())
     private var settings: SettingsStore { SettingsStore() }
 
     var body: some View {
@@ -645,6 +646,18 @@ struct MeetingsSettingsView: View {
                 Footnote("A small capsule shows while a meeting records: hover it for the latest line, Notes, Pause and Stop. Sleep pauses a meeting; quitting finishes the notes at the next launch.")
             }
             Section {
+                Toggle("Upload meetings", isOn: $meetingsConfig.value.sync.enabled)
+                TextField("Server", text: $meetingsConfig.value.sync.server, prompt: Text("https://meetings.example.com"))
+                    .textFieldStyle(.roundedBorder)
+                TextField("Token file", text: $meetingsConfig.value.sync.tokenFile)
+                    .textFieldStyle(.roundedBorder)
+                MeetingSyncStatusRow(enabled: meetingsConfig.value.sync.enabled)
+            } header: {
+                Text("Sync")
+            } footer: {
+                Footnote("Finished meetings (notes, transcripts and audio recordings) upload to your meetings server as folders. Deleting a meeting or purging old recordings on this Mac keeps the server copy. The token file holds only the bearer token (mode 600).")
+            }
+            Section {
                 HStack {
                     Button("Meetings…") { VoiceApp.current?.openMeetings() }
                     Button(VoiceApp.current?.meetings?.isActive == true ? "Stop Recording" : "Record Meeting") {
@@ -663,6 +676,45 @@ struct MeetingsSettingsView: View {
             }
         }
         .formStyle(.grouped)
+    }
+}
+
+private struct MeetingSyncStatusRow: View {
+    let enabled: Bool
+
+    var body: some View {
+        if let sync = VoiceApp.current?.meetingSync {
+            Row(sync: sync, status: sync.status, enabled: enabled)
+        } else {
+            LabeledContent("Status") { Text("Meetings module is off").foregroundStyle(.secondary) }
+        }
+    }
+
+    private struct Row: View {
+        let sync: MeetingSync
+        @ObservedObject var status: MeetingSyncStatus
+        let enabled: Bool
+
+        var body: some View {
+            LabeledContent("Status") {
+                HStack(spacing: 8) {
+                    Image(systemName: status.symbol)
+                        .foregroundStyle(status.isHealthy ? Color.secondary : Color.orange)
+                    VStack(alignment: .trailing, spacing: 2) {
+                        Text(status.summary)
+                        if let last = status.lastSync {
+                            Text("Last upload \(last.formatted(.relative(presentation: .named)))")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        if let err = status.lastError, !status.isHealthy {
+                            Text(err).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                        }
+                    }
+                    Button("Sync Now") { sync.syncNow() }
+                        .disabled(!enabled)
+                }
+            }
+        }
     }
 }
 
