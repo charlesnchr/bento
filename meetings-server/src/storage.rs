@@ -684,9 +684,10 @@ impl Storage {
         if actual_hash != expected_sha256 {
             let _ = fs::remove_file(&part);
             let _ = fs::remove_file(&meta_file);
-            return Err(Error::BadRequest(
-                "assembled file SHA-256 mismatch; partial upload discarded".into(),
-            ));
+            return Err(Error::Conflict {
+                message: "assembled file SHA-256 mismatch; partial upload discarded, restart from offset 0".into(),
+                received_bytes: 0,
+            });
         }
         {
             let f = File::open(&part)?;

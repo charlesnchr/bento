@@ -421,18 +421,30 @@ struct MeetingSyncState: Codable, Equatable, Sendable {
         return (count, lastReason)
     }
 
-    mutating func prune(keepingFolders validFolders: Set<String>) {
+    mutating func prune(keepingFilesByFolder validFiles: [String: Set<String>]) {
         hashes = hashes.filter { key, _ in
             guard let slash = key.firstIndex(of: "/") else { return false }
-            return validFolders.contains(String(key[..<slash]))
+            let folder = String(key[..<slash])
+            let name = String(key[key.index(after: slash)...])
+            return validFiles[folder]?.contains(name) == true
         }
         for server in Array(uploaded.keys) {
-            uploaded[server] = uploaded[server]?.filter { validFolders.contains($0.key) }
-            if uploaded[server]?.isEmpty == true { uploaded.removeValue(forKey: server) }
+            var filtered: [String: [String: UploadedFile]] = [:]
+            for (folder, byFile) in uploaded[server] ?? [:] {
+                guard let keep = validFiles[folder] else { continue }
+                let remaining = byFile.filter { keep.contains($0.key) }
+                if !remaining.isEmpty { filtered[folder] = remaining }
+            }
+            if filtered.isEmpty { uploaded.removeValue(forKey: server) } else { uploaded[server] = filtered }
         }
         for server in Array(rejected.keys) {
-            rejected[server] = rejected[server]?.filter { validFolders.contains($0.key) }
-            if rejected[server]?.isEmpty == true { rejected.removeValue(forKey: server) }
+            var filtered: [String: [String: RejectedFile]] = [:]
+            for (folder, byFile) in rejected[server] ?? [:] {
+                guard let keep = validFiles[folder] else { continue }
+                let remaining = byFile.filter { keep.contains($0.key) }
+                if !remaining.isEmpty { filtered[folder] = remaining }
+            }
+            if filtered.isEmpty { rejected.removeValue(forKey: server) } else { rejected[server] = filtered }
         }
     }
 }
@@ -514,17 +526,21 @@ public struct MeetingSyncRunner: Sendable {
     ) async -> MeetingSyncOutcome {
         let serverKey = baseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let meetings = MeetingSyncScanner.completeMeetings(root: meetingsRoot)
+        let scanned: [(folder: String, files: [LocalMeetingFile])] = meetings.map { entry in
+            (folder: entry.folder.lastPathComponent, files: MeetingSyncScanner.uploadableFiles(in: entry.folder))
+        }
         var state = MeetingSyncState.load(from: stateURL)
-        state.prune(keepingFolders: Set(meetings.map { $0.folder.lastPathComponent }))
+        let validFiles = Dictionary(uniqueKeysWithValues: scanned.map { ($0.folder, Set($0.files.map(\.name))) })
+        state.prune(keepingFilesByFolder: validFiles)
 
         struct WorkItem {
             let folder: String
             let files: [LocalMeetingFile]
         }
 
-        let work: [WorkItem] = meetings.compactMap { entry in
-            let folder = entry.folder.lastPathComponent
-            let files = MeetingSyncScanner.uploadableFiles(in: entry.folder)
+        let work: [WorkItem] = scanned.compactMap { entry in
+            let folder = entry.folder
+            let files = entry.files
             guard !files.isEmpty else { return nil }
             if !verifyServer {
                 let hasPending = files.contains { file in
@@ -1018,9 +1034,11 @@ public final class MeetingSync {
             return
         }
 
+        let effectiveVerify = verifyServer || retryNeedsVerify
+
         if let worker = activeWorker, !worker.isCancelled {
             needsFollowUp = true
-            followUpVerify = followUpVerify || verifyServer
+            followUpVerify = followUpVerify || effectiveVerify
             return
         }
 
@@ -1038,7 +1056,7 @@ public final class MeetingSync {
             // Serialize against any cancelled prior worker so state files and server chunks never race.
             await previous?.value
             guard !Task.isCancelled else { return }
-            let outcome = await runner.sync(baseURL: baseURL, token: token, verifyServer: verifyServer) { progress in
+            let outcome = await runner.sync(baseURL: baseURL, token: token, verifyServer: effectiveVerify) { progress in
                 Task { @MainActor [weak self] in
                     guard let self, self.generation == passGen else { return }
                     self.status.state = .syncing(
@@ -1050,7 +1068,7 @@ public final class MeetingSync {
             }
             await MainActor.run { [weak self] in
                 guard let self, self.generation == passGen else { return }
-                self.finishPass(outcome: outcome, serverKey: serverKey, verified: verifyServer)
+                self.finishPass(outcome: outcome, serverKey: serverKey, verified: effectiveVerify)
             }
         }
     }

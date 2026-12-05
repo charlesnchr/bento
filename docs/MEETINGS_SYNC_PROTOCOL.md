@@ -36,7 +36,7 @@ Every endpoint except `/v1/health` requires `Authorization: Bearer <token>`. Que
 | GET | `/v1/meetings` | — | `{"meetings":[{"folder":"…","files":{…}}]}` (newest folder name first) |
 | GET | `/v1/meetings/{folder}` | — | `{"folder":"…","files":{name:{"size":…,"sha256":"…"}},"partials":{name:{"received_bytes":…,"total_size":…,"sha256":"…","updated_at":…}}}` or 404 |
 | PUT | `/v1/meetings/{folder}/files/{name}` | `X-Content-SHA256: <64 hex>`, optional `X-Device` | Whole-file upload (≤ `max_chunk_bytes`). `200 {"folder":…,"name":…,"complete":true,"received_bytes":…,"total_size":…,"sha256":…}` |
-| PUT | `/v1/meetings/{folder}/files/{name}/chunks` | `?offset=<u64>&total=<u64>&sha256=<64 hex>`, optional `X-Chunk-SHA256`, `X-Device` | Chunked upload (chunk size `1..=max_chunk_bytes`). `200` with `complete: false` until `offset + len == total`, then verifies full SHA-256 and commits atomically (`complete: true`). `409 {"error":…,"received_bytes":<u64>}` if offset does not match server staging state. |
+| PUT | `/v1/meetings/{folder}/files/{name}/chunks` | `?offset=<u64>&total=<u64>&sha256=<64 hex>`, optional `X-Chunk-SHA256`, `X-Device` | Chunked upload (chunk size `1..=max_chunk_bytes`). `200` with `complete: false` until `offset + len == total`, then verifies full SHA-256 and commits atomically (`complete: true`). `409 {"error":…,"received_bytes":<u64>}` if offset does not match staging state or if final assembled SHA-256 fails (`received_bytes: 0`, staging discarded). |
 
 ### Limits
 

@@ -47,9 +47,30 @@ install -m 755 "$SRV/target/release/bento-meetings" "$BIN_DIR/bento-meetings.tmp
 mv -f "$BIN_DIR/bento-meetings.tmp" "$BIN_DIR/bento-meetings"
 
 say "installing systemd user unit"
-sed -e "s|^Environment=BENTO_MEETINGS_ADDR=.*|Environment=BENTO_MEETINGS_ADDR=$ADDR|" \
-    -e "s|^Environment=BENTO_MEETINGS_DIR=.*|Environment=BENTO_MEETINGS_DIR=$MEETINGS_DIR|" \
-    "$SRV/deploy/bento-meetings.service" > "$UNIT_DIR/bento-meetings.service"
+python3 - "$SRV/deploy/bento-meetings.service" "$UNIT_DIR/bento-meetings.service" "$ADDR" "$MEETINGS_DIR" <<'PY'
+import sys
+
+src, dst, addr, meetings_dir = sys.argv[1:5]
+
+def systemd_quote(val: str) -> str:
+    escaped = val.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+    return f'"{escaped}"'
+
+with open(src, "r", encoding="utf-8") as f:
+    lines = f.readlines()
+
+out = []
+for line in lines:
+    if line.startswith("Environment=BENTO_MEETINGS_ADDR="):
+        out.append(f'Environment={systemd_quote("BENTO_MEETINGS_ADDR=" + addr)}\n')
+    elif line.startswith("Environment=BENTO_MEETINGS_DIR="):
+        out.append(f'Environment={systemd_quote("BENTO_MEETINGS_DIR=" + meetings_dir)}\n')
+    else:
+        out.append(line)
+
+with open(dst, "w", encoding="utf-8") as f:
+    f.writelines(out)
+PY
 chmod 644 "$UNIT_DIR/bento-meetings.service"
 systemctl --user daemon-reload
 systemctl --user enable --now bento-meetings.service

@@ -259,9 +259,9 @@ async fn whole_files_chunked_resume_and_persistence() {
     assert_eq!(state["files"]["part-1-mic.caf"]["sha256"], audio_hash);
     assert_eq!(state["partials"], json!({}));
 
-    // Corrupted final hash discards staging cleanly.
+    // Corrupted final hash discards staging cleanly and returns 409 (received_bytes: 0) so clients can restart.
     let bad_hash = sha256_hex(b"not-the-audio");
-    let (st, _) = http(
+    let (st, err) = http(
         a,
         "PUT",
         &format!("/v1/meetings/{folder}/files/part-1-system.caf/chunks?offset=0&total=10&sha256={bad_hash}"),
@@ -270,7 +270,8 @@ async fn whole_files_chunked_resume_and_persistence() {
         b"0123456789",
     )
     .await;
-    assert_eq!(st, 400);
+    assert_eq!(st, 409);
+    assert_eq!(err["received_bytes"], 0);
     assert!(!srv.dir.join(folder).join("part-1-system.caf").exists());
 
     // Restart server and verify state persists and lists cleanly.

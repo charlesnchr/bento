@@ -663,6 +663,7 @@ struct MeetingsSettingsView: View {
             }
             Section {
                 Toggle("Upload meetings", isOn: $meetingsConfig.value.sync.enabled)
+                    .disabled(!meetingsConfig.value.sync.enabled && hasPendingDrafts)
                 TextField("Server", text: $serverDraft, prompt: Text("https://meetings.example.com"))
                     .textFieldStyle(.roundedBorder)
                     .onSubmit(applySyncDrafts)
@@ -708,9 +709,11 @@ struct MeetingsSettingsView: View {
             serverDraft = meetingsConfig.value.sync.server
             tokenFileDraft = meetingsConfig.value.sync.tokenFile
         }
-        .onChange(of: meetingsConfig.value.sync) { _, sync in
-            serverDraft = sync.server
-            tokenFileDraft = sync.tokenFile
+        .onChange(of: meetingsConfig.value.sync.server) { _, server in
+            serverDraft = server
+        }
+        .onChange(of: meetingsConfig.value.sync.tokenFile) { _, tokenFile in
+            tokenFileDraft = tokenFile
         }
     }
 }
