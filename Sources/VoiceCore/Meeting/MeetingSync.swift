@@ -36,6 +36,7 @@ public final class MeetingSyncStatus: ObservableObject {
         case idle
         case syncing(uploaded: Int, total: Int, currentFile: String?)
         case synced
+        case partialFailure(rejected: Int, reason: String)
         case offline(String)
         case unauthorized
     }
@@ -65,6 +66,8 @@ public final class MeetingSyncStatus: ObservableObject {
             return "Checking server…"
         case .synced:
             return pending > 0 ? "\(pending) meeting\(pending == 1 ? "" : "s") pending" : "Up to date"
+        case .partialFailure(let rejected, _):
+            return "\(rejected) file\(rejected == 1 ? "" : "s") could not upload"
         case .offline(let reason):
             return pending > 0
                 ? "Offline · \(pending) meeting\(pending == 1 ? "" : "s") pending"
@@ -78,7 +81,7 @@ public final class MeetingSyncStatus: ObservableObject {
         switch state {
         case .disabled, .noServer, .offline:
             return "icloud.slash"
-        case .noToken, .unauthorized:
+        case .noToken, .unauthorized, .partialFailure:
             return "exclamationmark.icloud"
         case .syncing:
             return "icloud.and.arrow.up"
@@ -91,7 +94,7 @@ public final class MeetingSyncStatus: ObservableObject {
         switch state {
         case .idle, .syncing, .synced:
             return true
-        case .disabled, .noServer, .noToken, .offline, .unauthorized:
+        case .disabled, .noServer, .noToken, .partialFailure, .offline, .unauthorized:
             return false
         }
     }
@@ -278,6 +281,22 @@ public enum MeetingSyncScanner {
     static func sha256Hex(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
+
+    /// Normalizes a device name to printable HTTP-header ASCII so macOS smart apostrophes
+    /// (e.g. `Charles’s MacBook Pro`) are preserved cleanly by HTTP servers.
+    public static func asciiHeaderValue(_ raw: String) -> String {
+        let mapped = raw
+            .replacingOccurrences(of: "\u{2018}", with: "'")
+            .replacingOccurrences(of: "\u{2019}", with: "'")
+            .replacingOccurrences(of: "\u{201C}", with: "\"")
+            .replacingOccurrences(of: "\u{201D}", with: "\"")
+            .replacingOccurrences(of: "\u{2013}", with: "-")
+            .replacingOccurrences(of: "\u{2014}", with: "-")
+            .folding(options: .diacriticInsensitive, locale: Locale(identifier: "en_US_POSIX"))
+        let ascii = String(mapped.unicodeScalars.filter { $0.value >= 0x20 && $0.value <= 0x7E })
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return String(ascii.prefix(128))
+    }
 }
 
 struct MeetingSyncState: Codable, Equatable, Sendable {
@@ -292,11 +311,33 @@ struct MeetingSyncState: Codable, Equatable, Sendable {
         var sha256: String
     }
 
+    struct RejectedFile: Codable, Equatable, Sendable {
+        var size: UInt64
+        var sha256: String
+        var reason: String
+    }
+
     var version: Int = 1
     /// `"<folder>/<name>"` -> cached SHA-256 for `(size, mtimeMs)`.
     var hashes: [String: CachedHash] = [:]
     /// `serverKey -> folder -> fileName -> UploadedFile`.
     var uploaded: [String: [String: [String: UploadedFile]]] = [:]
+    /// `serverKey -> folder -> fileName -> RejectedFile` for permanent 4xx rejections.
+    var rejected: [String: [String: [String: RejectedFile]]] = [:]
+
+    enum CodingKeys: String, CodingKey {
+        case version, hashes, uploaded, rejected
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
+        hashes = try c.decodeIfPresent([String: CachedHash].self, forKey: .hashes) ?? [:]
+        uploaded = try c.decodeIfPresent([String: [String: [String: UploadedFile]]].self, forKey: .uploaded) ?? [:]
+        rejected = try c.decodeIfPresent([String: [String: [String: RejectedFile]]].self, forKey: .rejected) ?? [:]
+    }
 
     static func load(from url: URL) -> MeetingSyncState {
         guard let data = try? Data(contentsOf: url),
@@ -334,12 +375,50 @@ struct MeetingSyncState: Codable, Equatable, Sendable {
         return done.size == file.size && done.sha256 == cached.sha256
     }
 
+    func isLocallyMarkedRejected(serverKey: String, folder: String, file: LocalMeetingFile) -> RejectedFile? {
+        let key = "\(folder)/\(file.name)"
+        guard let cached = hashes[key], cached.size == file.size, cached.mtimeMs == file.mtimeMs,
+              let rej = rejected[serverKey]?[folder]?[file.name],
+              rej.size == file.size && rej.sha256 == cached.sha256 else {
+            return nil
+        }
+        return rej
+    }
+
     mutating func markUploaded(serverKey: String, folder: String, name: String, size: UInt64, sha256: String) {
         var byFolder = uploaded[serverKey] ?? [:]
         var byFile = byFolder[folder] ?? [:]
         byFile[name] = UploadedFile(size: size, sha256: sha256)
         byFolder[folder] = byFile
         uploaded[serverKey] = byFolder
+        clearRejected(serverKey: serverKey, folder: folder, name: name)
+    }
+
+    mutating func markRejected(serverKey: String, folder: String, name: String, size: UInt64, sha256: String, reason: String) {
+        var byFolder = rejected[serverKey] ?? [:]
+        var byFile = byFolder[folder] ?? [:]
+        byFile[name] = RejectedFile(size: size, sha256: sha256, reason: reason)
+        byFolder[folder] = byFile
+        rejected[serverKey] = byFolder
+    }
+
+    mutating func clearRejected(serverKey: String, folder: String, name: String) {
+        guard var byFolder = rejected[serverKey], var byFile = byFolder[folder] else { return }
+        byFile.removeValue(forKey: name)
+        if byFile.isEmpty { byFolder.removeValue(forKey: folder) } else { byFolder[folder] = byFile }
+        if byFolder.isEmpty { rejected.removeValue(forKey: serverKey) } else { rejected[serverKey] = byFolder }
+    }
+
+    func rejectedCount(serverKey: String) -> (count: Int, lastReason: String?) {
+        var count = 0
+        var lastReason: String?
+        for (_, byFile) in rejected[serverKey] ?? [:] {
+            for (_, entry) in byFile {
+                count += 1
+                lastReason = entry.reason
+            }
+        }
+        return (count, lastReason)
     }
 
     mutating func prune(keepingFolders validFolders: Set<String>) {
@@ -350,6 +429,10 @@ struct MeetingSyncState: Codable, Equatable, Sendable {
         for server in Array(uploaded.keys) {
             uploaded[server] = uploaded[server]?.filter { validFolders.contains($0.key) }
             if uploaded[server]?.isEmpty == true { uploaded.removeValue(forKey: server) }
+        }
+        for server in Array(rejected.keys) {
+            rejected[server] = rejected[server]?.filter { validFolders.contains($0.key) }
+            if rejected[server]?.isEmpty == true { rejected.removeValue(forKey: server) }
         }
     }
 }
@@ -364,12 +447,15 @@ public struct MeetingSyncProgress: Equatable, Sendable {
 
 public enum MeetingSyncOutcome: Equatable, Sendable {
     case synced(uploadedFiles: Int)
+    case partialFailure(uploadedFiles: Int, rejectedFiles: Int, message: String)
     case unauthorized
+    case cancelled
     case failed(message: String, pendingMeetings: Int)
 }
 
 enum MeetingSyncError: Error {
     case unauthorized
+    case permanent(Int, String)
     case http(Int, String)
     case invalidResponse(String)
 }
@@ -394,7 +480,7 @@ public struct MeetingSyncRunner: Sendable {
         self.meetingsRoot = meetingsRoot
         self.stateURL = stateURL
         self.transport = transport
-        self.device = device
+        self.device = MeetingSyncScanner.asciiHeaderValue(device)
         self.preferredChunkBytes = max(1024, preferredChunkBytes)
     }
 
@@ -404,7 +490,7 @@ public struct MeetingSyncRunner: Sendable {
            let home = ProcessInfo.processInfo.environment["BENTO_HOME"] {
             name += " (dev \((home as NSString).lastPathComponent))"
         }
-        return name
+        return MeetingSyncScanner.asciiHeaderValue(name)
     }
 
     public func pendingMeetingCount(forServerKey serverKey: String) -> Int {
@@ -412,7 +498,10 @@ public struct MeetingSyncRunner: Sendable {
         return MeetingSyncScanner.completeMeetings(root: meetingsRoot).reduce(0) { count, entry in
             let folder = entry.folder.lastPathComponent
             let files = MeetingSyncScanner.uploadableFiles(in: entry.folder)
-            let needsUpload = files.contains { !state.isLocallyMarkedUploaded(serverKey: serverKey, folder: folder, file: $0) }
+            let needsUpload = files.contains { file in
+                !state.isLocallyMarkedUploaded(serverKey: serverKey, folder: folder, file: file)
+                    && state.isLocallyMarkedRejected(serverKey: serverKey, folder: folder, file: file) == nil
+            }
             return count + (needsUpload ? 1 : 0)
         }
     }
@@ -437,14 +526,26 @@ public struct MeetingSyncRunner: Sendable {
             let folder = entry.folder.lastPathComponent
             let files = MeetingSyncScanner.uploadableFiles(in: entry.folder)
             guard !files.isEmpty else { return nil }
-            if !verifyServer, files.allSatisfy({ state.isLocallyMarkedUploaded(serverKey: serverKey, folder: folder, file: $0) }) {
-                return nil
+            if !verifyServer {
+                let hasPending = files.contains { file in
+                    !state.isLocallyMarkedUploaded(serverKey: serverKey, folder: folder, file: file)
+                        && state.isLocallyMarkedRejected(serverKey: serverKey, folder: folder, file: file) == nil
+                }
+                if !hasPending { return nil }
             }
             return WorkItem(folder: folder, files: files)
         }
 
         if work.isEmpty && !verifyServer {
             state.save(to: stateURL)
+            let rejected = state.rejectedCount(serverKey: serverKey)
+            if rejected.count > 0 {
+                return .partialFailure(
+                    uploadedFiles: 0,
+                    rejectedFiles: rejected.count,
+                    message: rejected.lastReason ?? "Server rejected \(rejected.count) file(s)"
+                )
+            }
             return .synced(uploadedFiles: 0)
         }
 
@@ -470,6 +571,10 @@ public struct MeetingSyncRunner: Sendable {
 
                 for file in item.files {
                     try Task.checkCancellation()
+                    if !verifyServer, state.isLocallyMarkedRejected(serverKey: serverKey, folder: item.folder, file: file) != nil {
+                        doneFiles += 1
+                        continue
+                    }
                     let fileHash = try state.sha256(for: item.folder, file: file)
                     if let existing = remote.files[file.name],
                        existing.size == file.size,
@@ -480,55 +585,82 @@ public struct MeetingSyncRunner: Sendable {
                     }
 
                     onProgress(MeetingSyncProgress(uploadedFiles: doneFiles, totalFiles: totalFiles, currentFile: file.name))
-                    let uploadedSize: UInt64
-                    let uploadedHash: String
-                    if file.size <= UInt64(chunkBytes) {
-                        let res = try await uploadWholeFile(
-                            baseURL: baseURL,
-                            token: token,
-                            folder: item.folder,
-                            file: file
-                        )
-                        uploadedSize = res.size
-                        uploadedHash = res.sha256
-                    } else {
-                        let resumeOffset: UInt64
-                        if let partial = remote.partials[file.name],
-                           partial.totalSize == file.size,
-                           partial.sha256 == fileHash,
-                           partial.receivedBytes <= file.size {
-                            resumeOffset = partial.receivedBytes
+                    do {
+                        let uploadedSize: UInt64
+                        let uploadedHash: String
+                        if file.size <= UInt64(chunkBytes) {
+                            let res = try await uploadWholeFile(
+                                baseURL: baseURL,
+                                token: token,
+                                folder: item.folder,
+                                file: file
+                            )
+                            uploadedSize = res.size
+                            uploadedHash = res.sha256
                         } else {
-                            resumeOffset = 0
+                            let resumeOffset: UInt64
+                            if let partial = remote.partials[file.name],
+                               partial.totalSize == file.size,
+                               partial.sha256 == fileHash,
+                               partial.receivedBytes > 0,
+                               partial.receivedBytes < file.size {
+                                resumeOffset = partial.receivedBytes
+                            } else {
+                                resumeOffset = 0
+                            }
+                            try await uploadChunkedFile(
+                                baseURL: baseURL,
+                                token: token,
+                                folder: item.folder,
+                                file: file,
+                                sha256: fileHash,
+                                initialOffset: resumeOffset,
+                                chunkBytes: chunkBytes
+                            )
+                            uploadedSize = file.size
+                            uploadedHash = fileHash
                         }
-                        try await uploadChunkedFile(
-                            baseURL: baseURL,
-                            token: token,
+                        state.markUploaded(serverKey: serverKey, folder: item.folder, name: file.name, size: uploadedSize, sha256: uploadedHash)
+                        state.save(to: stateURL)
+                        uploadedFiles += 1
+                        doneFiles += 1
+                    } catch MeetingSyncError.permanent(let code, let msg) {
+                        let reason = msg.isEmpty ? "HTTP \(code) on \(file.name)" : "HTTP \(code) on \(file.name): \(msg)"
+                        state.markRejected(
+                            serverKey: serverKey,
                             folder: item.folder,
-                            file: file,
+                            name: file.name,
+                            size: file.size,
                             sha256: fileHash,
-                            initialOffset: resumeOffset,
-                            chunkBytes: chunkBytes
+                            reason: reason
                         )
-                        uploadedSize = file.size
-                        uploadedHash = fileHash
+                        state.save(to: stateURL)
+                        doneFiles += 1
                     }
-                    state.markUploaded(serverKey: serverKey, folder: item.folder, name: file.name, size: uploadedSize, sha256: uploadedHash)
-                    state.save(to: stateURL)
-                    uploadedFiles += 1
-                    doneFiles += 1
                 }
                 remainingMeetings -= 1
             }
 
             state.save(to: stateURL)
+            let rejected = state.rejectedCount(serverKey: serverKey)
+            if rejected.count > 0 {
+                return .partialFailure(
+                    uploadedFiles: uploadedFiles,
+                    rejectedFiles: rejected.count,
+                    message: rejected.lastReason ?? "Server rejected \(rejected.count) file(s)"
+                )
+            }
             return .synced(uploadedFiles: uploadedFiles)
         } catch is CancellationError {
             state.save(to: stateURL)
-            return .failed(message: "Cancelled", pendingMeetings: remainingMeetings)
+            return .cancelled
         } catch MeetingSyncError.unauthorized {
             state.save(to: stateURL)
             return .unauthorized
+        } catch MeetingSyncError.permanent(let code, let message) {
+            state.save(to: stateURL)
+            let detail = message.isEmpty ? "HTTP \(code)" : "HTTP \(code): \(message)"
+            return .failed(message: detail, pendingMeetings: max(1, remainingMeetings))
         } catch MeetingSyncError.http(let code, let message) {
             state.save(to: stateURL)
             let detail = message.isEmpty ? "HTTP \(code)" : "HTTP \(code): \(message)"
@@ -540,6 +672,15 @@ public struct MeetingSyncRunner: Sendable {
             state.save(to: stateURL)
             return .failed(message: error.localizedDescription, pendingMeetings: max(1, remainingMeetings))
         }
+    }
+
+    private func classifyHTTPError(_ status: Int, _ data: Data) -> MeetingSyncError {
+        let msg = parseError(data)
+        if status == 401 { return .unauthorized }
+        if (400..<500).contains(status), status != 408, status != 409, status != 429 {
+            return .permanent(status, msg)
+        }
+        return .http(status, msg)
     }
 
     private func fetchChunkLimit(baseURL: URL) async throws -> Int {
@@ -608,11 +749,13 @@ public struct MeetingSyncRunner: Sendable {
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         req.setValue(sha256, forHTTPHeaderField: "X-Content-SHA256")
-        req.setValue(device, forHTTPHeaderField: "X-Device")
+        if !device.isEmpty { req.setValue(device, forHTTPHeaderField: "X-Device") }
         let (respData, http) = try await transport.send(req)
-        if http.statusCode == 401 { throw MeetingSyncError.unauthorized }
         guard http.statusCode == 200 else {
-            throw MeetingSyncError.http(http.statusCode, parseError(respData))
+            throw classifyHTTPError(http.statusCode, respData)
+        }
+        guard let parsed = try? JSONDecoder().decode(UploadChunkResponse.self, from: respData), parsed.complete else {
+            throw MeetingSyncError.invalidResponse("Server did not confirm commit for \(file.name)")
         }
         return (size: UInt64(data.count), sha256: sha256)
     }
@@ -629,8 +772,9 @@ public struct MeetingSyncRunner: Sendable {
         let handle = try FileHandle(forReadingFrom: file.url)
         defer { try? handle.close() }
 
-        var offset = initialOffset
+        var offset = initialOffset < file.size ? initialOffset : 0
         var conflicts = 0
+        var committed = false
         while offset < file.size {
             try Task.checkCancellation()
             try handle.seek(toOffset: offset)
@@ -663,29 +807,33 @@ public struct MeetingSyncRunner: Sendable {
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
             req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
             req.setValue(chunkHash, forHTTPHeaderField: "X-Chunk-SHA256")
-            req.setValue(device, forHTTPHeaderField: "X-Device")
+            if !device.isEmpty { req.setValue(device, forHTTPHeaderField: "X-Device") }
             let (respData, http) = try await transport.send(req)
 
-            if http.statusCode == 401 { throw MeetingSyncError.unauthorized }
             if http.statusCode == 409 {
                 conflicts += 1
                 guard conflicts <= 3,
                       let err = try? JSONDecoder().decode(ServerErrorResponse.self, from: respData),
-                      let serverOffset = err.receivedBytes,
-                      serverOffset <= file.size else {
+                      let serverOffset = err.receivedBytes else {
                     throw MeetingSyncError.http(409, parseError(respData))
                 }
-                offset = serverOffset
+                offset = serverOffset < file.size ? serverOffset : 0
                 continue
             }
             guard http.statusCode == 200 else {
-                throw MeetingSyncError.http(http.statusCode, parseError(respData))
+                throw classifyHTTPError(http.statusCode, respData)
             }
             guard let parsed = try? JSONDecoder().decode(UploadChunkResponse.self, from: respData) else {
                 throw MeetingSyncError.invalidResponse("Unreadable chunk response for \(file.name)")
             }
             offset = parsed.receivedBytes
-            if parsed.complete { break }
+            if parsed.complete {
+                committed = true
+                break
+            }
+        }
+        guard committed else {
+            throw MeetingSyncError.invalidResponse("Server did not confirm commit for \(file.name)")
         }
     }
 
@@ -710,9 +858,13 @@ public final class MeetingSync {
     private let log = Logger(subsystem: Log.subsystem, category: "voice.meetings.sync")
     private var settings = SyncServerSettings(tokenFile: MeetingsSettings.defaultTokenFile)
     private var running = false
-    private var syncTask: Task<Void, Never>?
+    /// Active detached worker; replaced only after cancelling the old one and awaiting its exit.
+    private var activeWorker: Task<Void, Never>?
+    /// Monotonic generation guard: stale progress or completion callbacks from cancelled passes are ignored.
+    private var generation: UInt64 = 0
     private var debounceWork: DispatchWorkItem?
     private var retryWork: DispatchWorkItem?
+    private var retryNeedsVerify = false
     private var backoff: TimeInterval = 5
     private var needsFollowUp = false
     private var followUpVerify = false
@@ -724,6 +876,8 @@ public final class MeetingSync {
     public init(runner: MeetingSyncRunner = MeetingSyncRunner()) {
         self.runner = runner
     }
+
+    public var isRunning: Bool { running }
 
     public static var configuredSync: SyncServerSettings {
         ConfigStore.shared.section("meetings", default: MeetingsSettings()).sync
@@ -744,7 +898,7 @@ public final class MeetingSync {
             MainActor.assumeIsolated {
                 guard let self, self.running, self.settings.enabled else { return }
                 self.backoff = 5
-                self.scheduleSync(delay: 2.0, verifyServer: false)
+                self.scheduleSync(delay: 2.0, verifyServer: self.retryNeedsVerify)
             }
         }
         startNetworkMonitor()
@@ -787,7 +941,7 @@ public final class MeetingSync {
                     }
                     if path.status == .satisfied, self.settings.enabled {
                         self.backoff = 5
-                        self.scheduleSync(delay: 1.0, verifyServer: false)
+                        self.scheduleSync(delay: 1.0, verifyServer: self.retryNeedsVerify)
                     }
                 }
             }
@@ -864,7 +1018,7 @@ public final class MeetingSync {
             return
         }
 
-        if syncTask != nil {
+        if let worker = activeWorker, !worker.isCancelled {
             needsFollowUp = true
             followUpVerify = followUpVerify || verifyServer
             return
@@ -872,49 +1026,69 @@ public final class MeetingSync {
 
         retryWork?.cancel()
         retryWork = nil
+        generation &+= 1
+        let passGen = generation
+        let previous = activeWorker
         let runner = self.runner
         let serverKey = baseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         status.pending = runner.pendingMeetingCount(forServerKey: serverKey)
         status.state = .syncing(uploaded: 0, total: 0, currentFile: nil)
 
-        syncTask = Task { [weak self] in
-            let outcome = await Task.detached(priority: .utility) {
-                await runner.sync(baseURL: baseURL, token: token, verifyServer: verifyServer) { progress in
-                    Task { @MainActor [weak self] in
-                        self?.status.state = .syncing(
-                            uploaded: progress.uploadedFiles,
-                            total: progress.totalFiles,
-                            currentFile: progress.currentFile
-                        )
-                    }
+        activeWorker = Task.detached(priority: .utility) { [weak self] in
+            // Serialize against any cancelled prior worker so state files and server chunks never race.
+            await previous?.value
+            guard !Task.isCancelled else { return }
+            let outcome = await runner.sync(baseURL: baseURL, token: token, verifyServer: verifyServer) { progress in
+                Task { @MainActor [weak self] in
+                    guard let self, self.generation == passGen else { return }
+                    self.status.state = .syncing(
+                        uploaded: progress.uploadedFiles,
+                        total: progress.totalFiles,
+                        currentFile: progress.currentFile
+                    )
                 }
-            }.value
-            self?.finishPass(outcome: outcome, serverKey: serverKey)
+            }
+            await MainActor.run { [weak self] in
+                guard let self, self.generation == passGen else { return }
+                self.finishPass(outcome: outcome, serverKey: serverKey, verified: verifyServer)
+            }
         }
     }
 
-    private func finishPass(outcome: MeetingSyncOutcome, serverKey: String) {
-        syncTask = nil
+    private func finishPass(outcome: MeetingSyncOutcome, serverKey: String, verified: Bool) {
+        activeWorker = nil
         guard running, settings.enabled else { return }
 
         status.pending = runner.pendingMeetingCount(forServerKey: serverKey)
         switch outcome {
         case .synced(let uploadedFiles):
             backoff = 5
+            retryNeedsVerify = false
             status.state = .synced
             status.lastSync = Date()
             status.lastError = nil
             if uploadedFiles > 0 {
                 log.info("uploaded \(uploadedFiles) meeting file(s) to \(serverKey, privacy: .public)")
             }
+        case .partialFailure(let uploadedFiles, let rejectedFiles, let message):
+            backoff = 5
+            retryNeedsVerify = false
+            status.state = .partialFailure(rejected: rejectedFiles, reason: message)
+            status.lastSync = Date()
+            status.lastError = message
+            log.error("meeting sync uploaded \(uploadedFiles) file(s), \(rejectedFiles) permanently rejected: \(message, privacy: .public)")
         case .unauthorized:
+            retryNeedsVerify = false
             status.state = .unauthorized
             status.lastError = "Server rejected the token in \(settings.tokenFile)"
             log.error("meeting sync unauthorized by \(serverKey, privacy: .public)")
             needsFollowUp = false
             followUpVerify = false
             return
+        case .cancelled:
+            return
         case .failed(let message, let pendingMeetings):
+            retryNeedsVerify = retryNeedsVerify || verified
             status.pending = max(status.pending, pendingMeetings)
             status.state = .offline(message)
             status.lastError = message
@@ -938,7 +1112,7 @@ public final class MeetingSync {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.retryWork = nil
-                self.triggerSync(verifyServer: false)
+                self.triggerSync(verifyServer: self.retryNeedsVerify)
             }
         }
         retryWork = item
@@ -946,12 +1120,13 @@ public final class MeetingSync {
     }
 
     private func cancelWork() {
+        generation &+= 1
         debounceWork?.cancel()
         debounceWork = nil
         retryWork?.cancel()
         retryWork = nil
-        syncTask?.cancel()
-        syncTask = nil
+        retryNeedsVerify = false
+        activeWorker?.cancel()
         needsFollowUp = false
         followUpVerify = false
     }

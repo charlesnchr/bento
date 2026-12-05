@@ -618,7 +618,23 @@ private struct GeminiKeyRows: View {
 struct MeetingsSettingsView: View {
     @StateObject private var revision = SettingsRevision()
     @StateObject private var meetingsConfig = ConfigSection("meetings", default: MeetingsSettings())
+    @State private var serverDraft = ""
+    @State private var tokenFileDraft = ""
     private var settings: SettingsStore { SettingsStore() }
+
+    private var hasPendingDrafts: Bool {
+        serverDraft.trimmingCharacters(in: .whitespacesAndNewlines) != meetingsConfig.value.sync.server
+            || tokenFileDraft.trimmingCharacters(in: .whitespacesAndNewlines) != meetingsConfig.value.sync.tokenFile
+    }
+
+    private func applySyncDrafts() {
+        var updated = meetingsConfig.value
+        updated.sync.server = serverDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        updated.sync.tokenFile = tokenFileDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if updated != meetingsConfig.value {
+            meetingsConfig.value = updated
+        }
+    }
 
     var body: some View {
         let _ = revision.value
@@ -647,11 +663,23 @@ struct MeetingsSettingsView: View {
             }
             Section {
                 Toggle("Upload meetings", isOn: $meetingsConfig.value.sync.enabled)
-                TextField("Server", text: $meetingsConfig.value.sync.server, prompt: Text("https://meetings.example.com"))
+                TextField("Server", text: $serverDraft, prompt: Text("https://meetings.example.com"))
                     .textFieldStyle(.roundedBorder)
-                TextField("Token file", text: $meetingsConfig.value.sync.tokenFile)
+                    .onSubmit(applySyncDrafts)
+                TextField("Token file", text: $tokenFileDraft)
                     .textFieldStyle(.roundedBorder)
-                MeetingSyncStatusRow(enabled: meetingsConfig.value.sync.enabled)
+                    .onSubmit(applySyncDrafts)
+                if hasPendingDrafts {
+                    HStack {
+                        Text("Apply changes to update server or token file.")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Apply", action: applySyncDrafts)
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                    }
+                }
+                MeetingSyncStatusRow(enabled: meetingsConfig.value.sync.enabled && !hasPendingDrafts)
             } header: {
                 Text("Sync")
             } footer: {
@@ -676,6 +704,14 @@ struct MeetingsSettingsView: View {
             }
         }
         .formStyle(.grouped)
+        .onAppear {
+            serverDraft = meetingsConfig.value.sync.server
+            tokenFileDraft = meetingsConfig.value.sync.tokenFile
+        }
+        .onChange(of: meetingsConfig.value.sync) { _, sync in
+            serverDraft = sync.server
+            tokenFileDraft = sync.tokenFile
+        }
     }
 }
 
@@ -683,7 +719,7 @@ private struct MeetingSyncStatusRow: View {
     let enabled: Bool
 
     var body: some View {
-        if let sync = VoiceApp.current?.meetingSync {
+        if let sync = VoiceApp.current?.meetingSync, sync.isRunning {
             Row(sync: sync, status: sync.status, enabled: enabled)
         } else {
             LabeledContent("Status") { Text("Meetings module is off").foregroundStyle(.secondary) }

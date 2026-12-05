@@ -47,7 +47,10 @@ install -m 755 "$SRV/target/release/bento-meetings" "$BIN_DIR/bento-meetings.tmp
 mv -f "$BIN_DIR/bento-meetings.tmp" "$BIN_DIR/bento-meetings"
 
 say "installing systemd user unit"
-install -m 644 "$SRV/deploy/bento-meetings.service" "$UNIT_DIR/bento-meetings.service"
+sed -e "s|^Environment=BENTO_MEETINGS_ADDR=.*|Environment=BENTO_MEETINGS_ADDR=$ADDR|" \
+    -e "s|^Environment=BENTO_MEETINGS_DIR=.*|Environment=BENTO_MEETINGS_DIR=$MEETINGS_DIR|" \
+    "$SRV/deploy/bento-meetings.service" > "$UNIT_DIR/bento-meetings.service"
+chmod 644 "$UNIT_DIR/bento-meetings.service"
 systemctl --user daemon-reload
 systemctl --user enable --now bento-meetings.service
 systemctl --user restart bento-meetings.service

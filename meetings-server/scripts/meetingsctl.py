@@ -40,12 +40,33 @@ def load_token(token_file: str) -> str:
         return f.read().strip()
 
 
+class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP redirects so bearer tokens are never forwarded to another host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"redirect refused ({code} -> {newurl})",
+            headers,
+            fp,
+        )
+
+
+OPENER = urllib.request.build_opener(NoRedirectHandler())
+
+
 def normalize_base(server: str) -> str:
     s = server.strip().rstrip("/")
     if not s:
         raise SystemExit("set --server, BENTO_MEETINGS_SERVER, or meetings.sync.server in config.json")
     if "://" not in s:
         s = "https://" + s
+    parsed = urllib.parse.urlparse(s)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise SystemExit(f"invalid server URL: {s}")
+    if parsed.scheme == "http" and parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
+        raise SystemExit("plain http is only allowed for loopback addresses; use https://")
     return s
 
 
@@ -57,7 +78,7 @@ def request_json(method: str, url: str, token: str | None = None, data: bytes | 
         hdrs.update(headers)
     req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=120) as resp:
+        with OPENER.open(req, timeout=120) as resp:
             raw = resp.read()
             return resp.status, json.loads(raw.decode("utf-8")) if raw else {}
     except urllib.error.HTTPError as e:
@@ -65,7 +86,7 @@ def request_json(method: str, url: str, token: str | None = None, data: bytes | 
         try:
             body = json.loads(raw.decode("utf-8"))
         except Exception:
-            body = {"error": raw.decode("utf-8", errors="replace")}
+            body = {"error": e.reason or raw.decode("utf-8", errors="replace")}
         return e.code, body
 
 
@@ -121,14 +142,17 @@ def upload_folder(base: str, token: str, folder_path: str, device: str):
                 data=data,
                 headers={"X-Content-SHA256": digest, "X-Device": device},
             )
-            if st != 200:
+            if st != 200 or resp.get("complete") is not True:
                 raise SystemExit(f"upload failed for {name} ({st}): {resp}")
             print(f"sent  {folder}/{name} ({size} bytes)")
         else:
             partial = remote_partials.get(name)
             offset = 0
             if partial and partial.get("total_size") == size and partial.get("sha256") == digest:
-                offset = int(partial.get("received_bytes", 0))
+                candidate = int(partial.get("received_bytes", 0))
+                if 0 < candidate < size:
+                    offset = candidate
+            committed = False
             with open(full, "rb") as f:
                 while offset < size:
                     f.seek(offset)
@@ -147,11 +171,17 @@ def upload_folder(base: str, token: str, folder_path: str, device: str):
                         headers={"X-Chunk-SHA256": chunk_hash, "X-Device": device},
                     )
                     if st == 409 and "received_bytes" in resp:
-                        offset = int(resp["received_bytes"])
+                        server_offset = int(resp["received_bytes"])
+                        offset = server_offset if server_offset < size else 0
                         continue
                     if st != 200:
                         raise SystemExit(f"chunk upload failed for {name}@{offset} ({st}): {resp}")
                     offset = int(resp["received_bytes"])
+                    if resp.get("complete") is True:
+                        committed = True
+                        break
+            if not committed:
+                raise SystemExit(f"server did not confirm commit for {name}")
             print(f"sent  {folder}/{name} ({size} bytes, chunked)")
 
 

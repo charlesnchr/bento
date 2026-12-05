@@ -300,6 +300,37 @@ async fn whole_files_chunked_resume_and_persistence() {
     assert_eq!(state["files"]["notes.md"]["sha256"], renamed_hash);
     assert_eq!(state["files"]["part-1-mic.caf"]["sha256"], audio_hash);
 
+    // Whole file > 64 KiB (control limit) is accepted by the 16 MiB upload route limit.
+    let large_whole: Vec<u8> = (0..262_144u32).map(|i| (i % 251) as u8).collect();
+    let large_hash = sha256_hex(&large_whole);
+    let (st, res) = http(
+        srv.addr,
+        "PUT",
+        &format!("/v1/meetings/{folder}/files/part-2-mic.caf"),
+        Some(TOKEN),
+        &[("X-Content-SHA256", &large_hash)],
+        &large_whole,
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(res["complete"], true);
+    assert_eq!(std::fs::read(srv.dir.join(folder).join("part-2-mic.caf")).unwrap(), large_whole);
+
+    // A stranded partial with received_bytes == total_size is never advertised by scan_partials.
+    let stranded_dir = srv.dir.join(".staging").join(folder);
+    std::fs::create_dir_all(&stranded_dir).unwrap();
+    let stranded_bytes = b"0123456789";
+    let stranded_hash = sha256_hex(stranded_bytes);
+    std::fs::write(stranded_dir.join("part-3-mic.caf.part"), stranded_bytes).unwrap();
+    std::fs::write(
+        stranded_dir.join("part-3-mic.caf.meta.json"),
+        json!({"total_size": 10, "sha256": stranded_hash, "received_bytes": 10, "updated_at": 1}).to_string(),
+    )
+    .unwrap();
+    let (st, state) = http(srv.addr, "GET", &format!("/v1/meetings/{folder}"), Some(TOKEN), &[], b"").await;
+    assert_eq!(st, 200);
+    assert!(state["partials"].get("part-3-mic.caf").is_none());
+
     let dir = srv.stop().await;
     let _ = std::fs::remove_dir_all(dir);
 }

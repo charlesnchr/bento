@@ -434,7 +434,7 @@ impl Storage {
                 continue;
             };
             let actual = part_meta.len();
-            if actual == meta.received_bytes && actual <= meta.total_size && valid_sha256(&meta.sha256) {
+            if actual > 0 && actual == meta.received_bytes && actual < meta.total_size && valid_sha256(&meta.sha256) {
                 out.insert(
                     name.to_string(),
                     PartialEntry {
@@ -539,9 +539,9 @@ impl Storage {
         fs::rename(&tmp, &dest)?;
 
         // Clean up any abandoned chunked partial for the same file.
+        // Leave empty staging directory removal to gc_staging to avoid racing sibling uploads.
         let _ = fs::remove_file(self.part_path(folder, name));
         let _ = fs::remove_file(self.meta_path(folder, name));
-        self.cleanup_empty_staging_folder(folder);
 
         let meta = fs::metadata(&dest)?;
         let size = meta.len();
@@ -659,15 +659,14 @@ impl Storage {
         }
 
         let now = now_ms();
-        let meta = PartialMeta {
-            total_size,
-            sha256: expected_sha256.to_string(),
-            received_bytes: end,
-            updated_at: now,
-        };
-        write_json_atomic(&meta_file, &meta)?;
-
         if end < total_size {
+            let meta = PartialMeta {
+                total_size,
+                sha256: expected_sha256.to_string(),
+                received_bytes: end,
+                updated_at: now,
+            };
+            write_json_atomic(&meta_file, &meta)?;
             return Ok(UploadOutcome {
                 folder: folder.to_string(),
                 name: name.to_string(),
@@ -679,11 +678,12 @@ impl Storage {
         }
 
         // Final chunk arrived: verify full-file SHA-256 before committing atomically.
+        // Never persist received_bytes == total_size into .meta.json so a crash before
+        // commit never advertises an uncommitted file as fully received.
         let actual_hash = sha256_file(&part)?;
         if actual_hash != expected_sha256 {
             let _ = fs::remove_file(&part);
             let _ = fs::remove_file(&meta_file);
-            self.cleanup_empty_staging_folder(folder);
             return Err(Error::BadRequest(
                 "assembled file SHA-256 mismatch; partial upload discarded".into(),
             ));
@@ -698,7 +698,6 @@ impl Storage {
         let dest = dest_dir.join(name);
         fs::rename(&part, &dest)?;
         let _ = fs::remove_file(&meta_file);
-        self.cleanup_empty_staging_folder(folder);
 
         let dest_meta = fs::metadata(&dest)?;
         let size = dest_meta.len();

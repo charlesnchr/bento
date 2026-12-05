@@ -22,6 +22,7 @@ Unlike `bento-sync` (real-time two-way notes/todos sync), meeting upload is one-
 * `<folder>` matches `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$` with no `..` (Bento uses `yyyyMMdd-HHmmss-<8-char UUID prefix>`).
 * `<name>` must be one of `meeting.json`, `transcript.json`, `notes.md`, or `part-<N>-(mic|system).(caf|wav|flac|m4a)` (`1 <= N <= 9999`).
 * Every write goes through `.staging/` and is moved atomically into `<root>/<folder>/<name>` only after its full-file SHA-256 matches.
+* `<root>` is assumed to be a private local directory owned by the service user (mode `0700`, no untrusted symlinks).
 
 ## Auth
 
@@ -59,7 +60,8 @@ Config section `meetings.sync` in `~/.config/bento/config.json` (same shape as `
 
 ## Client behaviour
 
-* Only uploads meetings with `status == .complete` (never in-flight recordings).
+* Only uploads meetings with `status == .complete` (never in-flight recordings; `.interrupted` meetings are recovered to `.complete` on launch before uploading).
+* Permanent 4xx rejections on a single file (such as 413) are recorded per file so they do not block other meetings in the queue.
 * Uploads small text files (`meeting.json`, `transcript.json`, `notes.md`) before audio recordings, so readable notes reach the server within seconds even when recordings are large.
 * Checks `GET /v1/meetings/{folder}` before uploading: skips files whose `(size, sha256)` already match the server, and resumes interrupted large files from `partials[name].received_bytes`.
 * Streams SHA-256 and upload chunks directly from disk without buffering whole recordings in memory.

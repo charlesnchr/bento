@@ -23,21 +23,35 @@ private final class FakeMeetingsServer: MeetingSyncTransport, @unchecked Sendabl
     var files: [String: [String: StoredFile]] = [:]
     var partials: [String: [String: Partial]] = [:]
     var requests: [String] = []
+    var seenDeviceHeaders: [String] = []
     /// Optional hook to inject a 409 conflict once at a specific chunk offset.
     var forceConflictOnce: (folder: String, name: String, serverOffset: UInt64)?
+    /// Optional hook to reject specific `(folder, name)` uploads with a permanent status code (e.g. 413).
+    var rejectFiles: [String: Int] = [:]
 
     init(token: String = "test-token-0123456789abcdef", maxChunkBytes: Int = 4096) {
         self.expectedToken = token
         self.maxChunkBytes = maxChunkBytes
     }
 
-    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+    private func withLock<T>(_ body: () -> T) -> T {
         lock.lock()
         defer { lock.unlock() }
+        return body()
+    }
+
+    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        withLock { handle(request) }
+    }
+
+    private func handle(_ request: URLRequest) -> (Data, HTTPURLResponse) {
         let url = request.url!
         let method = request.httpMethod ?? "GET"
         let path = url.path
         requests.append("\(method) \(path)")
+        if let dev = request.value(forHTTPHeaderField: "X-Device") {
+            seenDeviceHeaders.append(dev)
+        }
 
         func respond(_ status: Int, _ obj: Any) -> (Data, HTTPURLResponse) {
             let data = (try? JSONSerialization.data(withJSONObject: obj)) ?? Data()
@@ -81,6 +95,9 @@ private final class FakeMeetingsServer: MeetingSyncTransport, @unchecked Sendabl
         // /v1/meetings/{folder}/files/{name}
         if method == "PUT", parts.count == 5, parts[0] == "v1", parts[1] == "meetings", parts[3] == "files" {
             let folder = parts[2], name = parts[4]
+            if let code = rejectFiles["\(folder)/\(name)"] {
+                return respond(code, ["error": "rejected with \(code)"])
+            }
             let body = request.httpBody ?? Data()
             let expected = request.value(forHTTPHeaderField: "X-Content-SHA256") ?? ""
             let actual = SHA256.hash(data: body).map { String(format: "%02x", $0) }.joined()
@@ -93,6 +110,9 @@ private final class FakeMeetingsServer: MeetingSyncTransport, @unchecked Sendabl
         // /v1/meetings/{folder}/files/{name}/chunks
         if method == "PUT", parts.count == 6, parts[0] == "v1", parts[1] == "meetings", parts[3] == "files", parts[5] == "chunks" {
             let folder = parts[2], name = parts[4]
+            if let code = rejectFiles["\(folder)/\(name)"] {
+                return respond(code, ["error": "rejected with \(code)"])
+            }
             let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
             let query = Dictionary(uniqueKeysWithValues: (comps?.queryItems ?? []).map { ($0.name, $0.value ?? "") })
             guard let offset = UInt64(query["offset"] ?? ""),
@@ -153,15 +173,16 @@ private final class FakeMeetingsServer: MeetingSyncTransport, @unchecked Sendabl
     private func writeMeeting(
         root: URL,
         folderName: String,
+        startedAt: Date = Date(timeIntervalSince1970: 1_760_000_000),
         status: MeetingMeta.Status = .complete,
         title: String? = "Design review",
         audioFiles: [String: Data] = [:]
     ) throws -> URL {
         let folder = root.appendingPathComponent(folderName, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        var meta = MeetingMeta(id: UUID(), startedAt: Date(timeIntervalSince1970: 1_760_000_000))
+        var meta = MeetingMeta(id: UUID(), startedAt: startedAt)
         meta.status = status
-        meta.endedAt = Date(timeIntervalSince1970: 1_760_001_800)
+        meta.endedAt = startedAt.addingTimeInterval(1800)
         meta.title = title
         let doc = MeetingDocument(folder: folder, meta: meta, transcript: MeetingTranscript())
         let snapshot = try MeetingStore.snapshot(doc)
@@ -190,6 +211,8 @@ private final class FakeMeetingsServer: MeetingSyncTransport, @unchecked Sendabl
         #expect(!MeetingSyncScanner.isUploadableFile("batch-1-0.caf"))
         #expect(!MeetingSyncScanner.isUploadableFile(".DS_Store"))
 
+        #expect(MeetingSyncScanner.asciiHeaderValue("Charles\u{2019}s MacBook Pro") == "Charles's MacBook Pro")
+
         let folder = try writeMeeting(
             root: sandbox,
             folderName: "20261205-143000-1A2B3C4D",
@@ -215,13 +238,20 @@ private final class FakeMeetingsServer: MeetingSyncTransport, @unchecked Sendabl
         _ = try writeMeeting(root: meetingsRoot, folderName: "20261205-150000-99999999", status: .recording)
 
         let server = FakeMeetingsServer(maxChunkBytes: 4096)
-        let runner = MeetingSyncRunner(meetingsRoot: meetingsRoot, stateURL: stateURL, transport: server, device: "TestMac", preferredChunkBytes: 4096)
+        let runner = MeetingSyncRunner(
+            meetingsRoot: meetingsRoot,
+            stateURL: stateURL,
+            transport: server,
+            device: "Charles\u{2019}s MacBook",
+            preferredChunkBytes: 4096
+        )
         let baseURL = URL(string: "https://meetings.example.com")!
 
         let first = await runner.sync(baseURL: baseURL, token: server.expectedToken, verifyServer: true)
         #expect(first == .synced(uploadedFiles: 4))
         #expect(server.files[folderName]?.keys.sorted() == ["meeting.json", "notes.md", "part-1-mic.caf", "transcript.json"])
         #expect(server.files["20261205-150000-99999999"] == nil)
+        #expect(server.seenDeviceHeaders.allSatisfy { $0 == "Charles's MacBook" })
         #expect(runner.pendingMeetingCount(forServerKey: baseURL.absoluteString) == 0)
 
         // Second routine pass makes zero network calls because state cache marks everything uploaded.
@@ -264,6 +294,68 @@ private final class FakeMeetingsServer: MeetingSyncTransport, @unchecked Sendabl
         #expect(outcome == .synced(uploadedFiles: 4))
         #expect(server.files[folderName]?["part-1-mic.caf"]?.data == audio)
         #expect(server.partials[folderName]?["part-1-mic.caf"] == nil)
+    }
+
+    @Test func fullLengthUncommittedPartialRestartsFromZeroAndCommits() async throws {
+        let sandbox = try makeSandbox("stranded-partial")
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+        let meetingsRoot = sandbox.appendingPathComponent("meetings", isDirectory: true)
+        let stateURL = sandbox.appendingPathComponent("state.json")
+
+        let folderName = "20261205-161500-DEADBEEF"
+        let audio = Data((0..<8_000).map { UInt8(($0 * 13) % 251) })
+        let audioHash = SHA256.hash(data: audio).map { String(format: "%02x", $0) }.joined()
+        _ = try writeMeeting(root: meetingsRoot, folderName: folderName, status: .complete, audioFiles: ["part-1-mic.caf": audio])
+
+        let server = FakeMeetingsServer(maxChunkBytes: 3000)
+        // Simulate a server advertising an uncommitted partial whose received_bytes == total_size.
+        server.partials[folderName] = [
+            "part-1-mic.caf": .init(data: audio, totalSize: UInt64(audio.count), sha256: audioHash),
+        ]
+
+        let runner = MeetingSyncRunner(meetingsRoot: meetingsRoot, stateURL: stateURL, transport: server, device: "TestMac", preferredChunkBytes: 3000)
+        let outcome = await runner.sync(baseURL: URL(string: "https://meetings.example.com")!, token: server.expectedToken, verifyServer: true)
+
+        #expect(outcome == .synced(uploadedFiles: 4))
+        #expect(server.files[folderName]?["part-1-mic.caf"]?.data == audio)
+    }
+
+    @Test func permanentRejectionOnOneFileDoesNotBlockLaterMeetings() async throws {
+        let sandbox = try makeSandbox("partial-failure")
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+        let meetingsRoot = sandbox.appendingPathComponent("meetings", isDirectory: true)
+        let stateURL = sandbox.appendingPathComponent("state.json")
+
+        let newer = "20261205-170000-22222222"
+        let older = "20261205-160000-11111111"
+        _ = try writeMeeting(
+            root: meetingsRoot,
+            folderName: newer,
+            startedAt: Date(timeIntervalSince1970: 1_760_005_000),
+            audioFiles: ["part-1-mic.caf": Data(repeating: 1, count: 500)]
+        )
+        _ = try writeMeeting(
+            root: meetingsRoot,
+            folderName: older,
+            startedAt: Date(timeIntervalSince1970: 1_760_000_000),
+            audioFiles: ["part-1-mic.caf": Data(repeating: 2, count: 500)]
+        )
+
+        let server = FakeMeetingsServer(maxChunkBytes: 4096)
+        server.rejectFiles["\(newer)/part-1-mic.caf"] = 413
+
+        let runner = MeetingSyncRunner(meetingsRoot: meetingsRoot, stateURL: stateURL, transport: server, device: "TestMac", preferredChunkBytes: 4096)
+        let baseURL = URL(string: "https://meetings.example.com")!
+        let outcome = await runner.sync(baseURL: baseURL, token: server.expectedToken, verifyServer: true)
+
+        guard case .partialFailure(let uploaded, let rejected, _) = outcome else {
+            Issue.record("expected partialFailure, got \(outcome)")
+            return
+        }
+        #expect(uploaded == 7)
+        #expect(rejected == 1)
+        #expect(server.files[older]?.keys.sorted() == ["meeting.json", "notes.md", "part-1-mic.caf", "transcript.json"])
+        #expect(runner.pendingMeetingCount(forServerKey: baseURL.absoluteString) == 0)
     }
 
     @Test func rejectsBadTokenAsUnauthorized() async throws {
