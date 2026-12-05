@@ -153,33 +153,42 @@ def upload_folder(base: str, token: str, folder_path: str, device: str):
                 if 0 < candidate < size:
                     offset = candidate
             committed = False
-            with open(full, "rb") as f:
-                while offset < size:
+            conflicts = 0
+            while offset < size:
+                with open(full, "rb") as f:
                     f.seek(offset)
                     chunk = f.read(chunk_size)
-                    chunk_hash = hashlib.sha256(chunk).hexdigest()
-                    url = (
-                        f"{base}/v1/meetings/{urllib.parse.quote(folder, safe='')}/files/"
-                        f"{urllib.parse.quote(name, safe='')}/chunks"
-                        f"?offset={offset}&total={size}&sha256={digest}"
-                    )
-                    st, resp = request_json(
-                        "PUT",
-                        url,
-                        token=token,
-                        data=chunk,
-                        headers={"X-Chunk-SHA256": chunk_hash, "X-Device": device},
-                    )
-                    if st == 409 and "received_bytes" in resp:
-                        server_offset = int(resp["received_bytes"])
-                        offset = server_offset if server_offset < size else 0
-                        continue
-                    if st != 200:
-                        raise SystemExit(f"chunk upload failed for {name}@{offset} ({st}): {resp}")
-                    offset = int(resp["received_bytes"])
-                    if resp.get("complete") is True:
-                        committed = True
-                        break
+                if not chunk:
+                    raise SystemExit(f"unexpected EOF reading {name} at offset {offset}")
+                chunk_hash = hashlib.sha256(chunk).hexdigest()
+                url = (
+                    f"{base}/v1/meetings/{urllib.parse.quote(folder, safe='')}/files/"
+                    f"{urllib.parse.quote(name, safe='')}/chunks"
+                    f"?offset={offset}&total={size}&sha256={digest}"
+                )
+                st, resp = request_json(
+                    "PUT",
+                    url,
+                    token=token,
+                    data=chunk,
+                    headers={"X-Chunk-SHA256": chunk_hash, "X-Device": device},
+                )
+                if st == 409 and "received_bytes" in resp:
+                    conflicts += 1
+                    if conflicts > 3:
+                        raise SystemExit(f"chunk upload failed for {name} after 3 conflicts: {resp}")
+                    server_offset = int(resp["received_bytes"])
+                    offset = server_offset if server_offset < size else 0
+                    if offset == 0:
+                        size = os.path.getsize(full)
+                        digest = sha256_file(full)
+                    continue
+                if st != 200:
+                    raise SystemExit(f"chunk upload failed for {name}@{offset} ({st}): {resp}")
+                offset = int(resp["received_bytes"])
+                if resp.get("complete") is True:
+                    committed = True
+                    break
             if not committed:
                 raise SystemExit(f"server did not confirm commit for {name}")
             print(f"sent  {folder}/{name} ({size} bytes, chunked)")

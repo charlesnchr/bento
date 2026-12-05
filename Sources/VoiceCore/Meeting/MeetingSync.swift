@@ -624,7 +624,7 @@ public struct MeetingSyncRunner: Sendable {
                             } else {
                                 resumeOffset = 0
                             }
-                            try await uploadChunkedFile(
+                            let res = try await uploadChunkedFile(
                                 baseURL: baseURL,
                                 token: token,
                                 folder: item.folder,
@@ -633,9 +633,14 @@ public struct MeetingSyncRunner: Sendable {
                                 initialOffset: resumeOffset,
                                 chunkBytes: chunkBytes
                             )
-                            uploadedSize = file.size
-                            uploadedHash = fileHash
+                            uploadedSize = res.size
+                            uploadedHash = res.sha256
                         }
+                        state.hashes["\(item.folder)/\(file.name)"] = MeetingSyncState.CachedHash(
+                            size: uploadedSize,
+                            mtimeMs: file.mtimeMs,
+                            sha256: uploadedHash
+                        )
                         state.markUploaded(serverKey: serverKey, folder: item.folder, name: file.name, size: uploadedSize, sha256: uploadedHash)
                         state.save(to: stateURL)
                         uploadedFiles += 1
@@ -784,20 +789,25 @@ public struct MeetingSyncRunner: Sendable {
         sha256: String,
         initialOffset: UInt64,
         chunkBytes: Int
-    ) async throws {
-        let handle = try FileHandle(forReadingFrom: file.url)
-        defer { try? handle.close() }
-
-        var offset = initialOffset < file.size ? initialOffset : 0
+    ) async throws -> (size: UInt64, sha256: String) {
+        var totalSize = file.size
+        var expectedHash = sha256
+        var offset = initialOffset < totalSize ? initialOffset : 0
         var conflicts = 0
         var committed = false
-        while offset < file.size {
+
+        while offset < totalSize {
             try Task.checkCancellation()
-            try handle.seek(toOffset: offset)
-            let remaining = Int(min(UInt64(chunkBytes), file.size - offset))
-            guard let chunk = try handle.read(upToCount: remaining), !chunk.isEmpty else {
-                throw MeetingSyncError.invalidResponse("Unexpected EOF reading \(file.name)")
-            }
+            let chunk: Data = try {
+                let handle = try FileHandle(forReadingFrom: file.url)
+                defer { try? handle.close() }
+                try handle.seek(toOffset: offset)
+                let remaining = Int(min(UInt64(chunkBytes), totalSize - offset))
+                guard let data = try handle.read(upToCount: remaining), !data.isEmpty else {
+                    throw MeetingSyncError.invalidResponse("Unexpected EOF reading \(file.name)")
+                }
+                return data
+            }()
             let chunkHash = MeetingSyncScanner.sha256Hex(chunk)
             let pathURL = baseURL
                 .appendingPathComponent("v1/meetings")
@@ -810,8 +820,8 @@ public struct MeetingSyncRunner: Sendable {
             }
             components.queryItems = [
                 URLQueryItem(name: "offset", value: String(offset)),
-                URLQueryItem(name: "total", value: String(file.size)),
-                URLQueryItem(name: "sha256", value: sha256),
+                URLQueryItem(name: "total", value: String(totalSize)),
+                URLQueryItem(name: "sha256", value: expectedHash),
             ]
             guard let url = components.url else {
                 throw MeetingSyncError.invalidResponse("Invalid chunk URL")
@@ -831,9 +841,17 @@ public struct MeetingSyncRunner: Sendable {
                 guard conflicts <= 3,
                       let err = try? JSONDecoder().decode(ServerErrorResponse.self, from: respData),
                       let serverOffset = err.receivedBytes else {
-                    throw MeetingSyncError.http(409, parseError(respData))
+                    throw MeetingSyncError.permanent(409, parseError(respData))
                 }
-                offset = serverOffset < file.size ? serverOffset : 0
+                offset = serverOffset < totalSize ? serverOffset : 0
+                if offset == 0 {
+                    // Refresh size and digest from disk in case the file changed or cached hash was stale.
+                    if let attrs = try? FileManager.default.attributesOfItem(atPath: file.url.path),
+                       let freshSize = (attrs[.size] as? NSNumber)?.uint64Value {
+                        totalSize = freshSize
+                    }
+                    expectedHash = try MeetingSyncScanner.sha256Hex(of: file.url)
+                }
                 continue
             }
             guard http.statusCode == 200 else {
@@ -851,6 +869,7 @@ public struct MeetingSyncRunner: Sendable {
         guard committed else {
             throw MeetingSyncError.invalidResponse("Server did not confirm commit for \(file.name)")
         }
+        return (size: totalSize, sha256: expectedHash)
     }
 
     private func parseError(_ data: Data) -> String {
