@@ -23,6 +23,8 @@ MODEL = 'gemini-3.5-transcribe-preview'
 LIVE_MODEL = 'gemini-3.5-transcribe-live-preview'
 CLEANUP_MODEL = 'gemini-3.5-flash-lite'
 EDITING_MODEL = 'gemini-4-hydrogen'
+# Keep the prior editing/cleanup model on the allowlist so an un-updated app keeps working with a new helper.
+LEGACY_EDITING_MODELS = ('gemini-3.8-flash',)
 GPT_MODEL = 'gpt-transcribe'
 LUNA_MODEL = 'gpt-6-luna'
 MAI_MODEL = 'mai-transcribe-2'
@@ -210,7 +212,7 @@ class VertexBridge:
     async def generate(self, request):
         model = request.match_info['model']
         gateway_models = gateway_config(self.config)['models']
-        if model not in (MODEL, CLEANUP_MODEL, EDITING_MODEL, GPT_MODEL, LUNA_MODEL, MAI_MODEL, *gateway_models):
+        if model not in (MODEL, CLEANUP_MODEL, EDITING_MODEL, *LEGACY_EDITING_MODELS, GPT_MODEL, LUNA_MODEL, MAI_MODEL, *gateway_models):
             raise web.HTTPForbidden(text='Model is not enabled for Bento')
         try:
             body = await request.json()

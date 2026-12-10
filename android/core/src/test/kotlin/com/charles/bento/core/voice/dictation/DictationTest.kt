@@ -626,6 +626,7 @@ class DictationConfigTest {
         assertFalse(base.copy(live = true, legacyTranscribeEndpoint = true).liveActive)
         assertTrue(base.copy(live = true).liveActive)
         assertEquals("gemini-3.5-flash-lite", base.copy(cleanupModel = "gpt-6-luna").effectiveCleanupModel)
+        assertEquals("gemini-4-hydrogen", base.copy(cleanupModel = "gemini-3.8-flash").effectiveCleanupModel)
         assertFalse(base.copy(apiKey = "secret-key").toString().contains("secret-key"), "the key never reaches a log line")
     }
 }

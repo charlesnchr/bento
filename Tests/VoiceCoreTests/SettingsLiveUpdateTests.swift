@@ -76,7 +76,7 @@ extension SharedStateTests {
             #expect(SettingsStore().assistantLiveProvider == .gpt)
             UserDefaults.standard.set("gemini-9-live", forKey: "assistantLiveProvider")
             #expect(SettingsStore().assistantLiveProvider == .gpt, "An unknown synced value falls back to GPT-Live")
-            #expect(SettingsStore.AssistantLiveProvider.allCases.map(\.displayName) == ["Azure GPT-Live", "Gemini 3.8 Live"])
+            #expect(SettingsStore.AssistantLiveProvider.allCases.map(\.displayName) == ["Azure GPT-Live", "Gemini Live"])
         }
 
         @Test func manualReEnableClearsGateTrips() {

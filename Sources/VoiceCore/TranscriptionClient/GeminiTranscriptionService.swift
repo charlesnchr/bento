@@ -170,7 +170,7 @@ public struct GeminiTranscriptionService: TranscriptionServicing {
     }
 
     /// Two recognisers (Gemini and GPT by default, any pair in Settings) transcribe
-    /// in parallel, then 3.8 Flash hears the audio and writes the final text from both drafts. Formatting, tone and custom
+    /// in parallel, then Gemini 4 Hydrogen hears the audio and writes the final text from both drafts. Formatting, tone and custom
     /// instructions ride in that same review call, so it is three model calls,
     /// not four. One failed recogniser means reviewing the other's draft alone;
     /// a failed review fails the dictation, never inserting an unreviewed draft.

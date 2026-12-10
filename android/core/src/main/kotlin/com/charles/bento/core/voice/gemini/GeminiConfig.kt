@@ -37,7 +37,10 @@ object CleanupModels {
     }
 
     /** The public Gemini API serves only Gemini models; anything else falls back to the default. */
-    fun resolve(model: String?): String = model?.trim()?.takeIf { it.startsWith("gemini-") } ?: DEFAULT
+    fun resolve(model: String?): String = when (val id = model?.trim()) {
+        "gemini-3.8-flash" -> "gemini-4-hydrogen"
+        else -> id?.takeIf { it.startsWith("gemini-") } ?: DEFAULT
+    }
 }
 
 /** Request budgets, from the Mac's TimeoutPolicy. All seconds. */

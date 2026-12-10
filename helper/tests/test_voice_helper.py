@@ -119,7 +119,7 @@ class HelperTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.credentials.calls, 0)
 
     async def test_cleanup_and_editing_models_share_the_inline_content_guard(self):
-        for model in (helper.CLEANUP_MODEL, helper.EDITING_MODEL, helper.GPT_MODEL, helper.LUNA_MODEL,
+        for model in (helper.CLEANUP_MODEL, helper.EDITING_MODEL, *helper.LEGACY_EDITING_MODELS, helper.GPT_MODEL, helper.LUNA_MODEL,
                       helper.MAI_MODEL, GATEWAY_MODEL):
             response = await self.client.post('/v1beta/models/' + model + ':generateContent', headers=self.headers,
                 json={'contents': [{'parts': [{'fileData': {'fileUri': 'gs://example-bucket/file'}}]}]})

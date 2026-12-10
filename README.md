@@ -29,7 +29,7 @@ Idles at ~0 % CPU.
 | Mouse (off by default) | LinearMouse | per device: reverse scrolling (a mouse scrolls the traditional way while the trackpad stays natural), scroll speed, pointer speed and acceleration, acceleration off; defaults for mice and for trackpads, devices recognised by vendor and product id on every Mac that shares the config | — |
 | Dictation (off by default) | Jot, Wispr Flow | hold or tap a key and talk, the text lands where the cursor is; Gemini Transcribe (batch or live), Parakeet on the Mac, GPT Transcribe, MAI-Transcribe-2 or two at once with a review pass; cleanup model, tone matching, custom instructions and a dictionary that sync with your other Macs and the Android app; crash-safe recordings, offline queue, retry with another model, searchable history; optional floating composer; voice editing of what you just dictated; Capture Thought to Note appends what you say to a chosen note as a timestamped, collapsible entry | fn, right ⌘/⌥/⌃ or ⌥F17 (hold or tap), ⌃⌥⇧R retry |
 | Meetings (off by default) | Granola | records the mic plus system audio beside dictation; live transcript, tidied as it goes, gaps backfilled from the recording, summary with decisions and action items; a small capsule while recording; notes in Markdown | ⇧⌥F17 record/stop |
-| Assistant (off by default) | — | chat window for Hermes over ACP: Markdown, equations, images, tool steps, plan, attachments, `/` commands and `@` context, queue and steer, edit/regenerate/branch, history; keep on top like picture in picture, over full-screen apps and on every Space; continuous voice calls through Azure GPT-Live or Gemini 3.8 Live with Hermes doing the work, resumed where they left off until New Chat | ⇧⌥F18 window, ⌥F18 call (voice editing and requests with calls off), ⌃⌥F18 dictate a request (hold or tap) |
+| Assistant (off by default) | — | chat window for Hermes over ACP: Markdown, equations, images, tool steps, plan, attachments, `/` commands and `@` context, queue and steer, edit/regenerate/branch, history; keep on top like picture in picture, over full-screen apps and on every Space; continuous voice calls through Azure GPT-Live or Gemini Live with Hermes doing the work, resumed where they left off until New Chat | ⇧⌥F18 window, ⌥F18 call (voice editing and requests with calls off), ⌃⌥F18 dictate a request (hold or tap) |
 
 **Keyboard Shortcuts (⌥/)**, also in the menu bar menu, lists every action by
 module with its current shortcut. Type to filter by name, module or key (“left”
@@ -233,7 +233,7 @@ cleanup model; Parakeet v3 and Ultra stay selectable beside it. Adding a key
 switches the fallback back to Gemini unless you downloaded or picked Parakeet.
 Bento keeps the key in `~/.config/bento/gemini-api-key`, readable only by you
 (it moved there from the keychain, which asked for your password after every
-update). The key also carries Gemini 3.8 Live voice calls in the assistant. The other
+update). The key also carries Gemini 4 Live voice calls in the assistant. The other
 transcription models, meeting notes through Vertex AI and Gemini Live calls on
 Vertex go through a small local helper you run yourself: see `helper/README.md`.
 Gemini Live always uses dictation's Google connection, the key or the helper,

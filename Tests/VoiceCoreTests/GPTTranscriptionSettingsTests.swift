@@ -76,5 +76,12 @@ extension SharedStateTests {
             #expect(CleanupModels.available.map(\.id) == ["gemini-4-hydrogen", "gemini-3.5-flash-lite"],
                     "A relayed model with a built-in id is listed once")
         }
+        @Test func legacy38FlashOverrideMapsTo4Hydrogen() {
+            let settings = SettingsStore()
+            settings.setCleanupModelOverride("gemini-3.8-flash")
+            #expect(settings.geminiConfig.cleanupModel == "gemini-4-hydrogen", "Gemini API path maps legacy 3.8 Flash to 4 Hydrogen")
+            state.useRuntimeConfig(RuntimeConfigFixture.direct)
+            #expect(settings.geminiConfig.cleanupModel == "gemini-4-hydrogen", "Direct Vertex path keeps heavier model choice")
+        }
     }
 }
