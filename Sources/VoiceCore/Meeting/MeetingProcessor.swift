@@ -19,19 +19,47 @@ import Foundation
 /// cadence — and the guarantee that text about to be replaced is never paid to
 /// clean — is testable without a model.
 public enum MeetingCleanupPlanner {
-    public struct Batch: Equatable, Sendable {
+    public struct Turn: Equatable, Sendable {
         public var chunk: Int
+        public var channel: MeetingChannel?
         public var segments: [MeetingSegment]
+
+        public init(chunk: Int, channel: MeetingChannel?, segments: [MeetingSegment]) {
+            self.chunk = chunk
+            self.channel = channel
+            self.segments = segments
+        }
+    }
+
+    public struct Batch: Equatable, Sendable {
+        public var turns: [Turn]
         public var context: String
+
+        public init(turns: [Turn], context: String) {
+            self.turns = turns
+            self.context = context
+        }
+
+        public var isDualStream: Bool {
+            turns.contains { $0.channel != nil }
+        }
     }
 
     /// - Parameters:
     ///   - minWords: clean once this much new text has arrived…
     ///   - maxWait: …or once the oldest uncleaned text is this old.
     ///   - maxWords: cap per call, so one request never carries ten minutes.
+    ///   - settleSeconds: wait this long after a live segment lands in dual-stream
+    ///     mode so an overlapping utterance on the other channel can finish first.
     ///   - force: stopping — clean everything that is final.
     public static func next(in document: MeetingDocument, now: Date, force: Bool,
-                            minWords: Int = 140, maxWait: TimeInterval = 75, maxWords: Int = 450) -> Batch? {
+                            minWords: Int = 140, maxWait: TimeInterval = 75, maxWords: Int = 450,
+                            settleSeconds: TimeInterval = 5) -> Batch? {
+        if document.isDualStream {
+            return nextDualStream(in: document, now: now, force: force,
+                                  minWords: minWords, maxWait: maxWait, maxWords: maxWords,
+                                  settleSeconds: settleSeconds)
+        }
         for chunk in document.meta.chunks.sorted(by: { $0.index < $1.index }) {
             // While recording, this text is about to be replaced by the batch
             // transcript. At the end it is the best transcript there is — a
@@ -51,10 +79,74 @@ public enum MeetingCleanupPlanner {
                 take.append(segment)
                 taken += wordCount(segment.text)
             }
-            return Batch(chunk: chunk.index, segments: take,
-                         context: context(before: chunk.index, segment: take[0].id, in: document.transcript))
+            return Batch(
+                turns: [Turn(chunk: chunk.index, channel: nil, segments: take)],
+                context: context(before: chunk.index, segment: take[0].id, in: document.transcript)
+            )
         }
         return nil
+    }
+
+    private static func nextDualStream(
+        in document: MeetingDocument, now: Date, force: Bool,
+        minWords: Int, maxWait: TimeInterval, maxWords: Int, settleSeconds: TimeInterval
+    ) -> Batch? {
+        let chunksByIndex = Dictionary(uniqueKeysWithValues: document.meta.chunks.map { ($0.index, $0) })
+
+        // Do not clean turns that fall inside or past an un-transcribed gap on
+        // the other channel while recording, so once that gap batches, both sides
+        // interleave cleanly into separate turns instead of collapsing together.
+        let blockingStart: Double? = force ? nil : document.meta.chunks
+            .filter { $0.status == .awaitingBatch || $0.status == .buffering }
+            .map { document.meta.meetingSeconds(part: $0.part, frame: $0.startFrame) }
+            .min()
+
+        var eligible: [MeetingSegment] = []
+        for chunk in document.meta.chunks.sorted(by: { $0.index < $1.index }) {
+            if !force, chunk.status == .awaitingBatch || chunk.status == .failed || chunk.status == .buffering { continue }
+            let settled = !chunk.isOpen && (chunk.status == .complete || chunk.status == .batched)
+            let pending = document.transcript.pendingSegments(chunk: chunk.index)
+            // Always take a strict prefix per chunk so `cleanedThrough(chunk:)`
+            // stays an exact watermark with no skipped IDs.
+            for seg in pending {
+                if let limit = blockingStart, seg.start >= limit { break }
+                if !force, !settled, now.timeIntervalSince(seg.receivedAt) < settleSeconds { break }
+                eligible.append(seg)
+            }
+        }
+        guard !eligible.isEmpty else { return nil }
+
+        eligible.sort { ($0.start, $0.id) < ($1.start, $1.id) }
+        let totalWords = eligible.reduce(0) { $0 + wordCount($1.text) }
+        let oldestReceived = eligible.map(\.receivedAt).min() ?? now
+
+        var turns: [Turn] = []
+        var taken = 0
+        for seg in eligible {
+            let w = wordCount(seg.text)
+            if !turns.isEmpty, taken + w > maxWords { break }
+            let channel = seg.channel ?? chunksByIndex[seg.chunk]?.channel
+            if let last = turns.last, last.chunk == seg.chunk, last.channel == channel {
+                turns[turns.count - 1].segments.append(seg)
+            } else {
+                turns.append(Turn(chunk: seg.chunk, channel: channel, segments: [seg]))
+            }
+            taken += w
+        }
+        guard let firstSeg = turns.first?.segments.first else { return nil }
+
+        let allSettled = turns.allSatisfy { turn in
+            guard let chunk = chunksByIndex[turn.chunk] else { return false }
+            return !chunk.isOpen && (chunk.status == .complete || chunk.status == .batched)
+        }
+        guard force || allSettled || totalWords >= minWords || now.timeIntervalSince(oldestReceived) >= maxWait else {
+            return nil
+        }
+
+        return Batch(
+            turns: turns,
+            context: dualStreamContext(before: firstSeg, in: document.transcript)
+        )
     }
 
     /// The tail of the cleaned text just before this point, so the model keeps
@@ -66,6 +158,26 @@ public enum MeetingCleanupPlanner {
         guard let last = earlier.last else { return "" }
         guard last.text.count > characters else { return last.text }
         let tail = last.text.suffix(characters)
+        let start = tail.firstIndex(where: \.isWhitespace).map { tail.index(after: $0) } ?? tail.startIndex
+        return String(tail[start...])
+    }
+
+    static func dualStreamContext(before segment: MeetingSegment, in transcript: MeetingTranscript, characters: Int = 600) -> String {
+        let earlier = transcript.blocks
+            .filter { ($0.start, $0.lastSegment) < (segment.start, segment.id) }
+            .sorted { ($0.start, $0.chunk, $0.firstSegment) < ($1.start, $1.chunk, $1.firstSegment) }
+        guard !earlier.isEmpty else { return "" }
+        var lines: [String] = []
+        var total = 0
+        for block in earlier.reversed() {
+            let line = block.channel.map { "\($0.displayName): \(block.text)" } ?? block.text
+            if !lines.isEmpty, total + line.count > characters { break }
+            lines.append(line)
+            total += line.count
+        }
+        let joined = lines.reversed().joined(separator: "\n\n")
+        guard joined.count > characters else { return joined }
+        let tail = joined.suffix(characters)
         let start = tail.firstIndex(where: \.isWhitespace).map { tail.index(after: $0) } ?? tail.startIndex
         return String(tail[start...])
     }
@@ -119,9 +231,9 @@ public final class MeetingProcessor: ObservableObject, Identifiable {
         immediately ? saveNow() : saveSoon()
     }
 
-    func openChunk(part: Int, startFrame: Int64, status: MeetingChunk.Status) -> Int {
+    func openChunk(part: Int, startFrame: Int64, status: MeetingChunk.Status, channel: MeetingChannel? = nil) -> Int {
         let index = (document.meta.chunks.map(\.index).max() ?? 0) + 1
-        document.meta.chunks.append(MeetingChunk(index: index, part: part, startFrame: startFrame, status: status))
+        document.meta.chunks.append(MeetingChunk(index: index, part: part, startFrame: startFrame, status: status, channel: channel))
         saveNow()
         return index
     }
@@ -137,14 +249,15 @@ public final class MeetingProcessor: ObservableObject, Identifiable {
         document.meta.chunks.first { $0.index == index }
     }
 
-    func appendFinal(chunk: Int, text: String, start: Double) {
+    func appendFinal(chunk: Int, text: String, start: Double, channel: MeetingChannel? = nil) {
         // A span the batch path already rewrote owns its text outright.
         guard let record = self.chunk(chunk), record.status != .batched, record.status != .failed else { return }
         let corrected = ReplacementEngine.apply(services.replacementRules(), to: text)
         let id = document.transcript.nextSegmentID
         document.transcript.nextSegmentID += 1
         document.transcript.segments.append(MeetingSegment(
-            id: id, chunk: chunk, start: start, text: corrected, fromBatch: false, receivedAt: Date()
+            id: id, chunk: chunk, start: start, text: corrected, fromBatch: false, receivedAt: Date(),
+            channel: channel ?? record.channel
         ))
         saveSoon()
         pump()
@@ -225,11 +338,20 @@ public final class MeetingProcessor: ObservableObject, Identifiable {
     }
 
     private func runCleanup(_ batch: MeetingCleanupPlanner.Batch, rawOnFailure: Bool) async {
-        let raw = batch.segments.map(\.text).joined(separator: " ")
+        guard !batch.turns.isEmpty else { return }
+        if batch.turns.count == 1 {
+            await runSingleTurnCleanup(batch.turns[0], context: batch.context, rawOnFailure: rawOnFailure)
+            return
+        }
+        await runMultiTurnCleanup(batch, rawOnFailure: rawOnFailure)
+    }
+
+    private func runSingleTurnCleanup(_ turn: MeetingCleanupPlanner.Turn, context: String, rawOnFailure: Bool) async {
+        let raw = turn.segments.map(\.text).joined(separator: " ")
         var text = raw
         var cleaned = false
         if let model = services.text {
-            let prompt = MeetingPrompts.cleanup(newText: raw, context: batch.context,
+            let prompt = MeetingPrompts.cleanup(newText: raw, context: context,
                                                 vocabulary: services.vocabulary(), spellings: services.spellings())
             do {
                 let response = try await model.generate(prompt: prompt, json: false, deadline: 60)
@@ -249,16 +371,70 @@ public final class MeetingProcessor: ObservableObject, Identifiable {
             }
         }
         // The batch path may have replaced this chunk while the model was busy.
-        let current = document.transcript.pendingSegments(chunk: batch.chunk).prefix(batch.segments.count)
-        guard current.map(\.id) == batch.segments.map(\.id) else { return }
+        let current = document.transcript.pendingSegments(chunk: turn.chunk).prefix(turn.segments.count)
+        guard current.map(\.id) == turn.segments.map(\.id) else { return }
         document.transcript.blocks.append(MeetingBlock(
-            chunk: batch.chunk,
-            firstSegment: batch.segments[0].id,
-            lastSegment: batch.segments[batch.segments.count - 1].id,
-            start: batch.segments[0].start,
+            chunk: turn.chunk,
+            firstSegment: turn.segments[0].id,
+            lastSegment: turn.segments[turn.segments.count - 1].id,
+            start: turn.segments[0].start,
             text: ReplacementEngine.apply(services.replacementRules(), to: text),
-            cleaned: cleaned
+            cleaned: cleaned,
+            channel: turn.channel
         ))
+        saveSoon()
+    }
+
+    private func runMultiTurnCleanup(_ batch: MeetingCleanupPlanner.Batch, rawOnFailure: Bool) async {
+        let rawPairs: [(speaker: String, text: String)] = batch.turns.map { turn in
+            (speaker: (turn.channel ?? .them).displayName, text: turn.segments.map(\.text).joined(separator: " "))
+        }
+        var cleanedTexts: [String?] = Array(repeating: nil, count: batch.turns.count)
+        if let model = services.text {
+            let prompt = MeetingPrompts.cleanupTurns(rawPairs, context: batch.context,
+                                                     vocabulary: services.vocabulary(), spellings: services.spellings())
+            do {
+                let response = try await model.generate(prompt: prompt, json: false, deadline: 60)
+                document.meta.usage.textCalls += 1
+                if let parsed = MeetingPrompts.parseTurnCleanup(turns: rawPairs, response: response) {
+                    cleanedTexts = parsed
+                } else if !rawOnFailure {
+                    Log.transcription.info("meeting multi-turn cleanup unreadable — retrying later")
+                    cleanupRetryAt = Date().addingTimeInterval(30)
+                    return
+                }
+            } catch {
+                guard rawOnFailure else {
+                    Log.transcription.info("meeting cleanup unavailable (\(String(describing: error), privacy: .public)) — retrying later")
+                    cleanupRetryAt = Date().addingTimeInterval(30)
+                    return
+                }
+            }
+        }
+        // Verify every chunk represented in this batch still has the exact same
+        // pending prefix (guards against concurrent runBatch replacement).
+        var expectedByChunk: [Int: [Int]] = [:]
+        for turn in batch.turns {
+            expectedByChunk[turn.chunk, default: []].append(contentsOf: turn.segments.map(\.id))
+        }
+        for (chunkID, ids) in expectedByChunk {
+            let current = document.transcript.pendingSegments(chunk: chunkID).prefix(ids.count)
+            guard current.map(\.id) == ids else { return }
+        }
+        let rules = services.replacementRules()
+        for (index, turn) in batch.turns.enumerated() {
+            let chosen = cleanedTexts[index]
+            let text = chosen ?? rawPairs[index].text
+            document.transcript.blocks.append(MeetingBlock(
+                chunk: turn.chunk,
+                firstSegment: turn.segments[0].id,
+                lastSegment: turn.segments[turn.segments.count - 1].id,
+                start: turn.segments[0].start,
+                text: ReplacementEngine.apply(rules, to: text),
+                cleaned: chosen != nil,
+                channel: turn.channel
+            ))
+        }
         saveSoon()
     }
 
@@ -271,11 +447,12 @@ public final class MeetingProcessor: ObservableObject, Identifiable {
         }
         let folder = document.folder
         let vocabulary = services.vocabulary()
+        let channel = chunk.channel
         let base = document.meta.meetingSeconds(part: chunk.part, frame: chunk.startFrame)
         let range = MeetingFrameRange(start: chunk.startFrame, end: end)
         let result = await Task.detached(priority: .utility) {
             await Self.transcribe(folder: folder, part: part, chunk: index, range: range,
-                                  batch: batch, vocabulary: vocabulary)
+                                  channel: channel, batch: batch, vocabulary: vocabulary)
         }.value
         guard let position = document.meta.chunks.firstIndex(where: { $0.index == index }),
               document.meta.chunks[position].status == .awaitingBatch else { return }
@@ -289,7 +466,8 @@ public final class MeetingProcessor: ObservableObject, Identifiable {
                 document.transcript.nextSegmentID += 1
                 document.transcript.segments.append(MeetingSegment(
                     id: id, chunk: index, start: base + piece.offset,
-                    text: ReplacementEngine.apply(rules, to: piece.text), fromBatch: true, receivedAt: Date()
+                    text: ReplacementEngine.apply(rules, to: piece.text), fromBatch: true, receivedAt: Date(),
+                    channel: channel
                 ))
             }
             document.meta.chunks[position].status = .batched
@@ -314,12 +492,15 @@ public final class MeetingProcessor: ObservableObject, Identifiable {
 
     private nonisolated static func transcribe(
         folder: URL, part: MeetingPart, chunk: Int, range: MeetingFrameRange,
-        batch: any MeetingBatchTranscribing, vocabulary: [String]
+        channel: MeetingChannel?, batch: any MeetingBatchTranscribing, vocabulary: [String]
     ) async -> Result<[(offset: Double, text: String)], Error> {
         do {
-            let samples = try MeetingAudioExtractor.samples(folder: folder, part: part, range: range)
+            let samples = try MeetingAudioExtractor.samples(folder: folder, part: part, range: range, channel: channel)
+            let windows = channel != nil
+                ? MeetingAudioExtractor.speechIslands(samples: samples)
+                : MeetingAudioExtractor.windows(sampleCount: samples.count, samples: samples)
             var pieces: [(offset: Double, text: String)] = []
-            for (number, window) in MeetingAudioExtractor.windows(sampleCount: samples.count, samples: samples).enumerated() {
+            for (number, window) in windows.enumerated() {
                 // Digital silence (a muted stretch): nothing an upload could return.
                 guard samples[window].contains(where: { $0 > 120 || $0 < -120 }) else { continue }
                 // A span this short sits between two others — a reconnect landing

@@ -67,6 +67,8 @@ public final class MeetingRecorder: ObservableObject {
     @Published public private(set) var latestLine: String = ""
     /// The utterance in progress, cleared when its final lands. Display only.
     @Published public private(set) var interim: String = ""
+    /// Per-channel utterances in progress for dual-stream recordings. Display only.
+    @Published public private(set) var interims: [MeetingChannel: String] = [:]
     @Published public private(set) var elapsed: TimeInterval = 0
     @Published public private(set) var micMuted = false
     @Published public private(set) var systemAudioActive = false
@@ -84,6 +86,7 @@ public final class MeetingRecorder: ObservableObject {
     private final class LiveLink {
         let session: MeetingLiveSession
         let chunk: Int
+        let channel: MeetingChannel?
         /// Meeting seconds at the chunk's first frame — the server's offsets are
         /// relative to the audio this session received.
         let chunkStart: Double
@@ -91,18 +94,41 @@ public final class MeetingRecorder: ObservableObject {
         var speechActive = false
         var quietSince: Date? = Date()
         var lastActivityStart: Double = 0
+        /// Clamps segment starts monotonically within a chunk so `cleanedThrough`
+        /// remains an exact prefix watermark even if a server offset jitters back.
+        var lastSegmentStart: Double
         var failed = false
         var events: Task<Void, Never>?
 
-        init(session: MeetingLiveSession, chunk: Int, chunkStart: Double) {
+        init(session: MeetingLiveSession, chunk: Int, channel: MeetingChannel?, chunkStart: Double) {
             self.session = session
             self.chunk = chunk
+            self.channel = channel
             self.chunkStart = chunkStart
+            self.lastSegmentStart = chunkStart
+        }
+    }
+
+    /// Independent Live session relay for one audio channel (`nil` in mono mode,
+    /// `.me` and `.them` in dual-stream mode).
+    private final class ChannelRelay {
+        let channel: MeetingChannel?
+        let router = MeetingStreamRouter()
+        var currentChunk: Int?
+        var active: LiveLink?
+        var candidate: MeetingLiveSession?
+        var nextConnectAt = Date.distantPast
+        var reconnectAttempts = 0
+        var goAwayPending = false
+        var connection: Connection = .unavailable
+
+        init(channel: MeetingChannel?) {
+            self.channel = channel
         }
     }
 
     private let mute = MeetingMuteSwitch()
-    private var router = MeetingStreamRouter()
+    private var relays: [ChannelRelay] = []
     private var audio: MeetingAudioSource?
     private var partIndex = 0
     /// True between a part's successful start and its end, so a part is never
@@ -110,17 +136,10 @@ public final class MeetingRecorder: ObservableObject {
     private var partOpen = false
     private var partStartedAt: Date?
     private var previousPartsSeconds: TimeInterval = 0
-    private var currentChunk: Int?
-    private var active: LiveLink?
-    /// A session being opened to rotate into, or to reconnect with.
-    private var candidate: MeetingLiveSession?
     /// Bumped whenever a part ends, so a candidate that finishes connecting
     /// afterwards knows it has nothing to attach to.
     private var generation = 0
-    private var flushing: [Task<Void, Never>] = []
-    private var nextConnectAt = Date.distantPast
-    private var reconnectAttempts = 0
-    private var goAwayPending = false
+    private var flushing: [UUID: Task<Void, Never>] = [:]
     private var transitioning = false
     private var ticker: Task<Void, Never>?
     private var lastPartSave = Date.distantPast
@@ -195,11 +214,14 @@ public final class MeetingRecorder: ObservableObject {
         ticker?.cancel()
         ticker = nil
         if wasRecording { await endPart() }
-        for task in flushing { await task.value }
-        flushing = []
+        let tasks = Array(flushing.values)
+        for task in tasks { await task.value }
+        flushing = [:]
         processor.setEndedAt(Date())
         connection = .unavailable
         level = 0
+        interim = ""
+        interims = [:]
         self.processor = nil
         transitioning = false
         Log.session.info("meeting stopped after \(Int(processor.document.meta.durationSeconds))s of audio")
@@ -217,9 +239,11 @@ public final class MeetingRecorder: ObservableObject {
     public func prepareForTermination() {
         guard let processor, phase != .idle else { return }
         generation += 1
-        if let candidate { Task { await candidate.abort() } }
-        if let active { Task { await active.session.abort() } }
-        let frames = router.framesDelivered
+        for relay in relays {
+            if let candidate = relay.candidate { Task { await candidate.abort() } }
+            if let active = relay.active { Task { await active.session.abort() } }
+        }
+        let frames = relays.map(\.router.framesDelivered).max() ?? 0
         processor.updatePart(partIndex) { $0.frames = max($0.frames, frames) }
         processor.setStatus(.interrupted)
         processor.saveSynchronously()
@@ -230,8 +254,6 @@ public final class MeetingRecorder: ObservableObject {
     private func startPart() throws {
         guard let processor else { return }
         partIndex += 1
-        let router = MeetingStreamRouter()
-        self.router = router
         let part = MeetingPart(index: partIndex, startedAt: Date())
         processor.addPart(part)
         let source = makeAudioSource()
@@ -241,63 +263,69 @@ public final class MeetingRecorder: ObservableObject {
         source.onDied = { [weak self] message in
             Task { @MainActor [weak self] in self?.captureDied(message) }
         }
-        // Before capture starts: the first buffer can land the instant the
-        // engine runs, and a buffer with no chunk to belong to is a lost word.
-        let link = attachFirstSession()
+        // Hub buffers the handful of frames that can arrive before we know
+        // whether system audio started, then drains them atomically into the
+        // attached channel router(s) so frame 0 is never lost.
+        let hub = MeetingFrameHub()
         let system: Bool
         do {
             system = try source.start(folder: processor.document.folder, part: part, mute: mute,
-                                      deliver: { [router] pcm in router.deliver(pcm) })
+                                      deliver: { [hub] frame in hub.deliver(frame) })
         } catch {
-            router.attach(nil)
-            if let link {
-                active = nil
-                Task { await link.session.abort() }
-            }
-            if let chunk = currentChunk {
-                processor.updateChunk(chunk) { $0.endFrame = 0; $0.status = .batched }
-            }
-            currentChunk = nil
             processor.updatePart(part.index, save: true) { $0.ended = true }
             throw error
         }
+        let partRelays = system
+            ? [ChannelRelay(channel: .me), ChannelRelay(channel: .them)]
+            : [ChannelRelay(channel: nil)]
+        relays = partRelays
+        let links: [(ChannelRelay, LiveLink)] = partRelays.compactMap { relay in
+            attachFirstSession(on: relay).map { (relay, $0) }
+        }
+        hub.attach(mic: partRelays[0].router, system: system ? partRelays[1].router : nil)
+        refreshConnection()
+
         audio = source
         partOpen = true
         systemAudioActive = system
         processor.updatePart(part.index, save: true) { $0.hasSystemAudio = system }
         partStartedAt = Date()
-        if let link { connect(link) }
+        for (relay, link) in links {
+            connect(link, on: relay)
+        }
     }
 
     /// The first session of a part attaches before its handshake: the ring
     /// holds the opening seconds, so the start of a meeting needs no batch call.
-    private func attachFirstSession() -> LiveLink? {
+    private func attachFirstSession(on relay: ChannelRelay) -> LiveLink? {
         guard let processor else { return nil }
         guard let session = makeLiveSession?() else {
-            currentChunk = processor.openChunk(part: partIndex, startFrame: router.framesDelivered, status: .buffering)
-            connection = .unavailable
+            relay.currentChunk = processor.openChunk(part: partIndex, startFrame: relay.router.framesDelivered,
+                                                     status: .buffering, channel: relay.channel)
+            relay.connection = .unavailable
             return nil
         }
-        let start = router.attach { pcm in session.enqueue(pcm) }
-        let chunk = processor.openChunk(part: partIndex, startFrame: start, status: .streaming)
-        let link = LiveLink(session: session, chunk: chunk,
+        let start = relay.router.attach { pcm in session.enqueue(pcm) }
+        let chunk = processor.openChunk(part: partIndex, startFrame: start, status: .streaming, channel: relay.channel)
+        let link = LiveLink(session: session, chunk: chunk, channel: relay.channel,
                             chunkStart: processor.document.meta.meetingSeconds(part: partIndex, frame: start))
-        active = link
-        currentChunk = chunk
-        connection = .connecting
+        relay.active = link
+        relay.currentChunk = chunk
+        relay.connection = .connecting
         return link
     }
 
-    private func connect(_ link: LiveLink) {
-        listen(to: link)
+    private func connect(_ link: LiveLink, on relay: ChannelRelay) {
+        listen(to: link, on: relay)
         Task { [weak self] in
             do {
                 try await link.session.start()
-                guard let self, self.active === link else { return }
-                self.connection = .live
-                self.reconnectAttempts = 0
+                guard let self, relay.active === link else { return }
+                relay.connection = .live
+                relay.reconnectAttempts = 0
+                self.refreshConnection()
             } catch {
-                self?.linkFailed(link, reason: "setup failed: \(error)")
+                self?.linkFailed(link, on: relay, reason: "setup failed: \(error)")
             }
         }
     }
@@ -306,36 +334,47 @@ public final class MeetingRecorder: ObservableObject {
         guard let processor, partOpen else { return }
         partOpen = false
         generation += 1
-        if let candidate {
-            self.candidate = nil
-            Task { await candidate.abort() }
+        let activeRelays = relays
+        for relay in activeRelays {
+            if let candidate = relay.candidate {
+                relay.candidate = nil
+                Task { await candidate.abort() }
+            }
         }
         let source = audio
         audio = nil
         // Stop first: the drain delivers the last buffers, and they belong to
-        // this chunk and its session.
+        // these chunks and their sessions.
         let result = await source?.stop()
-        let boundary = router.attach(nil)
-        if let current = currentChunk {
-            processor.updateChunk(current) { $0.endFrame = boundary }
-            if let link = active {
-                active = nil
-                flush(link)
-            } else {
-                processor.updateChunk(current) { $0.status = boundary > $0.startFrame ? .awaitingBatch : .batched }
+        var maxBoundary: Int64 = 0
+        for relay in activeRelays {
+            let boundary = relay.router.attach(nil)
+            maxBoundary = max(maxBoundary, boundary)
+            if let current = relay.currentChunk {
+                processor.updateChunk(current) { $0.endFrame = boundary }
+                if let link = relay.active {
+                    relay.active = nil
+                    flush(link)
+                } else {
+                    processor.updateChunk(current) { $0.status = boundary > $0.startFrame ? .awaitingBatch : .batched }
+                }
             }
+            relay.currentChunk = nil
+            relay.connection = .unavailable
         }
-        currentChunk = nil
+        relays = []
+        refreshConnection()
         processor.updatePart(partIndex, save: true) {
-            $0.frames = boundary
+            $0.frames = maxBoundary
             $0.mutedRanges = result?.mutedRanges ?? []
             $0.ended = true
         }
-        previousPartsSeconds += MeetingAudio.seconds(boundary)
+        previousPartsSeconds += MeetingAudio.seconds(maxBoundary)
         partStartedAt = nil
         elapsed = previousPartsSeconds
         level = 0
         interim = ""
+        interims = [:]
     }
 
     private func captureDied(_ message: String) {
@@ -365,25 +404,42 @@ public final class MeetingRecorder: ObservableObject {
 
     // MARK: - The Live relay
 
-    private func listen(to link: LiveLink) {
-        link.events = Task { [weak self, link] in
+    private func listen(to link: LiveLink, on relay: ChannelRelay) {
+        link.events = Task { [weak self, link, relay] in
             for await event in link.session.events {
-                self?.handle(event, from: link)
+                self?.handle(event, from: link, on: relay)
             }
         }
     }
 
-    private func handle(_ event: MeetingLiveEvent, from link: LiveLink) {
+    private func handle(_ event: MeetingLiveEvent, from link: LiveLink, on relay: ChannelRelay) {
         switch event {
         case .interim(let text):
-            if link === active {
-                latestLine = text
-                interim = text
+            if link === relay.active {
+                let formatted = Self.formatLine(text, channel: relay.channel)
+                latestLine = formatted
+                if let channel = relay.channel {
+                    interims[channel] = text
+                    interim = formatted
+                } else {
+                    interim = text
+                }
             }
         case .final(let text):
-            processor?.appendFinal(chunk: link.chunk, text: text, start: link.chunkStart + link.lastActivityStart)
-            latestLine = text
-            interim = ""
+            let start = max(link.lastSegmentStart, link.chunkStart + link.lastActivityStart)
+            link.lastSegmentStart = start
+            processor?.appendFinal(chunk: link.chunk, text: text, start: start, channel: relay.channel)
+            latestLine = Self.formatLine(text, channel: relay.channel)
+            if let channel = relay.channel {
+                interims.removeValue(forKey: channel)
+                if let other = interims.first {
+                    interim = Self.formatLine(other.value, channel: other.key)
+                } else {
+                    interim = ""
+                }
+            } else {
+                interim = ""
+            }
         case .usage(let audioTokens, let textTokens):
             processor?.addUsage(audioTokens: audioTokens, textTokens: textTokens)
         case .activityStart(let offset):
@@ -393,24 +449,31 @@ public final class MeetingRecorder: ObservableObject {
             link.speechActive = false
             link.quietSince = Date()
         case .goAway:
-            if link === active { goAwayPending = true }
+            if link === relay.active { relay.goAwayPending = true }
         case .failed(let why):
-            linkFailed(link, reason: why)
+            linkFailed(link, on: relay, reason: why)
         case .setupComplete:
             break
         }
     }
 
-    private func linkFailed(_ link: LiveLink, reason: String) {
+    private static func formatLine(_ text: String, channel: MeetingChannel?) -> String {
+        guard let channel else { return text }
+        return "\(channel.displayName): \(text)"
+    }
+
+    private func linkFailed(_ link: LiveLink, on relay: ChannelRelay, reason: String) {
         guard !link.failed else { return }
         link.failed = true
-        Log.transcription.info("meeting live session failed: \(reason, privacy: .public)")
-        guard link === active else { return } // a flushing session: its chunk goes to batch
-        active = nil
-        router.attach(nil)
+        let label = relay.channel?.rawValue ?? "mono"
+        Log.transcription.info("meeting live session [\(label, privacy: .public)] failed: \(reason, privacy: .public)")
+        guard link === relay.active else { return } // a flushing session: its chunk goes to batch
+        relay.active = nil
+        relay.router.attach(nil)
         processor?.updateChunk(link.chunk) { $0.status = .buffering }
-        connection = .reconnecting
-        nextConnectAt = Date().addingTimeInterval(backoff(reconnectAttempts))
+        relay.connection = .reconnecting
+        relay.nextConnectAt = Date().addingTimeInterval(backoff(relay.reconnectAttempts))
+        refreshConnection()
     }
 
     private func backoff(_ attempt: Int) -> TimeInterval {
@@ -419,36 +482,40 @@ public final class MeetingRecorder: ObservableObject {
 
     /// Opens the next session while the current one keeps streaming; the switch
     /// happens only once it is ready, so a rotation never leaves a hole.
-    private func beginHandoff() {
-        guard candidate == nil, let session = makeLiveSession?() else { return }
-        candidate = session
+    private func beginHandoff(on relay: ChannelRelay) {
+        guard relay.candidate == nil, let session = makeLiveSession?() else { return }
+        relay.candidate = session
         let generation = self.generation
-        if active == nil { connection = .reconnecting }
+        if relay.active == nil {
+            relay.connection = .reconnecting
+            refreshConnection()
+        }
         Task { [weak self] in
             do {
                 try await session.start()
             } catch {
-                guard let self, self.generation == generation, self.candidate === session else { return }
-                self.candidate = nil
-                self.reconnectAttempts += 1
-                self.nextConnectAt = Date().addingTimeInterval(self.backoff(self.reconnectAttempts - 1))
-                Log.transcription.info("meeting live session did not open: \(String(describing: error), privacy: .public)")
+                guard let self, self.generation == generation, relay.candidate === session else { return }
+                relay.candidate = nil
+                relay.reconnectAttempts += 1
+                relay.nextConnectAt = Date().addingTimeInterval(self.backoff(relay.reconnectAttempts - 1))
+                let label = relay.channel?.rawValue ?? "mono"
+                Log.transcription.info("meeting live session [\(label, privacy: .public)] did not open: \(String(describing: error), privacy: .public)")
                 return
             }
-            guard let self, self.generation == generation, self.phase == .recording, self.candidate === session else {
+            guard let self, self.generation == generation, self.phase == .recording, relay.candidate === session else {
                 await session.abort()
                 return
             }
-            self.candidate = nil
-            self.adopt(session)
+            relay.candidate = nil
+            self.adopt(session, on: relay)
         }
     }
 
-    private func adopt(_ session: MeetingLiveSession) {
+    private func adopt(_ session: MeetingLiveSession, on relay: ChannelRelay) {
         guard let processor else { return }
-        let boundary = router.attach { pcm in session.enqueue(pcm) }
-        let previous = active
-        if let previousChunk = currentChunk {
+        let boundary = relay.router.attach { pcm in session.enqueue(pcm) }
+        let previous = relay.active
+        if let previousChunk = relay.currentChunk {
             processor.updateChunk(previousChunk) { chunk in
                 chunk.endFrame = boundary
                 if previous == nil {
@@ -456,15 +523,16 @@ public final class MeetingRecorder: ObservableObject {
                 }
             }
         }
-        let chunk = processor.openChunk(part: partIndex, startFrame: boundary, status: .streaming)
-        let link = LiveLink(session: session, chunk: chunk,
+        let chunk = processor.openChunk(part: partIndex, startFrame: boundary, status: .streaming, channel: relay.channel)
+        let link = LiveLink(session: session, chunk: chunk, channel: relay.channel,
                             chunkStart: processor.document.meta.meetingSeconds(part: partIndex, frame: boundary))
-        active = link
-        currentChunk = chunk
-        connection = .live
-        reconnectAttempts = 0
-        goAwayPending = false
-        listen(to: link)
+        relay.active = link
+        relay.currentChunk = chunk
+        relay.connection = .live
+        relay.reconnectAttempts = 0
+        relay.goAwayPending = false
+        refreshConnection()
+        listen(to: link, on: relay)
         if let previous { flush(previous) }
     }
 
@@ -472,21 +540,36 @@ public final class MeetingRecorder: ObservableObject {
     /// clean means its finals stand; anything else sends the span to batch.
     private func flush(_ link: LiveLink) {
         guard let processor else { return }
-        let task = Task { [processor] in
+        let id = UUID()
+        let task = Task { [weak self, processor] in
             let clean = await link.session.finish()
             processor.updateChunk(link.chunk) { $0.status = clean && !link.failed ? .complete : .awaitingBatch }
+            self?.flushing.removeValue(forKey: id)
         }
-        // A flush settles within seconds and rotations are minutes apart, so
-        // only the latest few can still be running when stop() awaits them.
-        if flushing.count >= 4 { flushing.removeFirst(flushing.count - 3) }
-        flushing.append(task)
+        flushing[id] = task
     }
 
-    private func cutBufferedChunk() {
-        guard let processor, let current = currentChunk else { return }
-        let boundary = router.attach(nil)
+    private func cutBufferedChunk(on relay: ChannelRelay) {
+        guard let processor, let current = relay.currentChunk else { return }
+        let boundary = relay.router.attach(nil)
         processor.updateChunk(current) { $0.endFrame = boundary; $0.status = .awaitingBatch }
-        currentChunk = processor.openChunk(part: partIndex, startFrame: boundary, status: .buffering)
+        relay.currentChunk = processor.openChunk(part: partIndex, startFrame: boundary, status: .buffering, channel: relay.channel)
+    }
+
+    private func refreshConnection() {
+        guard !relays.isEmpty else {
+            connection = .unavailable
+            return
+        }
+        if relays.contains(where: { $0.connection == .reconnecting }) {
+            connection = .reconnecting
+        } else if relays.contains(where: { $0.connection == .connecting }) {
+            connection = .connecting
+        } else if relays.contains(where: { $0.connection == .live }) {
+            connection = .live
+        } else {
+            connection = .unavailable
+        }
     }
 
     // MARK: - Tick
@@ -509,23 +592,25 @@ public final class MeetingRecorder: ObservableObject {
         elapsed = previousPartsSeconds + (partStartedAt.map { now.timeIntervalSince($0) } ?? 0)
         if now.timeIntervalSince(lastPartSave) >= 5 {
             lastPartSave = now
-            let frames = router.framesDelivered
+            let frames = relays.map(\.router.framesDelivered).max() ?? 0
             processor.updatePart(partIndex) { $0.frames = frames }
         }
-        if let link = active {
-            let age = now.timeIntervalSince(link.startedAt)
-            let quiet = !link.speechActive
-                && (link.quietSince.map { now.timeIntervalSince($0) >= timing.quietBeforeRotation } ?? true)
-            if candidate == nil, now >= nextConnectAt,
-               goAwayPending || age >= timing.hardRotation || (age >= timing.softRotation && quiet) {
-                beginHandoff()
-            }
-        } else if let current = currentChunk, let chunk = processor.chunk(current) {
-            if router.framesDelivered - chunk.startFrame >= MeetingAudio.frames(timing.bufferedChunkLimit) {
-                cutBufferedChunk()
-            }
-            if makeLiveSession != nil, candidate == nil, now >= nextConnectAt {
-                beginHandoff()
+        for relay in relays {
+            if let link = relay.active {
+                let age = now.timeIntervalSince(link.startedAt)
+                let quiet = !link.speechActive
+                    && (link.quietSince.map { now.timeIntervalSince($0) >= timing.quietBeforeRotation } ?? true)
+                if relay.candidate == nil, now >= relay.nextConnectAt,
+                   relay.goAwayPending || age >= timing.hardRotation || (age >= timing.softRotation && quiet) {
+                    beginHandoff(on: relay)
+                }
+            } else if let current = relay.currentChunk, let chunk = processor.chunk(current) {
+                if relay.router.framesDelivered - chunk.startFrame >= MeetingAudio.frames(timing.bufferedChunkLimit) {
+                    cutBufferedChunk(on: relay)
+                }
+                if makeLiveSession != nil, relay.candidate == nil, now >= relay.nextConnectAt {
+                    beginHandoff(on: relay)
+                }
             }
         }
     }

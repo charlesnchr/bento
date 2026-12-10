@@ -16,6 +16,7 @@ struct MeetingNotesView: View {
 
     @State private var phase: MeetingRecorder.Phase = .idle
     @State private var interim = ""
+    @State private var interims: [MeetingChannel: String] = [:]
     @State private var title = ""
     @FocusState private var titleFocused: Bool
     @State private var follow = true
@@ -59,10 +60,12 @@ struct MeetingNotesView: View {
         }
         .onReceive(recorder.$phase) { phase = $0 }
         .onReceive(recorder.$interim.removeDuplicates()) { interim = $0 }
+        .onReceive(recorder.$interims.removeDuplicates()) { interims = $0 }
     }
 
     private var transcriptVersion: Int {
-        document.transcript.segments.count &+ document.transcript.blocks.count &* 31 &+ interim.count
+        let interimBytes = interims.values.reduce(0) { $0 &+ $1.count }
+        return document.transcript.segments.count &+ document.transcript.blocks.count &* 31 &+ interim.count &+ interimBytes
     }
 
     private func commitTitle() {
@@ -195,24 +198,66 @@ struct MeetingNotesView: View {
         // Lazy: a two-hour meeting is hundreds of paragraphs.
         LazyVStack(alignment: .leading, spacing: VoiceUI.Spacing.s) {
             let paragraphs = document.paragraphs
-            if paragraphs.isEmpty, interim.isEmpty || !isRecording {
+            let hasLiveInterim = isRecording && (!interims.isEmpty || !interim.isEmpty)
+            if paragraphs.isEmpty, !hasLiveInterim {
                 Text(isRecording ? "Listening — words appear here as people speak." : "Nothing was transcribed.")
                     .font(VoiceUI.TypeScale.body(grad: grad))
                     .foregroundStyle(.secondary)
             }
-            ForEach(paragraphs) { paragraph in
-                row(start: paragraph.start) { paragraphText(paragraph) }
+            ForEach(Array(paragraphs.enumerated()), id: \.element.id) { index, paragraph in
+                let prev = index > 0 ? paragraphs[index - 1] : nil
+                let prevWasGap: Bool = {
+                    if case .gap = prev?.kind { return true }
+                    return false
+                }()
+                let showSpeaker: MeetingChannel? = {
+                    if case .gap = paragraph.kind { return nil }
+                    guard let channel = paragraph.channel else { return nil }
+                    return (prev == nil || prevWasGap || prev?.channel != channel) ? channel : nil
+                }()
+                row(start: paragraph.start) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        if let speaker = showSpeaker {
+                            speakerBadge(speaker)
+                        }
+                        paragraphText(paragraph)
+                    }
+                }
             }
-            if isRecording, !interim.isEmpty {
-                row(start: nil) {
-                    Text(interim)
-                        .font(VoiceUI.TypeScale.bodyLarge(grad: grad))
-                        .foregroundStyle(.tertiary)
-                        .italic()
+            if isRecording {
+                let activeChannels = MeetingChannel.allCases.compactMap { channel -> (MeetingChannel, String)? in
+                    guard let text = interims[channel], !text.isEmpty else { return nil }
+                    return (channel, text)
+                }
+                if !activeChannels.isEmpty {
+                    ForEach(activeChannels, id: \.0) { channel, text in
+                        row(start: nil) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                speakerBadge(channel)
+                                Text(text)
+                                    .font(VoiceUI.TypeScale.bodyLarge(grad: grad))
+                                    .foregroundStyle(.tertiary)
+                                    .italic()
+                            }
+                        }
+                    }
+                } else if !interim.isEmpty {
+                    row(start: nil) {
+                        Text(interim)
+                            .font(VoiceUI.TypeScale.bodyLarge(grad: grad))
+                            .foregroundStyle(.tertiary)
+                            .italic()
+                    }
                 }
             }
         }
         .textSelection(.enabled)
+    }
+
+    private func speakerBadge(_ channel: MeetingChannel) -> some View {
+        Text(channel.displayName)
+            .font(GTFont.flex(11, weight: 650, grad: grad))
+            .foregroundStyle(channel == .me ? VoiceUI.Colors.primary : .secondary)
     }
 
     private func row<Content: View>(start: Double?, @ViewBuilder content: () -> Content) -> some View {
@@ -240,11 +285,18 @@ struct MeetingNotesView: View {
                 .foregroundStyle(VoiceUI.Colors.onSurfaceVariant.opacity(0.85))
                 .help("Not tidied yet — cleanup runs every minute or so")
         case .gap(let seconds, let failed):
+            let subject: String = {
+                switch paragraph.channel {
+                case .me: return "your audio"
+                case .them: return "others' audio"
+                case nil: return "audio"
+                }
+            }()
             HStack(spacing: VoiceUI.Spacing.xs) {
                 Image(systemName: failed ? "exclamationmark.triangle" : "waveform")
                 Text(failed
-                     ? "Couldn't transcribe \(MeetingDocument.timestamp(seconds)) of audio"
-                     : "Transcribing \(MeetingDocument.timestamp(seconds)) of audio from the recording…")
+                     ? "Couldn't transcribe \(MeetingDocument.timestamp(seconds)) of \(subject)"
+                     : "Transcribing \(MeetingDocument.timestamp(seconds)) of \(subject) from the recording…")
                 if failed, processor.canRetry {
                     Button("Retry") { controller.retry(processor) }
                         .buttonStyle(.link)

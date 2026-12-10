@@ -186,6 +186,9 @@ class VertexBridge:
         self.credentials = credentials
         self.lock = asyncio.Lock()
         self.slots = asyncio.Semaphore(4)
+        # Dual-stream meetings hold two Live sockets steadily and up to four during
+        # simultaneous rotation, plus one for concurrent dictation, without starving HTTP slots.
+        self.live_slots = asyncio.Semaphore(6)
         self.azure_slots = asyncio.Semaphore(1)
         # One voice call at a time, outside the four slots dictation and meetings share.
         self.conversation_slot = asyncio.Semaphore(1)
@@ -337,7 +340,7 @@ class VertexBridge:
             'content': {'parts': [{'text': text}]}}]})
 
     async def live(self, request):
-        async with self.slots:
+        async with self.live_slots:
             return await self.live_session(request)
 
     async def live_session(self, request):

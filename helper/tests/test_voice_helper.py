@@ -591,6 +591,35 @@ class HelperTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.credentials.calls, 0)
         self.assertEqual(bridge.slots._value, 4, 'A call never takes a dictation or meeting slot')
 
+    async def test_live_sessions_use_dedicated_slots_without_starving_http(self):
+        bridge = helper.VertexBridge(self.config, self.credentials)
+        self.assertEqual(bridge.live_slots._value, 6)
+        self.assertEqual(bridge.slots._value, 4)
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        active = 0
+
+        async def fake_live_session(request):
+            nonlocal active
+            active += 1
+            if active == 4:
+                entered.set()
+            await release.wait()
+            return helper.web.Response(text='ok')
+
+        bridge.live_session = fake_live_session
+        tasks = [asyncio.create_task(bridge.live(None)) for _ in range(4)]
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+            # Four concurrent Live sockets (e.g. dual-stream rotating both channels)
+            # leave HTTP slots untouched for cleanup, batch, or dictation.
+            self.assertEqual(bridge.slots._value, 4)
+            self.assertEqual(bridge.live_slots._value, 2)
+        finally:
+            release.set()
+            await asyncio.gather(*tasks)
+        self.assertEqual(bridge.live_slots._value, 6)
+
     async def test_conversation_close_after_go_away_is_not_a_send_failure(self):
         class Upstream:
             sent = []
