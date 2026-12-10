@@ -55,7 +55,7 @@ import Testing
     }
 
     @Test func theGeminiAPIModelIsTheStableLiveModel() {
-        #expect(Route.geminiAPIModel == "gemini-3.8-live")
+        #expect(Route.geminiAPIModel == "gemini-4-live")
     }
 }
 

@@ -13,7 +13,7 @@
   "api": "gemini",
   "platform": "Android",
   "device": "phone",
-  "model": "models/gemini-3.8-live",
+  "model": "models/gemini-4-live",
   "voice": "Charon",
   "vocabulary": [
    "Hermes",

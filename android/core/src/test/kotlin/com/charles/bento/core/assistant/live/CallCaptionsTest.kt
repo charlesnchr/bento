@@ -43,7 +43,7 @@ class CallCaptionsTest {
         until { sockets.size == 1 && sockets[0].sentKinds.count { it == "audio" } == 3 }
         assertEquals("setup", sockets[0].sentKinds.first())
         val setup = Json.parseToJsonElement(sockets[0].sent.first()).jsonObject["setup"]!!.jsonObject
-        assertEquals("models/gemini-3.5-transcribe-live", setup["model"]!!.jsonPrimitive.content)
+        assertEquals("models/gemini-transcribe-live-1", setup["model"]!!.jsonPrimitive.content)
         assertNull(setup["realtimeInputConfig"], "the server finds where utterances end, as in a meeting")
         assertTrue(sockets[0].sent.first().contains("Hermes"))
     }

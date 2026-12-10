@@ -22,7 +22,7 @@ from google.auth.transport.requests import Request
 MODEL = 'gemini-3.5-transcribe-preview'
 LIVE_MODEL = 'gemini-3.5-transcribe-live-preview'
 CLEANUP_MODEL = 'gemini-3.5-flash-lite'
-EDITING_MODEL = 'gemini-3.8-flash'
+EDITING_MODEL = 'gemini-4-hydrogen'
 GPT_MODEL = 'gpt-transcribe'
 LUNA_MODEL = 'gpt-6-luna'
 MAI_MODEL = 'mai-transcribe-2'

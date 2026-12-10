@@ -16,7 +16,7 @@ public enum CleanupModels {
     /// Gemini models on Vertex, through the direct helper.
     public static let builtIn = [
         CleanupModel(id: "gemini-3.5-flash-lite", name: "Flash-Lite, fastest"),
-        CleanupModel(id: "gemini-3.8-flash", name: "3.8 Flash"),
+        CleanupModel(id: "gemini-4-hydrogen", name: "4 Hydrogen"),
     ]
 
     /// Models the helper relays to another provider. They also edit drafts.

@@ -179,7 +179,7 @@ class GeminiEndToEndTest {
         val result = outcome.result
         log("batch: '${result.text}' via ${result.modelID} in ${ms(started)} ms (raw: '${result.rawTranscript}')")
         assertHeard(result.text, "quarterly", "report", "Margaret", "Friday", "afternoon")
-        assertEquals("gemini-3.5-transcribe/smart+gemini-3.5-flash-lite", result.modelID)
+        assertEquals("gemini-transcribe-1/smart+gemini-3.5-flash-lite", result.modelID)
         assertTrue(!result.usedLive)
         assertEquals(result.text, engine.history.records().single().displayText)
 

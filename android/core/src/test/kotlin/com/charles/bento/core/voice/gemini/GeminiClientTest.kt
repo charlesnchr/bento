@@ -99,7 +99,7 @@ class GeminiClientTest {
     }
 
     @Test fun cleanupRequestShapeAndThinkingPerModel() = blocking {
-        val cases = mapOf("gemini-3.5-flash-lite" to ("thinkingLevel" to "minimal"), "gemini-3.8-flash" to ("thinkingLevel" to "low"),
+        val cases = mapOf("gemini-3.5-flash-lite" to ("thinkingLevel" to "minimal"), "gemini-4-hydrogen" to ("thinkingLevel" to "low"),
             "gemini-2.5-flash" to ("thinkingBudget" to "0"))
         for ((model, expected) in cases) {
             enqueue(200, generateOK)
@@ -246,7 +246,7 @@ class LiveSocketShapeTest {
         assertNull(request.url.queryParameter("key"))
 
         val setup = VoiceJsonCompact.parseToJsonElement(received.poll(2, TimeUnit.SECONDS)!!).jsonObject["setup"]!!.jsonObject
-        assertEquals("models/gemini-3.5-transcribe-live", setup["model"]!!.jsonPrimitive.content)
+        assertEquals("models/gemini-transcribe-live-1", setup["model"]!!.jsonPrimitive.content)
         assertEquals("TEXT", setup["generationConfig"]!!.jsonObject["responseModalities"]!!.jsonArray.single().jsonPrimitive.content)
         val transcription = setup["inputAudioTranscription"]!!.jsonObject
         assertEquals("SMART", transcription["mode"]!!.jsonPrimitive.content)
@@ -266,7 +266,7 @@ class LiveSocketShapeTest {
         session.start()
         session.abort()
         val setup = VoiceJsonCompact.parseToJsonElement(received.poll(2, TimeUnit.SECONDS)!!).jsonObject["setup"]!!.jsonObject
-        assertEquals("models/gemini-3.5-transcribe-live", setup["model"]!!.jsonPrimitive.content)
+        assertEquals("models/gemini-transcribe-live-1", setup["model"]!!.jsonPrimitive.content)
         val transcription = setup["inputAudioTranscription"]!!.jsonObject
         assertEquals("VERBATIM", transcription["mode"]!!.jsonPrimitive.content)
         assertEquals("Priya", (transcription["customVocabulary"] as JsonArray).single().jsonPrimitive.content)

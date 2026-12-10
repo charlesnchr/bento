@@ -8,7 +8,7 @@ import { take } from "./kt.ts";
 import { CANCEL_TASK, CHECK_TASK, CODE_TOOL, LIST_TASKS, TOOL, fullResult } from "./protocol.ts";
 import { tidy } from "./taskNames.ts";
 
-export const MODEL = "models/gemini-3.8-live";
+export const MODEL = "models/gemini-4-live";
 export const VOICE = "Charon";
 /** Azure GPT-Live defaults (`api: "gpt-live"`). */
 export const GPT_LIVE_MODEL = "gpt-live-1";
@@ -17,7 +17,7 @@ export const GPT_LIVE_BACKEND_MODEL = "gpt-5.4-mini";
 /** The text model a typed chat runs on (CallConfig.medium "text"). */
 export const TEXT_MODEL = "models/gemini-4-neon";
 /** Gemini's transcription model, for captions of the user's speech (captions.ts). */
-export const CAPTIONS_MODEL = "models/gemini-3.5-transcribe-live";
+export const CAPTIONS_MODEL = "models/gemini-transcribe-live-1";
 
 /** Android's instruction; other surfaces get it with their own name in place of Android's. */
 export const INSTRUCTION =

@@ -148,7 +148,7 @@ public struct GeminiTranscriptionService: TranscriptionServicing {
     private func transcribeEditing(audioURL: URL, editing: EditingSession) async throws -> TranscriptionResult {
         var config = settings.geminiConfig
         if VertexRuntimeConfig.state().config?.isDirect == true, !CleanupModels.isRelayed(config.cleanupModel) {
-            config.cleanupModel = "gemini-3.8-flash"
+            config.cleanupModel = "gemini-4-hydrogen"
         }
         let flacURL = audioURL.deletingLastPathComponent().appendingPathComponent("editing.flac")
         defer { try? FileManager.default.removeItem(at: flacURL) }
@@ -290,7 +290,7 @@ public struct GeminiTranscriptionService: TranscriptionServicing {
                                    modelID: "\(sources)/review+\(Self.dualReviewModel)")
     }
 
-    static let dualReviewModel = "gemini-3.8-flash"
+    static let dualReviewModel = "gemini-4-hydrogen"
 
     public func finishLive(_ result: TranscriptionResult, context: DictationContext) async -> TranscriptionResult {
         if context.isAssistant { return result }

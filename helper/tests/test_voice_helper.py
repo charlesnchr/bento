@@ -65,7 +65,7 @@ class Session:
 class HelperTests(unittest.IsolatedAsyncioTestCase):
     def test_model_constants(self):
         self.assertEqual(helper.CLEANUP_MODEL, 'gemini-3.5-flash-lite')
-        self.assertEqual(helper.EDITING_MODEL, 'gemini-3.8-flash')
+        self.assertEqual(helper.EDITING_MODEL, 'gemini-4-hydrogen')
         self.assertEqual(helper.MODEL, 'gemini-3.5-transcribe-preview')
         self.assertEqual(helper.LIVE_MODEL, 'gemini-3.5-transcribe-live-preview')
         self.assertEqual(helper.GPT_MODEL, 'gpt-transcribe')

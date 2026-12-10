@@ -4,13 +4,13 @@ package com.charles.bento.core.voice.gemini
 object GeminiModels {
     /**
      * PRODUCT DECISION on the Mac, not a tunable default: Bento ships on
-     * gemini-3.5-transcribe. No automatic substitution.
+     * gemini-transcribe-1. No automatic substitution.
      */
-    const val TRANSCRIBE = "gemini-3.5-transcribe"
-    /** The Live model on the Gemini API (the Vertex helper's is "-preview"). */
-    const val TRANSCRIBE_LIVE = "gemini-3.5-transcribe-live"
+    const val TRANSCRIBE = "gemini-transcribe-1"
+    /** The Live model on the Gemini API (the Vertex helper's is still 3.5 "-preview"). */
+    const val TRANSCRIBE_LIVE = "gemini-transcribe-live-1"
     /** The assistant's voice calls on the Gemini API (the Mac's `GeminiLiveRoute.geminiAPIModel`). */
-    const val ASSISTANT_LIVE = "gemini-3.8-live"
+    const val ASSISTANT_LIVE = "gemini-4-live"
     const val ENDPOINT = "https://generativelanguage.googleapis.com"
     const val LIVE_ENDPOINT =
         "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
@@ -22,13 +22,13 @@ data class CleanupModel(val id: String, val name: String)
 object CleanupModels {
     val builtIn = listOf(
         CleanupModel("gemini-3.5-flash-lite", "Flash-Lite, fastest"),
-        CleanupModel("gemini-3.8-flash", "3.8 Flash"),
+        CleanupModel("gemini-4-hydrogen", "4 Hydrogen"),
     )
     val DEFAULT: String = builtIn[0].id
 
     /**
      * Thinking config the Mac sends with each cleanup model: Flash-Lite supports
-     * MINIMAL, 3.8 Flash needs LOW or higher, Gemini 2.x takes a zero budget.
+     * MINIMAL, Gemini 4 Hydrogen needs LOW or higher, Gemini 2.x takes a zero budget.
      */
     internal fun thinkingConfig(model: String): Pair<String, Any> = when {
         model.startsWith("gemini-2") -> "thinkingBudget" to 0

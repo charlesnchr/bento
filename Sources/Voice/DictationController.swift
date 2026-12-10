@@ -91,7 +91,7 @@ final class DictationController {
             return nil
         }
         guard let key = vertex?.bifrostKey ?? APIKeyStore.loadAPIKey(), !key.isEmpty else { return nil }
-        let model = vertex?.isDirect == true ? "gemini-3.5-transcribe-live-preview" : "gemini-3.5-transcribe-live"
+        let model = vertex?.isDirect == true ? "gemini-3.5-transcribe-live-preview" : "gemini-transcribe-live-1"
         let dictionary = DictionaryStore()
         let session = LiveTranscriptionSession(
             transport: WebSocketTransport(apiKey: { key }, endpoint: vertex?.liveEndpoint ?? URL(string: WebSocketTransport.endpoint)!),

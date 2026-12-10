@@ -53,10 +53,10 @@ const hermesEnv = envFile(join(os.homedir(), ".hermes/.env"));
 const ROUTE = process.env.VOICE_CORE_ROUTE ?? (process.env.GEMINI_API_KEY ? "gemini" : "vertex");
 const SOCKS = process.env.VOICE_CORE_SOCKS ?? "socks5h://127.0.0.1:11080";
 const LOCATION = process.env.VOICE_CORE_LOCATION ?? "us-central1"; // 3.8 Live has no global endpoint
-const LIVE_MODEL = "gemini-3.8-live";
+const LIVE_MODEL = process.env.VOICE_CORE_LIVE_MODEL ?? (ROUTE === "gemini" ? "gemini-4-live" : "gemini-3.8-live");
 const GPT_LIVE_MODEL = process.env.VOICE_CORE_GPT_LIVE_MODEL ?? "gpt-live-1";
 const GPT_LIVE_BACKEND_MODEL = process.env.VOICE_CORE_GPT_LIVE_BACKEND_MODEL ?? "gpt-5.4-mini";
-const CAPTIONS_MODEL = "gemini-3.5-transcribe-live";
+const CAPTIONS_MODEL = process.env.VOICE_CORE_CAPTIONS_MODEL ?? (ROUTE === "gemini" ? "gemini-transcribe-live-1" : "gemini-3.5-transcribe-live");
 const CAPTIONS_LOCATION = "global"; // us-central1 doesn't serve it (2026-11-22)
 /** The text model a typed chat runs on (the core's `medium: "text"`), at the global endpoint. */
 const TEXT_MODEL = process.env.VOICE_CORE_TEXT_MODEL ?? "gemini-4-neon";

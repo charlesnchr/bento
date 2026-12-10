@@ -76,7 +76,7 @@ public struct SettingsStore: Sendable {
         public var displayName: String {
             switch self {
             case .gpt: return "Azure GPT-Live"
-            case .gemini: return "Gemini 3.8 Live"
+            case .gemini: return "Gemini Live"
             }
         }
     }
@@ -112,7 +112,7 @@ public struct SettingsStore: Sendable {
         case unavailable(String)
 
         /// The Gemini API's name for the call model (the helper names the Vertex one).
-        public static let geminiAPIModel = "gemini-3.8-live"
+        public static let geminiAPIModel = "gemini-4-live"
     }
 
     public var geminiLiveRoute: GeminiLiveRoute {
