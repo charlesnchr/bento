@@ -65,7 +65,7 @@ class Session:
 class HelperTests(unittest.IsolatedAsyncioTestCase):
     def test_model_constants(self):
         self.assertEqual(helper.CLEANUP_MODEL, 'gemini-3.5-flash-lite')
-        self.assertEqual(helper.EDITING_MODEL, 'gemini-3.8-flash')
+        self.assertEqual(helper.EDITING_MODEL, 'gemini-4-hydrogen')
         self.assertEqual(helper.MODEL, 'gemini-3.5-transcribe-preview')
         self.assertEqual(helper.LIVE_MODEL, 'gemini-3.5-transcribe-live-preview')
         self.assertEqual(helper.GPT_MODEL, 'gpt-transcribe')
@@ -119,7 +119,7 @@ class HelperTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.credentials.calls, 0)
 
     async def test_cleanup_and_editing_models_share_the_inline_content_guard(self):
-        for model in (helper.CLEANUP_MODEL, helper.EDITING_MODEL, helper.GPT_MODEL, helper.LUNA_MODEL,
+        for model in (helper.CLEANUP_MODEL, helper.EDITING_MODEL, *helper.LEGACY_EDITING_MODELS, helper.GPT_MODEL, helper.LUNA_MODEL,
                       helper.MAI_MODEL, GATEWAY_MODEL):
             response = await self.client.post('/v1beta/models/' + model + ':generateContent', headers=self.headers,
                 json={'contents': [{'parts': [{'fileData': {'fileUri': 'gs://example-bucket/file'}}]}]})

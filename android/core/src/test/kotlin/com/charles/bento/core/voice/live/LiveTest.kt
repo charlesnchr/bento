@@ -378,7 +378,7 @@ class LiveStatsTest {
 class LiveProtocolTest {
     @Test fun setupFrameMatchesTheMac() {
         val frame = LiveProtocol.setupFrame(LiveSetup(customVocabulary = listOf("Ammaar")))
-        assertEquals("""{"setup":{"model":"models/gemini-3.5-transcribe-live","generationConfig":{"responseModalities":["TEXT"]},""" +
+        assertEquals("""{"setup":{"model":"models/gemini-transcribe-live-1","generationConfig":{"responseModalities":["TEXT"]},""" +
             """"inputAudioTranscription":{"mode":"SMART","customVocabulary":["Ammaar"]},""" +
             """"realtimeInputConfig":{"automaticActivityDetection":{"disabled":true}}}}""", frame)
         assertFalse(frame.contains("language", ignoreCase = true), "never languageCodes: it silently disables smart mode")

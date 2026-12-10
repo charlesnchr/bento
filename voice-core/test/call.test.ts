@@ -29,7 +29,7 @@ function oneTask() {
 test("the setup goes first, then the microphone", () => {
   const s = sim();
   const sent = s.sent(1);
-  assert.ok(sent[0].startsWith('{"setup":{"model":"models/gemini-3.8-live"'));
+  assert.ok(sent[0].startsWith('{"setup":{"model":"models/gemini-4-live"'));
   assert.ok(s.commands.some((c) => c.type === "mic.start"));
   s.advance(0.1);
   assert.ok(s.sent(1).slice(1).every((f) => f.startsWith('{"realtimeInput"')));

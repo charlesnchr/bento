@@ -1,6 +1,6 @@
 import Foundation
 
-/// The dual-transcript review prompt: 3.8 Flash hears the recording and
+/// The dual-transcript review prompt: Gemini 4 Hydrogen hears the recording and
 /// reconciles two recognisers' drafts.
 ///
 /// Measured on 80 noisy dictations (synthetic accented speech): both drafts

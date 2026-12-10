@@ -133,7 +133,7 @@ final class MeetingController: ObservableObject {
             if SettingsStore().transcriptionEngine.helperModel != nil { return nil }
             if vertex == nil, SettingsStore().usesLegacyTranscribeEndpoint { return nil }
             guard let key = vertex?.bifrostKey ?? APIKeyStore.loadAPIKey(), !key.isEmpty else { return nil }
-            let model = vertex?.isDirect == true ? "gemini-3.5-transcribe-live-preview" : "gemini-3.5-transcribe-live"
+            let model = vertex?.isDirect == true ? "gemini-3.5-transcribe-live-preview" : "gemini-transcribe-live-1"
             return MeetingLiveSession(
                 transport: WebSocketTransport(apiKey: { key },
                                               endpoint: vertex?.liveEndpoint ?? URL(string: WebSocketTransport.endpoint)!),

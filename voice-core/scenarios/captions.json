@@ -13,7 +13,7 @@
   "api": "gemini",
   "platform": "Android",
   "device": "phone",
-  "model": "models/gemini-3.8-live",
+  "model": "models/gemini-4-live",
   "voice": "Charon",
   "vocabulary": [
    "Hermes",
@@ -83,7 +83,7 @@
   },
   "supervise": false,
   "captions": {
-   "model": "models/gemini-3.5-transcribe-live",
+   "model": "models/gemini-transcribe-live-1",
    "idle": 4,
    "linger": 0.5
   },

@@ -207,7 +207,7 @@ class AssistantCallTest {
         transport.awaitSent { s -> s.count { "realtimeInput" in it } >= 3 }
         assertEquals("setup", transport.sentKinds.first())
         val setup = Json.parseToJsonElement(transport.sent.first()).jsonObject["setup"]!!.jsonObject
-        assertEquals("models/gemini-3.8-live", setup["model"]!!.jsonPrimitive.content)
+        assertEquals("models/gemini-4-live", setup["model"]!!.jsonPrimitive.content)
         assertTrue(transport.sent.none { "clientContent" in it }, "a new call sends no recap")
         assertTrue(transport.sent.drop(1).first().contains("audio/pcm;rate=16000"))
         call.stop()
@@ -4966,7 +4966,7 @@ class CallSetupTest {
     private fun tools(setup: JsonObject) = setup["tools"]!!.jsonArray[0].jsonObject["functionDeclarations"]!!.jsonArray.map { it.jsonObject }
 
     @Test fun theSetupMatchesTheHelpers() {
-        assertEquals("models/gemini-3.8-live", phone["model"]!!.jsonPrimitive.content)
+        assertEquals("models/gemini-4-live", phone["model"]!!.jsonPrimitive.content)
         for (key in listOf("generationConfig", "inputAudioTranscription", "outputAudioTranscription", "contextWindowCompression", "sessionResumption")) {
             assertEquals(mac[key], phone[key], key)
         }

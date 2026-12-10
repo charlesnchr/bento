@@ -63,7 +63,7 @@ extension SharedStateTests {
             state.useRuntimeConfig(RuntimeConfigFixture.directWithRelayedCleanup)
             #expect(CleanupModels.relayed.map(\.id) == ["claude-haiku-5-5", "gpt-6-luna"])
             #expect(CleanupModels.available.map(\.id) == ["claude-haiku-5-5", "gpt-6-luna",
-                                                          "gemini-3.5-flash-lite", "gemini-3.8-flash"],
+                                                          "gemini-3.5-flash-lite", "gemini-4-hydrogen"],
                     "Relayed models first, then the built-in Gemini ones")
             #expect(CleanupModels.isRelayed("gpt-6-luna"))
             #expect(!CleanupModels.isRelayed("gemini-3.5-flash-lite"))
@@ -71,10 +71,17 @@ extension SharedStateTests {
         }
 
         @Test func defaultFallsBackToFlashLiteWhenItNamesAnUnknownModel() {
-            state.useRuntimeConfig(#"{"transport":"direct","bifrost_base_url":"http://127.0.0.1:8767","bifrost_key":"test","project":"p","location":"global","model":"m","relayed_cleanup_models":[{"id":"gemini-3.8-flash","name":"Duplicate"}],"default_cleanup_model":"retired-model"}"#)
+            state.useRuntimeConfig(#"{"transport":"direct","bifrost_base_url":"http://127.0.0.1:8767","bifrost_key":"test","project":"p","location":"global","model":"m","relayed_cleanup_models":[{"id":"gemini-4-hydrogen","name":"Duplicate"}],"default_cleanup_model":"retired-model"}"#)
             #expect(CleanupModels.defaultModel == "gemini-3.5-flash-lite")
-            #expect(CleanupModels.available.map(\.id) == ["gemini-3.8-flash", "gemini-3.5-flash-lite"],
+            #expect(CleanupModels.available.map(\.id) == ["gemini-4-hydrogen", "gemini-3.5-flash-lite"],
                     "A relayed model with a built-in id is listed once")
+        }
+        @Test func legacy38FlashOverrideMapsTo4Hydrogen() {
+            let settings = SettingsStore()
+            settings.setCleanupModelOverride("gemini-3.8-flash")
+            #expect(settings.geminiConfig.cleanupModel == "gemini-4-hydrogen", "Gemini API path maps legacy 3.8 Flash to 4 Hydrogen")
+            state.useRuntimeConfig(RuntimeConfigFixture.direct)
+            #expect(settings.geminiConfig.cleanupModel == "gemini-4-hydrogen", "Direct Vertex path keeps heavier model choice")
         }
     }
 }

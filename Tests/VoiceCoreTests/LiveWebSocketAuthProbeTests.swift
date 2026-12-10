@@ -51,7 +51,7 @@ import Testing
                 "live probe: needs the network and credentials; set BENTO_VOICE_LIVE_PROBE=1 and GEMINI_API_KEY"))
 struct LiveWebSocketAuthProbeTests {
 
-    private static let model = "gemini-3.5-transcribe-live"
+    private static let model = "gemini-transcribe-live-1"
     private static let host =
         "generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
 

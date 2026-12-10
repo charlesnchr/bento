@@ -280,7 +280,7 @@ private struct DictationSettingsForm: View {
         case .parakeetUltra: return "On this Mac. Larger than v3 and usually cleaner. A one-time \(ParakeetModels.downloadSize(of: engine)) download."
         case .mai: return "OpenRouter. Most accurate in testing; dictionary terms go as hints."
         case .gpt: return "Azure. Word for word; the cleanup model formats."
-        case .dual: return "Two recognisers, then Gemini 3.8 Flash listens and decides. Slower."
+        case .dual: return "Two recognisers, then Gemini 4 Hydrogen listens and decides. Slower."
         }
     }
 
@@ -382,8 +382,8 @@ private struct DictationSettingsForm: View {
         case .dual:
             let pair = settings.dualEngines
             let cloud = pair.filter { !$0.isLocal }.map { $0 == .gemini ? "Vertex AI" : $0.displayName }.joined(separator: " and ")
-            return pair.allSatisfy(\.isLocal) ? "Nowhere for drafts; Gemini 3.8 Flash hears it for review"
-                : cloud + ", and Gemini 3.8 Flash for review"
+            return pair.allSatisfy(\.isLocal) ? "Nowhere for drafts; Gemini 4 Hydrogen hears it for review"
+                : cloud + ", and Gemini 4 Hydrogen for review"
         case .gemini: return runtime.isRequested ? "Vertex AI, through the local helper" : "The Gemini API with your key"
         }
     }

@@ -43,10 +43,10 @@ test("a captions socket opens with the first audio and hears what the model hear
   assert.equal(connects(s).length, 1, "no audio, no socket: a muted call pays for nothing");
   s.push({ type: "unmute" });
   s.advance(0.1);
-  assert.deepEqual(connects(s).map((c) => [c.sid, c.model, c.purpose]), [[1, "models/gemini-3.8-live", undefined], [2, "models/gemini-3.5-transcribe-live", "captions"]]);
+  assert.deepEqual(connects(s).map((c) => [c.sid, c.model, c.purpose]), [[1, "models/gemini-4-live", undefined], [2, "models/gemini-transcribe-live-1", "captions"]]);
   const sent = s.sent(2);
   const setup = JSON.parse(sent[0]).setup;
-  assert.equal(setup.model, "models/gemini-3.5-transcribe-live");
+  assert.equal(setup.model, "models/gemini-transcribe-live-1");
   assert.deepEqual(setup.generationConfig, { responseModalities: ["TEXT"] });
   assert.deepEqual(setup.inputAudioTranscription, { mode: "VERBATIM", customVocabulary: ["Hermes", "Bento"] });
   assert.equal(setup.realtimeInputConfig, undefined, "the server finds where utterances end");

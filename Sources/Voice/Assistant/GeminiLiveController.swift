@@ -2,7 +2,7 @@ import AppKit
 import AVFoundation
 import VoiceCore
 
-/// A voice call with Gemini 3.8 Live over dictation's Google connection: the Gemini API with
+/// A voice call with Gemini Live over dictation's Google connection: the Gemini API with
 /// the user's key, or the direct Vertex helper's /conversation route (`routedTransport`).
 /// A call can resume an earlier one, told what was said (`LiveResume`).
 /// Bento sends microphone audio and function results and plays the reply. Same contract as
@@ -92,7 +92,7 @@ final class GeminiLiveController {
         inputChunks = 0; outputChunks = 0; outputBytes = 0
         AzureLiveDiagnostics.record(.connecting, log: .gemini)
         let token = generation
-        onStatus?(recap == nil ? "Connecting to Gemini 3.8 Live..." : "Resuming the call with Gemini 3.8 Live...")
+        onStatus?(recap == nil ? "Connecting to Gemini Live..." : "Resuming the call with Gemini Live...")
         read(transport, token: token)
         watchdog = Task { [weak self] in
             while !Task.isCancelled {
@@ -183,7 +183,7 @@ final class GeminiLiveController {
         transport = next
         waking = true; wakeStarted = now
         onStandby?(false)
-        onStatus?("Reconnecting to Gemini 3.8 Live...")
+        onStatus?("Reconnecting to Gemini Live...")
         read(next, token: token)
     }
 

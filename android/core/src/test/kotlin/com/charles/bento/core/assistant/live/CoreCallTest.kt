@@ -112,7 +112,7 @@ class CoreCallTest {
         call.awaitStatus(AssistantCall.Status.Listening)
         transport.awaitSent { s -> s.count { "realtimeInput" in it } >= 3 }
         val setup = Json.parseToJsonElement(transport.sent.first()).jsonObject["setup"]!!.jsonObject
-        assertEquals("models/gemini-3.8-live", setup["model"]!!.jsonPrimitive.content)
+        assertEquals("models/gemini-4-live", setup["model"]!!.jsonPrimitive.content)
         val instruction = setup["systemInstruction"]!!.jsonObject["parts"]!!.jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content
         assertTrue(instruction.startsWith("You are Gemini Live, the continuous voice front end in Bento on Android."), "the core's instruction, for the phone")
         assertTrue(transport.sent.none { "clientContent" in it }, "a new call sends no recap")

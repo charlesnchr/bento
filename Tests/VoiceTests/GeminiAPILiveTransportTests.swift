@@ -24,7 +24,7 @@ import VoiceCore
 
     @Test func theSetupIsTheHelpersWithTheGeminiAPIModel() throws {
         let setup = try setup()
-        #expect(setup["model"] as? String == "models/gemini-3.8-live")
+        #expect(setup["model"] as? String == "models/gemini-4-live")
         let tools = setup["tools"] as? [[String: Any]]
         let declarations = tools?.first?["functionDeclarations"] as? [[String: Any]]
         #expect(declarations?.map { $0["name"] as? String } == [GeminiLiveProtocol.tool])

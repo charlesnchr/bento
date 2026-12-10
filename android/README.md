@@ -147,7 +147,7 @@ restart a follow-up to an earlier task starts a new one, with the conversation a
 Tasks run while Bento is open: leaving it for long lets Android close their connection, which
 stops them, as it did a typed message before.
 
-Voice calls run on Gemini Live (`gemini-3.8-live`) over the Gemini API with the paired key.
+Voice calls run on Gemini Live (`gemini-4-live`) over the Gemini API with the paired key.
 The call's logic is the shared voice core (`voice-core/` at the repo's root, the code the web
 page at voice.charlesnchr.com runs): the build copies `voice-core/dist/voice-core.js` into the
 APK's assets, QuickJS runs it, and `CoreCall` gives it the phone's sockets, microphone, speaker
@@ -180,7 +180,7 @@ call's transcript and the tasks' replies stay in the chat on screen, are what a 
 follow-up there hears as reference, and aren't stored by Hermes. After the call a reply's
 label opens its session in a sheet, leaving the chat as it is.
 Gemini Live transcribes the user only once they stop speaking, so the audio it hears also
-goes to `gemini-3.5-transcribe-live`, whose running guess shows in a faint bubble while
+goes to `gemini-transcribe-live-1`, whose running guess shows in a faint bubble while
 they talk. Gemini Live's transcript replaces the bubble and is the only one Hermes gets.
 A call continues the conversation on screen (Gemini gets a recap, `helper/live_resume.json`),
 runs in a microphone foreground service, uses the voice-call microphone with echo

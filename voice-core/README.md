@@ -143,7 +143,7 @@ during it, and `inputAudioTranscription.mode` made no difference. Someone talkin
 sees nothing of it on screen until they stop.
 
 With `captions` set in `CallConfig` (off by default; `{}` takes the defaults), the core sends the
-audio the model hears to Gemini's transcription model (`gemini-3.5-transcribe-live`) over a second
+audio the model hears to Gemini's transcription model (`gemini-transcribe-live-1`, or `gemini-3.5-transcribe-live` on Vertex) over a second
 socket, and shows its growing guess meanwhile. That is a port of Android's `LiveCaptions` and of
 `AssistantCall`'s caption bookkeeping, in `src/captions.ts`. A host does two things:
 

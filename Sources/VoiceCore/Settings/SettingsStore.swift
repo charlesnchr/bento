@@ -76,7 +76,7 @@ public struct SettingsStore: Sendable {
         public var displayName: String {
             switch self {
             case .gpt: return "Azure GPT-Live"
-            case .gemini: return "Gemini 3.8 Live"
+            case .gemini: return "Gemini Live"
             }
         }
     }
@@ -112,7 +112,7 @@ public struct SettingsStore: Sendable {
         case unavailable(String)
 
         /// The Gemini API's name for the call model (the helper names the Vertex one).
-        public static let geminiAPIModel = "gemini-3.8-live"
+        public static let geminiAPIModel = "gemini-4-live"
     }
 
     public var geminiLiveRoute: GeminiLiveRoute {
@@ -165,9 +165,10 @@ public struct SettingsStore: Sendable {
     }
 
     public var geminiConfig: GeminiConfig {
+        let savedCleanup = Self.defaults.string(forKey: "cleanupModelOverride") ?? ""
+        let mappedCleanup = savedCleanup == "gemini-3.8-flash" ? "gemini-4-hydrogen" : savedCleanup
         if let vertex = VertexRuntimeConfig.state().config, vertex.isDirect {
-            let override = Self.defaults.string(forKey: "cleanupModelOverride") ?? ""
-            let cleanup = CleanupModels.available.contains { $0.id == override } ? override : CleanupModels.defaultModel
+            let cleanup = CleanupModels.available.contains { $0.id == mappedCleanup } ? mappedCleanup : CleanupModels.defaultModel
             return GeminiConfig(endpoint: vertex.bifrostBaseURL,
                                 transcribeModel: transcriptionEngine.helperModel ?? vertex.model, cleanupModel: cleanup)
         }
@@ -180,8 +181,8 @@ public struct SettingsStore: Sendable {
         }
         // The public Gemini API serves only Gemini models; relayed ones exist only
         // behind the direct helper, so an override left from it doesn't apply here.
-        if let model = Self.defaults.string(forKey: "cleanupModelOverride"), model.hasPrefix("gemini-") {
-            config.cleanupModel = model
+        if mappedCleanup.hasPrefix("gemini-") {
+            config.cleanupModel = mappedCleanup
         }
         return config
     }
@@ -191,8 +192,8 @@ public struct SettingsStore: Sendable {
     public enum TranscriptionEngine: String, CaseIterable, Sendable {
         case gemini
         case gpt
-        /// Gemini and GPT transcribe the same recording in parallel, then 3.8
-        /// Flash hears the audio and reconciles both drafts. Dictation only:
+        /// Gemini and GPT transcribe the same recording in parallel, then Gemini 4
+        /// Hydrogen hears the audio and reconciles both drafts. Dictation only:
         /// meetings, the assistant and editing stay on Gemini.
         case dual
         /// Microsoft MAI-Transcribe-2 through OpenRouter, via the helper.

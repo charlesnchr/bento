@@ -24,11 +24,10 @@ public struct GeminiConfig: Sendable, Equatable {
     public init(
         endpoint: URL = URL(string: "https://generativelanguage.googleapis.com")!,
         // PRODUCT DECISION, not a tunable default: Bento ships on
-        // gemini-3.5-transcribe. Do not swap it, and do not add automatic
-        // substitution — no other model is this product. (The name that 404'd
-        // on 2026-08-18 was the -preview suffix; the graduated name is this
-        // one.) A user can still pin something else in Settings → Advanced.
-        transcribeModel: String = "gemini-3.5-transcribe",
+        // gemini-transcribe-1. Do not swap it, and do not add automatic
+        // substitution — no other model is this product. A user can still pin
+        // something else in Settings → Advanced.
+        transcribeModel: String = "gemini-transcribe-1",
         cleanupModel: String = "gemini-3.5-flash-lite"
     ) {
         self.endpoint = endpoint
@@ -97,7 +96,7 @@ public actor GeminiClient {
         return try await generateContent(body: body, model: model, endpoint: endpoint, deadline: deadline)
     }
 
-    /// Flash-Lite supports MINIMAL; 3.8 Flash needs LOW or higher.
+    /// Flash-Lite supports MINIMAL; Gemini 4 Hydrogen needs LOW or higher.
     ///
     /// `audio` attaches the recording for the dual-transcript review. It goes
     /// before the text, as Gemini recommends for media prompts.

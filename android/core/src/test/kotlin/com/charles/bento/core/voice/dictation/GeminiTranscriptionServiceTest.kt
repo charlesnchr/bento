@@ -67,7 +67,7 @@ class GeminiTranscriptionServiceTest {
         val result = service.transcribe(audio, 1.2, config(DictionaryEntry("Kubernetes", "cooper netties"), DictionaryEntry("Ammaar", "amar")))
         assertEquals("Ask Ammaar about the Kubernetes rollout.", result.cleanedTranscript)
         assertEquals("Ask amar about the cooper netties rollout.", result.rawTranscript)
-        assertEquals("gemini-3.5-transcribe/smart", result.modelID)
+        assertEquals("gemini-transcribe-1/smart", result.modelID)
         assertEquals(1, server.requestCount)
         val body = server.takeRequest().json()
         val input = body["input"]!!.jsonArray[0].jsonObject
@@ -84,7 +84,7 @@ class GeminiTranscriptionServiceTest {
         server.enqueue(generate("CLEAN: The build is green"))
         val result = service.transcribe(audio, 1.2, config().copy(toneMatching = true))
         assertEquals("The build is green", result.cleanedTranscript)
-        assertEquals("gemini-3.5-transcribe/smart+gemini-3.5-flash-lite", result.modelID)
+        assertEquals("gemini-transcribe-1/smart+gemini-3.5-flash-lite", result.modelID)
         server.takeRequest()
         val cleanup = server.takeRequest()
         assertEquals("/v1beta/models/gemini-3.5-flash-lite:generateContent", cleanup.url.encodedPath)
@@ -99,10 +99,10 @@ class GeminiTranscriptionServiceTest {
     @Test fun customInstructionsWithoutToneLeaveContextOut() = blocking {
         server.enqueue(interaction("hello world"))
         server.enqueue(generate("hello world"))
-        service.transcribe(audio, 1.2, config().copy(customInstructions = "lowercase", cleanupModel = "gemini-3.8-flash"))
+        service.transcribe(audio, 1.2, config().copy(customInstructions = "lowercase", cleanupModel = "gemini-4-hydrogen"))
         server.takeRequest()
         val cleanup = server.takeRequest()
-        assertEquals("/v1beta/models/gemini-3.8-flash:generateContent", cleanup.url.encodedPath)
+        assertEquals("/v1beta/models/gemini-4-hydrogen:generateContent", cleanup.url.encodedPath)
         assertTrue(!cleanup.prompt().contains("App: Slack"))
         assertTrue(cleanup.prompt().contains("lowercase"))
     }
@@ -166,8 +166,8 @@ class GeminiTranscriptionServiceTest {
     @Test fun legacyEndpointIsVerbatimGenerateContent() = blocking {
         server.enqueue(generate("legacy words"))
         val result = service.transcribe(audio, 1.2, config().copy(legacyTranscribeEndpoint = true))
-        assertEquals("gemini-3.5-transcribe/verbatim", result.modelID)
-        assertEquals("/v1beta/models/gemini-3.5-transcribe:generateContent", server.takeRequest().url.encodedPath)
+        assertEquals("gemini-transcribe-1/verbatim", result.modelID)
+        assertEquals("/v1beta/models/gemini-transcribe-1:generateContent", server.takeRequest().url.encodedPath)
     }
 
     @Test fun voiceEditTranscribesVerbatimThenRevises() = blocking {
@@ -177,7 +177,7 @@ class GeminiTranscriptionServiceTest {
         val result = service.transcribe(audio, 1.2, config(), chain)
         assertEquals("make that shorter", result.rawTranscript)
         assertEquals("Friday, 3pm.", result.cleanedTranscript)
-        assertEquals("gemini-3.5-transcribe+edit/gemini-3.5-flash-lite", result.modelID)
+        assertEquals("gemini-transcribe-1+edit/gemini-3.5-flash-lite", result.modelID)
         assertTrue(server.takeRequest().json()["generation_config"] == null, "verbatim, no vocabulary")
         val prompt = server.takeRequest().prompt()
         assertTrue(prompt.startsWith("You are a voice-driven text editor."))

@@ -37,7 +37,7 @@ public enum TimeoutPolicy {
         30 + audioDuration / 4
     }
 
-    /// The dual-transcript review: 3.8 Flash measured 2–5s typically but up to a
+    /// The dual-transcript review: Gemini 4 Hydrogen typically takes a few seconds, but up to a
     /// minute on a slow day. A miss fails the dictation rather than inserting
     /// an unreviewed draft, so only something extreme should hit this.
     /// 5s clip → 2.0min; 2min clip → 3min.
