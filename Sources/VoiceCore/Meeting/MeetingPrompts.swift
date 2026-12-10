@@ -113,18 +113,39 @@ public enum MeetingPrompts {
         body = body.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !body.isEmpty else { return nil }
 
-        let regex = try! NSRegularExpression(pattern: #"(?m)^\s*\[(\d+)\]\s*(?:(?:Me|Others)\s*:\s*)?"#, options: [.caseInsensitive])
+        let labeledRegex = try! NSRegularExpression(
+            pattern: #"(?m)^\s*\[(\d+)\]\s*(?:Me|Others|Speaker)\s*:\s*"#,
+            options: [.caseInsensitive]
+        )
+        let bareRegex = try! NSRegularExpression(
+            pattern: #"(?m)^\s*\[(\d+)\]\s*:\s*"#,
+            options: []
+        )
         let ns = body as NSString
-        let matches = regex.matches(in: body, range: NSRange(location: 0, length: ns.length))
+        let fullRange = NSRange(location: 0, length: ns.length)
+        var matches = labeledRegex.matches(in: body, range: fullRange)
+        if matches.isEmpty {
+            matches = bareRegex.matches(in: body, range: fullRange)
+        }
         guard !matches.isEmpty else { return nil }
 
-        var parsed: [Int: String] = [:]
-        for idx in matches.indices {
-            let match = matches[idx]
+        // Keep only markers whose turn numbers ascend within 1...turns.count so
+        // stray `[1]` references inside cleaned prose cannot split a turn.
+        var orderedMatches: [(num: Int, match: NSTextCheckingResult)] = []
+        var lastNum = 0
+        for match in matches {
             guard let num = Int(ns.substring(with: match.range(at: 1))),
-                  num >= 1, num <= turns.count, parsed[num] == nil else { continue }
+                  num > lastNum, num <= turns.count else { continue }
+            orderedMatches.append((num, match))
+            lastNum = num
+        }
+        guard !orderedMatches.isEmpty else { return nil }
+
+        var parsed: [Int: String] = [:]
+        for idx in orderedMatches.indices {
+            let (num, match) = orderedMatches[idx]
             let start = match.range.location + match.range.length
-            let end = idx + 1 < matches.count ? matches[idx + 1].range.location : ns.length
+            let end = idx + 1 < orderedMatches.count ? orderedMatches[idx + 1].match.range.location : ns.length
             guard end >= start else { continue }
             let slice = ns.substring(with: NSRange(location: start, length: end - start))
                 .trimmingCharacters(in: .whitespacesAndNewlines)

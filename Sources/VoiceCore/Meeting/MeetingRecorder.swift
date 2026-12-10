@@ -94,6 +94,7 @@ public final class MeetingRecorder: ObservableObject {
         var speechActive = false
         var quietSince: Date? = Date()
         var lastActivityStart: Double = 0
+        var sawActivityStart = false
         /// Clamps segment starts monotonically within a chunk so `cleanedThrough`
         /// remains an exact prefix watermark even if a server offset jitters back.
         var lastSegmentStart: Double
@@ -426,8 +427,17 @@ public final class MeetingRecorder: ObservableObject {
                 }
             }
         case .final(let text):
-            let start = max(link.lastSegmentStart, link.chunkStart + link.lastActivityStart)
+            let estimatedOffset: Double
+            if link.sawActivityStart {
+                estimatedOffset = link.chunkStart + link.lastActivityStart
+            } else {
+                estimatedOffset = processor?.document.meta.meetingSeconds(
+                    part: partIndex, frame: relay.router.framesDelivered
+                ) ?? link.chunkStart
+            }
+            let start = max(link.lastSegmentStart, estimatedOffset)
             link.lastSegmentStart = start
+            link.sawActivityStart = false
             processor?.appendFinal(chunk: link.chunk, text: text, start: start, channel: relay.channel)
             latestLine = Self.formatLine(text, channel: relay.channel)
             if let channel = relay.channel {
@@ -445,6 +455,7 @@ public final class MeetingRecorder: ObservableObject {
         case .activityStart(let offset):
             link.speechActive = true
             link.lastActivityStart = offset
+            link.sawActivityStart = true
         case .activityEnd:
             link.speechActive = false
             link.quietSince = Date()

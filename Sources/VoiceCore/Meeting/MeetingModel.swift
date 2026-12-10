@@ -472,6 +472,13 @@ public struct MeetingDocument: Equatable, Sendable {
             }
         }
 
+        // Collect other-channel block timestamps so a live pending run never
+        // bridges across an already-cleaned turn from the other speaker.
+        let cleanedBoundaries: [(start: Double, channel: MeetingChannel?)] = entries.compactMap { entry in
+            guard let first = entry.items.first, case .cleaned = first.kind else { return nil }
+            return (entry.start, first.channel)
+        }
+
         // Group pending segments chronologically into same-channel turns so live
         // text reads in conversation order even before cleanup runs.
         allPending.sort { ($0.start, $0.id) < ($1.start, $1.id) }
@@ -497,7 +504,10 @@ public struct MeetingDocument: Equatable, Sendable {
             let segChannel = seg.channel ?? chunksByIndex[seg.chunk]?.channel
             if let last = run.last {
                 let lastChannel = last.channel ?? chunksByIndex[last.chunk]?.channel
-                if segChannel != lastChannel {
+                let crossedCleanedBlock = cleanedBoundaries.contains { boundary in
+                    boundary.channel != segChannel && boundary.start > last.start && boundary.start <= seg.start
+                }
+                if segChannel != lastChannel || crossedCleanedBlock {
                     flushPendingRun()
                 }
             }

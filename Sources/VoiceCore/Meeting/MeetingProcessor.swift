@@ -96,21 +96,35 @@ public enum MeetingCleanupPlanner {
         // Do not clean turns that fall inside or past an un-transcribed gap on
         // the other channel while recording, so once that gap batches, both sides
         // interleave cleanly into separate turns instead of collapsing together.
-        let blockingStart: Double? = force ? nil : document.meta.chunks
+        var upperBound: Double? = force ? nil : document.meta.chunks
             .filter { $0.status == .awaitingBatch || $0.status == .buffering }
             .map { document.meta.meetingSeconds(part: $0.part, frame: $0.startFrame) }
             .min()
 
-        var eligible: [MeetingSegment] = []
+        // First pass: find the earliest pending segment held by the live settle
+        // timer across all ready chunks. Using it as an ordering ceiling prevents
+        // a settled chunk on one channel from merging turns across an already-
+        // received turn on the other channel that is still settling.
+        var readyPending: [(chunk: MeetingChunk, settled: Bool, pending: [MeetingSegment])] = []
         for chunk in document.meta.chunks.sorted(by: { $0.index < $1.index }) {
             if !force, chunk.status == .awaitingBatch || chunk.status == .failed || chunk.status == .buffering { continue }
             let settled = !chunk.isOpen && (chunk.status == .complete || chunk.status == .batched)
             let pending = document.transcript.pendingSegments(chunk: chunk.index)
+            guard !pending.isEmpty else { continue }
+            if !force, !settled,
+               let firstHeld = pending.first(where: { now.timeIntervalSince($0.receivedAt) < settleSeconds }) {
+                upperBound = upperBound.map { min($0, firstHeld.start) } ?? firstHeld.start
+            }
+            readyPending.append((chunk, settled, pending))
+        }
+
+        var eligible: [MeetingSegment] = []
+        for entry in readyPending {
             // Always take a strict prefix per chunk so `cleanedThrough(chunk:)`
             // stays an exact watermark with no skipped IDs.
-            for seg in pending {
-                if let limit = blockingStart, seg.start >= limit { break }
-                if !force, !settled, now.timeIntervalSince(seg.receivedAt) < settleSeconds { break }
+            for seg in entry.pending {
+                if let limit = upperBound, seg.start >= limit { break }
+                if !force, !entry.settled, now.timeIntervalSince(seg.receivedAt) < settleSeconds { break }
                 eligible.append(seg)
             }
         }
@@ -120,13 +134,19 @@ public enum MeetingCleanupPlanner {
         let totalWords = eligible.reduce(0) { $0 + wordCount($1.text) }
         let oldestReceived = eligible.map(\.receivedAt).min() ?? now
 
+        let cleanedBoundaries: [(start: Double, channel: MeetingChannel?)] = document.transcript.blocks.map { block in
+            (block.start, block.channel ?? chunksByIndex[block.chunk]?.channel)
+        }
+
         var turns: [Turn] = []
         var taken = 0
         for seg in eligible {
             let w = wordCount(seg.text)
             if !turns.isEmpty, taken + w > maxWords { break }
             let channel = seg.channel ?? chunksByIndex[seg.chunk]?.channel
-            if let last = turns.last, last.chunk == seg.chunk, last.channel == channel {
+            if let last = turns.last, let prevSeg = last.segments.last,
+               last.chunk == seg.chunk, last.channel == channel,
+               !cleanedBoundaries.contains(where: { $0.channel != channel && $0.start > prevSeg.start && $0.start <= seg.start }) {
                 turns[turns.count - 1].segments.append(seg)
             } else {
                 turns.append(Turn(chunk: seg.chunk, channel: channel, segments: [seg]))
@@ -387,7 +407,7 @@ public final class MeetingProcessor: ObservableObject, Identifiable {
 
     private func runMultiTurnCleanup(_ batch: MeetingCleanupPlanner.Batch, rawOnFailure: Bool) async {
         let rawPairs: [(speaker: String, text: String)] = batch.turns.map { turn in
-            (speaker: (turn.channel ?? .them).displayName, text: turn.segments.map(\.text).joined(separator: " "))
+            (speaker: turn.channel?.displayName ?? "Speaker", text: turn.segments.map(\.text).joined(separator: " "))
         }
         var cleanedTexts: [String?] = Array(repeating: nil, count: batch.turns.count)
         if let model = services.text {
@@ -398,10 +418,10 @@ public final class MeetingProcessor: ObservableObject, Identifiable {
                 document.meta.usage.textCalls += 1
                 if let parsed = MeetingPrompts.parseTurnCleanup(turns: rawPairs, response: response) {
                     cleanedTexts = parsed
-                } else if !rawOnFailure {
-                    Log.transcription.info("meeting multi-turn cleanup unreadable — retrying later")
-                    cleanupRetryAt = Date().addingTimeInterval(30)
-                    return
+                } else {
+                    // Match single-turn cleanup: a rejected or malformed reply falls
+                    // back to raw blocks rather than retrying the same batch forever.
+                    Log.transcription.info("meeting multi-turn cleanup rejected — keeping raw turns")
                 }
             } catch {
                 guard rawOnFailure else {
@@ -496,9 +516,16 @@ public final class MeetingProcessor: ObservableObject, Identifiable {
     ) async -> Result<[(offset: Double, text: String)], Error> {
         do {
             let samples = try MeetingAudioExtractor.samples(folder: folder, part: part, range: range, channel: channel)
-            let windows = channel != nil
-                ? MeetingAudioExtractor.speechIslands(samples: samples)
-                : MeetingAudioExtractor.windows(sampleCount: samples.count, samples: samples)
+            let hasAudio = samples.contains(where: { $0 > 120 || $0 < -120 })
+            let windows: [Range<Int>]
+            if channel != nil {
+                let islands = MeetingAudioExtractor.speechIslands(samples: samples)
+                windows = !islands.isEmpty || !hasAudio
+                    ? islands
+                    : MeetingAudioExtractor.windows(sampleCount: samples.count, samples: samples)
+            } else {
+                windows = MeetingAudioExtractor.windows(sampleCount: samples.count, samples: samples)
+            }
             var pieces: [(offset: Double, text: String)] = []
             for (number, window) in windows.enumerated() {
                 // Digital silence (a muted stretch): nothing an upload could return.
@@ -627,7 +654,18 @@ public final class MeetingProcessor: ObservableObject, Identifiable {
             document.meta.chunks[position].status = .awaitingBatch
             document.meta.chunks[position].attempts = 0
         }
-        document.transcript.blocks.removeAll { !$0.cleaned }
+        // Invalidate from the first uncleaned block onward within each affected
+        // chunk so `cleanedThrough(chunk:)` never points past a removed block.
+        var cutoffByChunk: [Int: Int] = [:]
+        for block in document.transcript.blocks where !block.cleaned {
+            cutoffByChunk[block.chunk] = min(cutoffByChunk[block.chunk] ?? block.firstSegment, block.firstSegment)
+        }
+        if !cutoffByChunk.isEmpty {
+            document.transcript.blocks.removeAll { block in
+                guard let cutoff = cutoffByChunk[block.chunk] else { return false }
+                return block.firstSegment >= cutoff
+            }
+        }
         batchRetryAt = .distantPast
         cleanupRetryAt = .distantPast
         await finish()

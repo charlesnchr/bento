@@ -83,10 +83,17 @@ public struct MeetingAudioFrame: Sendable {
 /// Thread-safe handoff between capture start and relay attachment.
 /// Buffers the tiny handful of frames that can arrive between `engine.start()`
 /// and attaching the channel routers once `source.start` reports whether system
-/// audio is active, then forwards directly with no buffering.
+/// audio is active, then drains them strictly in order before flipping to
+/// direct forwarding so no newer frame can overtake an older buffered frame.
 public final class MeetingFrameHub: @unchecked Sendable {
+    private enum State {
+        case buffering
+        case draining
+        case attached
+    }
+
     private let lock = NSLock()
-    private var attached = false
+    private var state: State = .buffering
     private var micRouter: MeetingStreamRouter?
     private var systemRouter: MeetingStreamRouter?
     private var pending: [MeetingAudioFrame] = []
@@ -95,7 +102,7 @@ public final class MeetingFrameHub: @unchecked Sendable {
 
     public func deliver(_ frame: MeetingAudioFrame) {
         lock.lock()
-        if !attached {
+        if state != .attached {
             pending.append(frame)
             lock.unlock()
             return
@@ -103,22 +110,33 @@ public final class MeetingFrameHub: @unchecked Sendable {
         let mic = micRouter
         let system = systemRouter
         lock.unlock()
-        mic?.deliver(frame.mic)
-        if let sys = frame.system { system?.deliver(sys) }
+        Self.forward(frame, mic: mic, system: system)
     }
 
     public func attach(mic: MeetingStreamRouter?, system: MeetingStreamRouter?) {
         lock.lock()
         micRouter = mic
         systemRouter = system
-        attached = true
-        let buffered = pending
-        pending = []
-        lock.unlock()
-        for frame in buffered {
-            mic?.deliver(frame.mic)
-            if let sys = frame.system { system?.deliver(sys) }
+        state = .draining
+        while true {
+            if pending.isEmpty {
+                state = .attached
+                lock.unlock()
+                return
+            }
+            let batch = pending
+            pending = []
+            lock.unlock()
+            for frame in batch {
+                Self.forward(frame, mic: mic, system: system)
+            }
+            lock.lock()
         }
+    }
+
+    private static func forward(_ frame: MeetingAudioFrame, mic: MeetingStreamRouter?, system: MeetingStreamRouter?) {
+        mic?.deliver(frame.mic)
+        if let sys = frame.system { system?.deliver(sys) }
     }
 }
 
@@ -127,13 +145,19 @@ public final class MeetingFrameHub: @unchecked Sendable {
 /// Ported from Cue's EchoGate: tracks the 280ms envelope of system audio and
 /// learns the median mic-to-system bleed ratio over ~12s of far-side speech.
 /// With headphones the ratio stays near zero and nothing is gated; through
-/// speakers, mic frames no louder than 3x that ratio are silenced.
+/// speakers, mic frames no louder than 3x that ratio (capped so near-end
+/// double-talk cannot poison calibration or mute the user) are silenced.
 public final class MeetingEchoGate: @unchecked Sendable {
     public static let frameSamples = 320 // 20ms at 16kHz
     private static let recentSysMax = 14 // ~280ms acoustic delay window
     private static let ratiosMax = 600   // ~12s of far-side speech
     private static let warmupCount = 25  // 0.5s initial loudspeaker guard
     private static let activeSysFloor: Float = 150
+    /// Acoustic bleed from speakers never exceeds this fraction of system RMS;
+    /// louder mic frames are near-end speech (double-talk) and must not train
+    /// the echo ratio.
+    private static let maxBleedRatio: Float = 0.6
+    private static let maxGateFactor: Float = 0.85
 
     private var recentSys: [Float] = []
     private var recentSysHead = 0
@@ -156,17 +180,24 @@ public final class MeetingEchoGate: @unchecked Sendable {
             lastWasEcho = false
             return false
         }
-        pushRatio(micRMS / env)
-        observations += 1
-        let count = ratios.count - ratiosHead
-        if count >= Self.warmupCount, observations % 5 == 0 {
-            ratio = Self.median(ratios[ratiosHead...])
+        let observedRatio = micRMS / env
+        // Only learn from plausible bleed/silence frames; near-end double-talk
+        // (mic louder than 0.6x system envelope) must never bias the echo model.
+        if observedRatio <= Self.maxBleedRatio {
+            pushRatio(observedRatio)
+            observations += 1
+            let count = ratios.count - ratiosHead
+            if count >= Self.warmupCount, observations % 5 == 0 {
+                ratio = Self.median(ratios[ratiosHead...])
+            }
         }
+        let count = ratios.count - ratiosHead
         let echo: Bool
         if count < Self.warmupCount {
-            echo = micRMS < env * 0.6
+            echo = micRMS < env * Self.maxBleedRatio
         } else {
-            echo = micRMS < env * max(ratio * 3.0, 0.02)
+            let factor = min(max(ratio * 3.0, 0.02), Self.maxGateFactor)
+            echo = micRMS < env * factor
         }
         lastWasEcho = echo
         return echo
@@ -562,30 +593,32 @@ public enum MeetingAudioExtractor {
 
     /// Splits a single-channel span into speech-active islands separated by at
     /// least `minSilenceSeconds` of quiet audio, then caps any long island via
-    /// `windows`. Keeps batch recovery timestamps aligned with real turns and
-    /// avoids uploading minutes of silence from the inactive side of a call.
+    /// `windows`. Keeps batch recovery timestamps aligned with real turns while
+    /// matching the peak amplitude gate (`> 120`) so quiet speech is never dropped.
     public static func speechIslands(
         samples: [Int16],
-        minSilenceSeconds: Double = 2.0,
+        minSilenceSeconds: Double = 4.0,
         padSeconds: Double = 0.3,
         maxSeconds: Double = 300,
-        rmsThreshold: Float = 120
+        peakThreshold: Int16 = 120
     ) -> [Range<Int>] {
         let total = samples.count
         guard total > 0 else { return [] }
         let frameSize = MeetingEchoGate.frameSamples // 20ms
         let frameCount = (total + frameSize - 1) / frameSize
+        let negThreshold = -Int32(peakThreshold)
+        let posThreshold = Int32(peakThreshold)
         var active = [Bool](repeating: false, count: frameCount)
         for f in 0..<frameCount {
             let start = f * frameSize
             let end = min(total, start + frameSize)
-            var sum: Float = 0
             for i in start..<end {
-                let v = Float(samples[i])
-                sum += v * v
+                let v = Int32(samples[i])
+                if v > posThreshold || v < negThreshold {
+                    active[f] = true
+                    break
+                }
             }
-            let rms = (sum / Float(end - start)).squareRoot()
-            active[f] = rms >= rmsThreshold
         }
         let minSilenceFrames = max(1, Int((minSilenceSeconds * MeetingAudio.sampleRate / Double(frameSize)).rounded()))
         let padFrames = max(0, Int((padSeconds * MeetingAudio.sampleRate / Double(frameSize)).rounded()))
