@@ -6,12 +6,12 @@ import android.graphics.Rect
 import android.media.AudioManager
 import android.os.SystemClock
 import android.provider.Settings
-import android.text.InputType
 import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import com.charles.bento.graph
+import com.charles.bento.settings.Prefs
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
@@ -40,14 +40,25 @@ class BentoAccessibilityService : AccessibilityService() {
     /** The top edge of the keyboard on screen, any keyboard over any field (null when none is up): the wake panel stays above it. */
     val keyboardTop: StateFlow<Int?> = _keyboardTop.asStateFlow()
     private var refreshJob: Job? = null
+    private var settleJob: Job? = null
+    private var lastKeyboardTop: Int? = null
     private var holdJob: Job? = null
     private var holdStarted = false
     private var holdDownAt = 0L
     /** Apps where the bubble was swiped away (until another app's field is focused). */
     private var hiddenIn: String? = null
 
-    data class FocusedField(val node: AccessibilityNodeInfo, val pkg: String, val appLabel: String?, val hint: String?,
-                            val singleLine: Boolean, val keyboardTop: Int?, val screen: Rect, val keyboardBottom: Int? = null)
+    data class FocusedField(
+        val node: AccessibilityNodeInfo,
+        val pkg: String,
+        val appLabel: String?,
+        val hint: String?,
+        val singleLine: Boolean,
+        val keyboardTop: Int?,
+        val screen: Rect,
+        val keyboardBottom: Int? = null,
+        val keyboardMic: Rect? = null,
+    )
 
     override fun onServiceConnected() {
         instance = this
@@ -55,8 +66,18 @@ class BentoAccessibilityService : AccessibilityService() {
         overlay = DictationOverlay(this, g.prefs, g.dictation, onHide = { hiddenIn = _field.value?.pkg; refreshSoon(0) })
         g.wake.accessibilityChanged()
         scope.launch {
-            combine(_field, g.prefs.bubbleEnabled.flow, g.dictation.state) { f, enabled, state -> Triple(f, enabled, state) }
-                .collect { (f, enabled, state) -> overlay.update(f.takeIf { enabled && it?.pkg != hiddenIn }, f, state) }
+            combine(_field, g.prefs.bubbleEnabled.flow, g.prefs.bubblePlacement.flow, g.dictation.state) { f, enabled, placement, state ->
+                val mode = if (!enabled) Prefs.PLACEMENT_OFF else placement
+                val showFor = when {
+                    mode == Prefs.PLACEMENT_OFF -> null
+                    mode == Prefs.PLACEMENT_FLOATING && f?.pkg == hiddenIn -> null
+                    mode == Prefs.PLACEMENT_KEYBOARD_MIC && f?.keyboardMic == null -> null
+                    else -> f
+                }
+                Triple(showFor, Pair(f, mode), state)
+            }.collect { (showFor, fieldAndMode, state) ->
+                overlay.update(showFor, fieldAndMode.first, state, fieldAndMode.second)
+            }
         }
     }
 
@@ -69,8 +90,8 @@ class BentoAccessibilityService : AccessibilityService() {
         }
         when (event.eventType) {
             AccessibilityEvent.TYPE_VIEW_FOCUSED, AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
-            AccessibilityEvent.TYPE_WINDOWS_CHANGED, AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED,
-            AccessibilityEvent.TYPE_VIEW_CLICKED -> refreshSoon(60)
+            AccessibilityEvent.TYPE_WINDOWS_CHANGED, AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED -> refreshSoon(60)
+            AccessibilityEvent.TYPE_VIEW_CLICKED -> refreshSoon(if (event.packageName?.toString() != _field.value?.pkg) 110 else 60)
         }
     }
 
@@ -78,8 +99,24 @@ class BentoAccessibilityService : AccessibilityService() {
         refreshJob?.cancel()
         refreshJob = scope.launch {
             delay(delayMs)
-            _field.value = currentField()
-            _keyboardTop.value = windows.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }?.let { Rect().also(it::getBoundsInScreen).top }
+            val prevTop = lastKeyboardTop
+            val f = currentField()
+            _field.value = f
+            val kbTop = windows.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }?.let { Rect().also(it::getBoundsInScreen).top }
+            _keyboardTop.value = kbTop
+            lastKeyboardTop = kbTop
+            // When the keyboard just slid up or moved, re-sample once its slide-in animation settles so the docked mic lands pixel-exact.
+            if (kbTop != null && kbTop != prevTop) {
+                settleJob?.cancel()
+                settleJob = scope.launch {
+                    delay(260)
+                    _field.value = currentField()
+                    _keyboardTop.value = windows.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }?.let { Rect().also(it::getBoundsInScreen).top }
+                    lastKeyboardTop = _keyboardTop.value
+                }
+            } else if (kbTop == null) {
+                settleJob?.cancel()
+            }
         }
     }
 
@@ -90,16 +127,19 @@ class BentoAccessibilityService : AccessibilityService() {
             ?: lastEditable?.takeIf { it.refresh() && it.isFocused && it.isEditable }
             ?: searchFocusedEditable()
         if (node == null) { trace("no focused text field"); return null }
-        if (!node.isEditable || node.isPassword || !dictatable(node.inputType)) { trace("not a dictatable field (${node.className} editable=${node.isEditable} type=${node.inputType} pkg=${node.packageName} focused=${node.isFocused})"); return null }
+        if (!node.isEditable || node.isPassword || !isDictatableInputType(node.inputType)) { trace("not a dictatable field (${node.className} editable=${node.isEditable} type=${node.inputType} pkg=${node.packageName} focused=${node.isFocused})"); return null }
         val pkg = node.packageName?.toString() ?: return null
         if (pkg == packageName) return null // Bento's own editors have their own mic
         if (hiddenIn != null && hiddenIn != pkg) hiddenIn = null
         if (usingBentoKeyboard()) return null // the Bento keyboard has its own mic
         if (ime == null) { trace("no keyboard window (${windows.size} windows)"); return null }
-        val keyboard = ime?.let { Rect().also(it::getBoundsInScreen) }
-        val top = keyboard?.top
+        val keyboard = Rect().also(ime::getBoundsInScreen)
+        val top = keyboard.top
         val screen = Rect().also { r -> windows.firstOrNull { it.isActive }?.getBoundsInScreen(r) }
-        return FocusedField(node, pkg, appLabel(pkg), node.hintText?.toString(), node.isMultiLine.not(), top, screen, keyboard?.bottom)
+        val mic = if (graph.prefs.bubbleEnabled.value && graph.prefs.bubblePlacement.value == Prefs.PLACEMENT_KEYBOARD_MIC) {
+            KeyboardMicFinder.findInWindow(ime, keyboard, resources.displayMetrics.density)
+        } else null
+        return FocusedField(node, pkg, appLabel(pkg), node.hintText?.toString(), node.isMultiLine.not(), top, screen, keyboard.bottom, mic)
     }
 
     /** The focused editable node anywhere in the apps' windows (bounded walk). */
@@ -127,18 +167,6 @@ class BentoAccessibilityService : AccessibilityService() {
             focusedEditableIn(c, depth + 1)?.let { return it }
         }
         return null
-    }
-
-    /** Text and multi-line fields; not numbers, phones, dates or passwords. */
-    private fun dictatable(inputType: Int): Boolean {
-        if (inputType == 0) return true // unknown (web views, custom fields)
-        // some apps report a text variation without the class bits (Contacts: 0x2060)
-        val cls = inputType and InputType.TYPE_MASK_CLASS
-        if (cls != InputType.TYPE_CLASS_TEXT && cls != InputType.TYPE_NULL) return false
-        val variation = inputType and InputType.TYPE_MASK_VARIATION
-        return variation != InputType.TYPE_TEXT_VARIATION_PASSWORD &&
-            variation != InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD &&
-            variation != InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
     }
 
     private fun trace(message: String) = android.util.Log.d("BentoA11y", message)

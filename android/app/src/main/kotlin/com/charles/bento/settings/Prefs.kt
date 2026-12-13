@@ -24,6 +24,10 @@ class Prefs(context: Context) {
         sp.registerOnSharedPreferenceChangeListener(changeListener)
         // tuned for the Woodhouse model, replaced by wake.threshold.v2
         if (sp.contains("wake.threshold")) sp.edit().remove("wake.threshold").apply()
+        // migrate users who had explicitly disabled the bubble before placement modes existed
+        if (!sp.contains("voice.bubblePlacement") && sp.contains("voice.bubble") && !sp.getBoolean("voice.bubble", true)) {
+            sp.edit().putString("voice.bubblePlacement", PLACEMENT_OFF).apply()
+        }
     }
 
     // Sync (paired with a Mac's "Pair Android Phone" code)
@@ -50,9 +54,15 @@ class Prefs(context: Context) {
     val language = string("voice.language", "")
     val activeMode = string("voice.mode", "")
     val bubbleEnabled = bool("voice.bubble", true)
+    /** Where the accessibility mic sits: "keyboard_mic" (docked over Gboard's mic), "floating" (draggable bubble), or "off". */
+    val bubblePlacement = string("voice.bubblePlacement", PLACEMENT_KEYBOARD_MIC)
     val bubbleSize = int("voice.bubbleSize", 52) // dp
     val bubbleX = float("voice.bubbleX", -1f) // fraction of screen width; -1 = default corner
     val bubbleY = float("voice.bubbleY", -1f)
+    /** Bento keyboard: start listening automatically as soon as you switch to it. */
+    val keyboardAutoStart = bool("voice.keyboardAutoStart", true)
+    /** Bento keyboard: switch back to the previous keyboard (Gboard) once text is inserted or cancelled. */
+    val keyboardAutoReturn = bool("voice.keyboardAutoReturn", true)
     val volumeHold = bool("voice.volumeHold", true)
     /** Key held for push-to-talk (KeyEvent keycode); Volume Down by default. */
     val holdKey = int("voice.holdKey", 25)
@@ -143,6 +153,10 @@ class Prefs(context: Context) {
     }
 
     companion object {
+        const val PLACEMENT_KEYBOARD_MIC = "keyboard_mic"
+        const val PLACEMENT_FLOATING = "floating"
+        const val PLACEMENT_OFF = "off"
+
         fun defaultDeviceName(context: Context): String =
             runCatching { Settings.Global.getString(context.contentResolver, Settings.Global.DEVICE_NAME) }.getOrNull()
                 ?.takeIf { it.isNotBlank() }
