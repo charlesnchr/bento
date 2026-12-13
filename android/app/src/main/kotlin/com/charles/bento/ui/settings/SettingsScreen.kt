@@ -303,11 +303,16 @@ private fun DictationSection(context: Context, nav: NavController) {
 /** The cleanup models (CleanupModels.swift, ported). */
 val CLEANUP_MODELS: List<Pair<String, String>> = com.charles.bento.core.voice.gemini.CleanupModels.builtIn.map { it.id to it.name }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun TriggersSection(context: Context, tick: Int) {
     val prefs = context.graph.prefs
     val bubble by prefs.bubbleEnabled.flow.collectAsStateWithLifecycle()
+    val rawPlacement by prefs.bubblePlacement.flow.collectAsStateWithLifecycle()
+    val placement = if (!bubble) com.charles.bento.settings.Prefs.PLACEMENT_OFF else rawPlacement
     val size by prefs.bubbleSize.flow.collectAsStateWithLifecycle()
+    val autoStart by prefs.keyboardAutoStart.flow.collectAsStateWithLifecycle()
+    val autoReturn by prefs.keyboardAutoReturn.flow.collectAsStateWithLifecycle()
     val hold by prefs.volumeHold.flow.collectAsStateWithLifecycle()
     val holdKey by prefs.holdKey.flow.collectAsStateWithLifecycle()
     val holdMs by prefs.holdMillis.flow.collectAsStateWithLifecycle()
@@ -319,12 +324,52 @@ private fun TriggersSection(context: Context, tick: Int) {
 
     SettingsSection(
         "Ways to dictate",
-        footer = "The bubble and the held key work in any app, beside your usual keyboard. " +
+        footer = "Switch to the Bento keyboard for one-tap dictation with no overlay, or turn on Bento dictation in Accessibility to replace Gboard's mic button directly. " +
             "To use the Find X9 Pro's Snap Key, turn on separate icons and choose “Bento Dictate” as the app it opens.",
     ) {
-        SwitchRow("Floating bubble", bubble, "Beside the keyboard when a text field is focused. Tap to talk, hold for push-to-talk, drag to the bottom edge to hide it in that app",
-                  Icons.Rounded.TouchApp, enabled = a11y) { prefs.bubbleEnabled.value = it }
-        if (bubble && a11y) SliderRow("Bubble size", size.toFloat(), 40f..72f, "$size dp") { prefs.bubbleSize.value = it.toInt() }
+        SettingsRow(
+            "Bento keyboard",
+            if (Setup.keyboardSelected(context)) "In use" else if (Setup.keyboardEnabled(context)) "Enabled: tap the keyboard switcher to dictate" else "A voice-first keyboard, no accessibility service needed",
+            Icons.Rounded.Keyboard,
+            onClick = { if (Setup.keyboardEnabled(context)) Setup.pickKeyboard(context) else Setup.openKeyboards(context) },
+        )
+        SwitchRow("Start listening on switch", autoStart, "Switching to the Bento keyboard starts transcribing immediately") {
+            prefs.keyboardAutoStart.value = it
+        }
+        SwitchRow("Return to previous keyboard", autoReturn, "Switches back to Gboard as soon as text is inserted or cancelled") {
+            prefs.keyboardAutoReturn.value = it
+        }
+        SettingsRow(
+            "On-screen mic",
+            when {
+                !a11y -> "Turn on Bento dictation in Accessibility below"
+                placement == com.charles.bento.settings.Prefs.PLACEMENT_KEYBOARD_MIC -> "Docks Bento's mic right over Gboard's mic button (no floating icon). Tap to talk, hold for push-to-talk"
+                placement == com.charles.bento.settings.Prefs.PLACEMENT_FLOATING -> "Draggable bubble beside the keyboard. Drag to the bottom edge to hide it in that app"
+                else -> "Hidden. Use the Bento keyboard or a held key"
+            },
+            Icons.Rounded.TouchApp,
+        )
+        val placements = listOf(
+            com.charles.bento.settings.Prefs.PLACEMENT_KEYBOARD_MIC to "Gboard mic",
+            com.charles.bento.settings.Prefs.PLACEMENT_FLOATING to "Floating",
+            com.charles.bento.settings.Prefs.PLACEMENT_OFF to "Off",
+        )
+        SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
+            placements.forEachIndexed { i, (id, label) ->
+                SegmentedButton(
+                    selected = placement == id,
+                    enabled = a11y,
+                    onClick = {
+                        prefs.bubblePlacement.value = id
+                        prefs.bubbleEnabled.value = id != com.charles.bento.settings.Prefs.PLACEMENT_OFF
+                    },
+                    shape = SegmentedButtonDefaults.itemShape(i, placements.size),
+                ) { Text(label) }
+            }
+        }
+        if (placement == com.charles.bento.settings.Prefs.PLACEMENT_FLOATING && a11y) {
+            SliderRow("Bubble size", size.toFloat(), 40f..72f, "$size dp") { prefs.bubbleSize.value = it.toInt() }
+        }
         SwitchRow("Hold ${keyName(holdKey)} to talk", hold, "Over a text field; a short press still changes the volume",
                   Icons.AutoMirrored.Rounded.VolumeDown, enabled = a11y) { prefs.volumeHold.value = it }
         if (hold && a11y) {
@@ -334,11 +379,6 @@ private fun TriggersSection(context: Context, tick: Int) {
                 BentoAccessibilityService.keyLearner = { code -> prefs.holdKey.value = code; learning = false }
             })
         }
-        SettingsRow(
-            "Bento keyboard", if (Setup.keyboardSelected(context)) "In use" else if (Setup.keyboardEnabled(context)) "Enabled: switch with the keyboard key" else "A voice-first keyboard, for fields the bubble can't reach",
-            Icons.Rounded.Keyboard,
-            onClick = { if (Setup.keyboardEnabled(context)) Setup.pickKeyboard(context) else Setup.openKeyboards(context) },
-        )
         SettingsRow("Quick Settings tile", "Capture a thought into a note, even from the lock screen", Icons.Rounded.Bolt,
                     onClick = { Setup.requestTile(context) {} })
         SettingsRow("Home screen widgets", "Notes, tasks and a capture button", Icons.Rounded.Widgets, onClick = { requestWidget(context) })

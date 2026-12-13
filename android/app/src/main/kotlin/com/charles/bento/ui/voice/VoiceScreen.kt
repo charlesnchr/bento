@@ -260,7 +260,7 @@ private fun TryIt() {
                 is DictationState.Listening -> s.partial.ifBlank { "Listening…" }
                 is DictationState.Processing -> "Cleaning up…"
                 is DictationState.Failed -> s.message
-                else -> "Outside Bento: the bubble, a held Volume Down, or the Bento keyboard"
+                else -> "Outside Bento: Gboard's mic, switching to Bento keyboard, or holding Volume Down"
             },
             Modifier.padding(start = 16.dp, end = 16.dp, top = 4.dp), maxHeight = 96.dp,
             style = MaterialTheme.typography.bodySmall,

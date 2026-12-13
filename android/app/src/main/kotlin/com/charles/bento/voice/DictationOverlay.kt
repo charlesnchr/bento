@@ -15,10 +15,13 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -85,17 +88,33 @@ class DictationOverlay(
     private val wm = context.getSystemService(WindowManager::class.java)
     private val density = context.resources.displayMetrics.density
     private var bubble: Window? = null
+    private var bubbleDocked = false
     private var pill: Window? = null
     private var field: BentoAccessibilityService.FocusedField? = null
     private val pillState = MutableStateFlow<DictationState>(DictationState.Idle)
 
     private inner class Window(val view: ComposeView, val params: WindowManager.LayoutParams, val owner: ComposeWindowOwner)
 
-    /** `showBubbleFor`: the field to show the bubble beside (null hides it); `state`: the dictation. */
-    fun update(showBubbleFor: BentoAccessibilityService.FocusedField?, current: BentoAccessibilityService.FocusedField?, state: DictationState) {
+    /** `showBubbleFor`: the field to show the mic button for (null hides it); `state`: the dictation. */
+    fun update(
+        showBubbleFor: BentoAccessibilityService.FocusedField?,
+        current: BentoAccessibilityService.FocusedField?,
+        state: DictationState,
+        placement: String = Prefs.PLACEMENT_FLOATING,
+    ) {
         field = current
         val dictating = state !is DictationState.Idle
-        if (showBubbleFor != null && !dictating) showBubble(showBubbleFor) else hideBubble()
+        if (showBubbleFor != null && !dictating) {
+            if (placement == Prefs.PLACEMENT_KEYBOARD_MIC && showBubbleFor.keyboardMic != null) {
+                showDockedMic(showBubbleFor.keyboardMic)
+            } else if (placement == Prefs.PLACEMENT_FLOATING) {
+                showBubble(showBubbleFor)
+            } else {
+                hideBubble()
+            }
+        } else {
+            hideBubble()
+        }
         pillState.value = state
         if (dictating && dictation.intoOtherApp) showPill(current, state) else hidePill()
     }
@@ -150,7 +169,43 @@ class DictationOverlay(
         return x to y
     }
 
+    private fun showDockedMic(mic: Rect) {
+        val w = mic.width().coerceAtLeast(1)
+        val h = mic.height().coerceAtLeast(1)
+        val x = mic.left
+        val y = mic.top
+        if (bubble != null && !bubbleDocked) hideBubble()
+        bubble?.let { b ->
+            if (b.params.x != x || b.params.y != y || b.params.width != w || b.params.height != h) {
+                b.params.x = x
+                b.params.y = y
+                b.params.width = w
+                b.params.height = h
+                runCatching { wm.updateViewLayout(b.view, b.params) }
+            }
+            return
+        }
+        val params = baseParams(Gravity.TOP or Gravity.START).apply {
+            this.x = x
+            this.y = y
+            width = w
+            height = h
+            // exact screen coordinates matching AccessibilityNodeInfo.getBoundsInScreen
+            fitInsetsTypes = 0
+            layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+        }
+        bubble = window(params) {
+            DockedMic(
+                onTap = { dictation.startFromBubble(handsFree = true) },
+                onHoldStart = { if (dictation.startFromBubble(handsFree = false)) hapticStart() },
+                onHoldEnd = { dictation.stop() },
+            )
+        }
+        bubbleDocked = true
+    }
+
     private fun showBubble(f: BentoAccessibilityService.FocusedField) {
+        if (bubble != null && bubbleDocked) hideBubble()
         val size = px(prefs.bubbleSize.value)
         val (x, y) = bubblePosition(f, size)
         bubble?.let { b ->
@@ -192,11 +247,13 @@ class DictationOverlay(
             )
         }
         bubble = b
+        bubbleDocked = false
     }
 
     private fun hideBubble() {
         remove(bubble)
         bubble = null
+        bubbleDocked = false
     }
 
     // MARK: Pill
@@ -271,6 +328,59 @@ class DictationOverlay(
             val belowField = maxOf(fieldBottom, keyboardBottom) + gap
             if (belowField + height <= screenBottom) return belowField
             return (keyboardTop + gap).coerceAtMost(screenBottom - height).coerceAtLeast(minTop)
+        }
+    }
+}
+
+@Composable
+private fun DockedMic(
+    onTap: () -> Unit,
+    onHoldStart: () -> Unit,
+    onHoldEnd: () -> Unit,
+) {
+    var pressed by remember { mutableStateOf(false) }
+    val scale by animateFloatAsState(if (pressed) 0.88f else 1f, label = "dockedMic")
+    BoxWithConstraints(
+        Modifier
+            .fillMaxSize()
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    val down = awaitFirstDown()
+                    pressed = true
+                    val up = try {
+                        withTimeout(350) { waitForUpOrCancellation() }
+                    } catch (_: androidx.compose.ui.input.pointer.PointerEventTimeoutCancellationException) {
+                        null
+                    }
+                    if (up == null) {
+                        onHoldStart()
+                        waitForUpOrCancellation()
+                        pressed = false
+                        onHoldEnd()
+                    } else {
+                        pressed = false
+                        onTap()
+                    }
+                    down.consume()
+                }
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        val circleDp = (minOf(maxWidth.value, maxHeight.value) * 0.82f).coerceIn(28f, 44f)
+        Box(
+            Modifier
+                .size(circleDp.dp)
+                .scale(scale)
+                .clip(CircleShape)
+                .background(MaterialTheme.colorScheme.primary),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                Icons.Rounded.Mic,
+                contentDescription = "Dictate with Bento",
+                tint = MaterialTheme.colorScheme.onPrimary,
+                modifier = Modifier.size((circleDp * 0.56f).dp),
+            )
         }
     }
 }

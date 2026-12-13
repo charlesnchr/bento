@@ -76,7 +76,7 @@ fun KeyboardUi(state: DictationState, editor: EditorInfo?, modeName: String?, ha
             } else {
                 VoicePanel(state, actions)
                 PunctuationRow(actions)
-                BottomRow(editor, actions, onKeys = { keys = true })
+                BottomRow(editor, actions, onKeys = { actions.stay(); keys = true })
             }
         }
     }
