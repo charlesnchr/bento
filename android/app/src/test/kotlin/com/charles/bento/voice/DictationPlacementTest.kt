@@ -92,4 +92,49 @@ class DictationPlacementTest {
         assertEquals(80, top(null, null, keyboardTop = 100))
         assertEquals(2_250, top(100, 2_390, keyboardTop = 2_390))
     }
+
+    @Test fun pillHorizontalStaysFullWidthOnPhones() {
+        val span = DictationOverlay.pillHorizontal(
+            screenWidth = 1_080, fieldLeft = 120, fieldRight = 900,
+            maxWidth = 1_560, minTabletWidth = 1_140, fieldPad = 144,
+        )
+        assertEquals(DictationOverlay.HorizontalSpan(0, 1_080), span)
+    }
+
+    @Test fun pillHorizontalCapsWidthAndAlignsOverTabletPane() {
+        // 2560px tablet landscape, two-pane WhatsApp / T3 Code with composer on the right pane
+        val rightPane = DictationOverlay.pillHorizontal(
+            screenWidth = 2_560, fieldLeft = 900, fieldRight = 2_500,
+            maxWidth = 1_040, minTabletWidth = 760, fieldPad = 96,
+        )
+        assertEquals(1_040, rightPane.width)
+        assertEquals(1_180, rightPane.x)
+
+        // Narrow split-screen pane: shrinks slightly to fit the pane while respecting minTabletWidth
+        val narrowPane = DictationOverlay.pillHorizontal(
+            screenWidth = 2_560, fieldLeft = 1_700, fieldRight = 2_520,
+            maxWidth = 1_040, minTabletWidth = 760, fieldPad = 96,
+        )
+        assertEquals(916, narrowPane.width)
+        assertEquals(1_644, narrowPane.x)
+
+        // No field bounds on a tablet: centered
+        val centered = DictationOverlay.pillHorizontal(
+            screenWidth = 2_560, fieldLeft = null, fieldRight = null,
+            maxWidth = 1_040, minTabletWidth = 760, fieldPad = 96,
+        )
+        assertEquals(DictationOverlay.HorizontalSpan(760, 1_040), centered)
+    }
+
+    @Test fun validFieldBoundsRejectsEmptyAndOffscreenRects() {
+        assertTrue(DictationOverlay.isValidFieldBounds(100, 1_200, 900, 1_400, 1_080, 2_400))
+        assertFalse(DictationOverlay.isValidFieldBounds(0, 0, 0, 0, 1_080, 2_400))
+        assertFalse(DictationOverlay.isValidFieldBounds(100, 2_500, 900, 2_600, 1_080, 2_400))
+        assertFalse(DictationOverlay.isValidFieldBounds(-200, 100, -10, 200, 1_080, 2_400))
+    }
+
+    @Test fun rectsOverlapDetectsDockedMicCollision() {
+        assertTrue(DictationOverlay.rectsOverlap(0, 1_500, 1_080, 1_650, 930, 1_510, 1_068, 1_648))
+        assertFalse(DictationOverlay.rectsOverlap(0, 1_190, 1_080, 1_340, 930, 1_510, 1_068, 1_648))
+    }
 }

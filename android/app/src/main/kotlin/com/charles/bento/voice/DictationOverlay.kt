@@ -5,6 +5,7 @@ import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
+import android.view.WindowInsets
 import android.view.WindowManager
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.animateFloatAsState
@@ -13,8 +14,11 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -47,6 +51,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -57,9 +62,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.charles.bento.settings.Prefs
@@ -86,11 +93,13 @@ class DictationOverlay(
     private val onHide: () -> Unit,
 ) {
     private val wm = context.getSystemService(WindowManager::class.java)
-    private val density = context.resources.displayMetrics.density
+    private val density: Float get() = context.resources.displayMetrics.density
     private var bubble: Window? = null
     private var bubbleDocked = false
     private var pill: Window? = null
     private var field: BentoAccessibilityService.FocusedField? = null
+    private var lastBubbleFor: BentoAccessibilityService.FocusedField? = null
+    private var lastPlacement: String = Prefs.PLACEMENT_FLOATING
     private val pillState = MutableStateFlow<DictationState>(DictationState.Idle)
 
     private inner class Window(val view: ComposeView, val params: WindowManager.LayoutParams, val owner: ComposeWindowOwner)
@@ -103,20 +112,48 @@ class DictationOverlay(
         placement: String = Prefs.PLACEMENT_FLOATING,
     ) {
         field = current
+        lastBubbleFor = showBubbleFor
+        lastPlacement = placement
         val dictating = state !is DictationState.Idle
-        if (showBubbleFor != null && !dictating) {
-            if (placement == Prefs.PLACEMENT_KEYBOARD_MIC && showBubbleFor.keyboardMic != null) {
-                showDockedMic(showBubbleFor.keyboardMic)
-            } else if (placement == Prefs.PLACEMENT_FLOATING) {
-                showBubble(showBubbleFor)
-            } else {
+        pillState.value = state
+        if (dictating && dictation.intoOtherApp) showPill(current, state) else hidePill()
+        syncBubble(showBubbleFor, state, placement)
+    }
+
+    private fun syncBubble(
+        showBubbleFor: BentoAccessibilityService.FocusedField?,
+        state: DictationState,
+        placement: String,
+    ) {
+        val busy = state is DictationState.Listening || state is DictationState.Processing
+        if (showBubbleFor == null || busy) {
+            hideBubble()
+            return
+        }
+        val idle = state is DictationState.Idle
+        if (placement == Prefs.PLACEMENT_KEYBOARD_MIC && showBubbleFor.keyboardMic != null) {
+            // Keep Gboard's mic masked during Done/Failed unless the pill sits over it, so back-to-back dictation works immediately.
+            if (!idle && pillOverlaps(showBubbleFor.keyboardMic)) {
                 hideBubble()
+            } else {
+                showDockedMic(showBubbleFor.keyboardMic)
             }
+        } else if (placement == Prefs.PLACEMENT_FLOATING && idle) {
+            showBubble(showBubbleFor)
         } else {
             hideBubble()
         }
-        pillState.value = state
-        if (dictating && dictation.intoOtherApp) showPill(current, state) else hidePill()
+    }
+
+    private fun pillOverlaps(rect: Rect): Boolean {
+        val p = pill ?: return false
+        val pw = p.view.width.takeIf { it > 0 } ?: p.params.width.takeIf { it > 0 } ?: return false
+        val ph = p.view.height.takeIf { it > 0 } ?: px(76)
+        val pad = px(4)
+        return rectsOverlap(
+            p.params.x - pad, p.params.y - pad, p.params.x + pw + pad, p.params.y + ph + pad,
+            rect.left, rect.top, rect.right, rect.bottom,
+        )
     }
 
     fun hapticStart() {
@@ -124,6 +161,7 @@ class DictationOverlay(
     }
 
     fun destroy() {
+        lastBubbleFor = null
         hideBubble()
         hidePill()
     }
@@ -260,24 +298,31 @@ class DictationOverlay(
 
     private fun showPill(f: BentoAccessibilityService.FocusedField?, state: DictationState) {
         // the level changes the state ~50 times a second: place it again only when the field or the stage changes
-        val moved = (f != null && f !== pillField) || state::class != pillStage
-        if (f != null) pillField = f
+        val fieldChanged = f != null && f !== pillField
+        val moved = fieldChanged || state::class != pillStage
+        if (fieldChanged) {
+            if (f.pkg != pillField?.pkg) pillBounds = null
+            f.fieldBounds?.takeUnless { it.isEmpty }?.let { pillBounds = Rect(it) }
+            pillField = f
+        }
         pillStage = state::class
         pill?.let { p ->
             if (moved) placePill(p)
             // a field that grew with the inserted text (a chat's message box) lays out a little later
-            if (moved && state is DictationState.Done) p.view.postDelayed({ pill?.takeIf { it === p }?.let(::placePill) }, 300)
+            if (moved && state is DictationState.Done) {
+                p.view.postDelayed({ pill?.takeIf { it === p }?.let(::placePill) }, 100)
+                p.view.postDelayed({ pill?.takeIf { it === p }?.let(::placePill) }, 350)
+            }
             return
         }
-        val params = baseParams(Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
-            width = WindowManager.LayoutParams.MATCH_PARENT
-            // y is a screen coordinate (the field's bounds, the keyboard's top): no status bar or cutout offset
+        val params = baseParams(Gravity.TOP or Gravity.START).apply {
+            // x/y are screen coordinates (the field's bounds, the keyboard's top): no status bar or cutout offset
             fitInsetsTypes = 0
             layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
         }
+        applyPillLayout(params, estimatedHeight = px(76))
         val p = window(params) { Pill(pillState, dictation, prefs) }
         pill = p
-        placePill(p)
         // its height changes with the state (listening, done with Undo and Edit): place it again
         p.view.addOnLayoutChangeListener { v, _, top, _, bottom, _, oldTop, _, oldBottom ->
             if (bottom - top != oldBottom - oldTop) v.post { pill?.takeIf { it.view === v }?.let(::placePill) }
@@ -286,20 +331,61 @@ class DictationOverlay(
 
     /** The field the pill is for: kept while dictating, when focus can drop for a moment. */
     private var pillField: BentoAccessibilityService.FocusedField? = null
+    /** Last valid screen bounds of [pillField], kept if `node.refresh()` fails after insertion. */
+    private var pillBounds: Rect? = null
     private var pillStage: kotlin.reflect.KClass<out DictationState>? = null
+
+    /** Computes and applies the pill's `(x, y, width)` to [params]; returns true if anything changed. */
+    private fun applyPillLayout(params: WindowManager.LayoutParams, estimatedHeight: Int): Boolean {
+        val f = pillField
+        // the display, not the app's window: a resized app ends at the keyboard
+        val metrics = runCatching { wm.currentWindowMetrics }.getOrNull()
+        val display = metrics?.bounds
+        val screenW = display?.width()?.takeIf { it > 0 } ?: context.resources.displayMetrics.widthPixels
+        val screenH = display?.height()?.takeIf { it > 0 } ?: context.resources.displayMetrics.heightPixels
+        val topInset = runCatching {
+            metrics?.windowInsets?.getInsets(WindowInsets.Type.statusBars() or WindowInsets.Type.displayCutout())?.top
+        }.getOrNull() ?: 0
+        val minTop = maxOf(px(32), topInset + px(8))
+        val liveBounds = f?.node?.let { n -> Rect().also { r -> if (n.refresh()) n.getBoundsInScreen(r) } }
+            ?.takeIf { isValidFieldBounds(it.left, it.top, it.right, it.bottom, screenW, screenH) }
+        if (liveBounds != null) pillBounds = Rect(liveBounds)
+        val bounds = liveBounds
+            ?: pillBounds?.takeIf { isValidFieldBounds(it.left, it.top, it.right, it.bottom, screenW, screenH) }
+            ?: f?.fieldBounds?.takeIf { isValidFieldBounds(it.left, it.top, it.right, it.bottom, screenW, screenH) }
+        val y = pillTop(
+            height = estimatedHeight,
+            keyboardTop = f?.keyboardTop ?: (screenH - px(140)),
+            keyboardBottom = f?.keyboardBottom ?: screenH,
+            fieldTop = bounds?.top,
+            fieldBottom = bounds?.bottom,
+            minTop = minTop,
+            screenBottom = screenH,
+            gap = px(8),
+        )
+        val horiz = pillHorizontal(
+            screenWidth = screenW,
+            fieldLeft = bounds?.left,
+            fieldRight = bounds?.right,
+            maxWidth = px(520),
+            minTabletWidth = px(380),
+            fieldPad = px(48),
+        )
+        val changed = params.x != horiz.x || params.y != y || params.width != horiz.width
+        params.x = horiz.x
+        params.y = y
+        params.width = horiz.width
+        return changed
+    }
 
     /** Clear of the field being filled: above the keyboard, else above the field, else over the keyboard. */
     private fun placePill(p: Window) {
-        val f = pillField
-        // the display, not the app's window: a resized app ends at the keyboard
-        val screenH = runCatching { wm.currentWindowMetrics.bounds.height() }.getOrNull() ?: context.resources.displayMetrics.heightPixels
         val height = p.view.height.takeIf { it > 0 } ?: px(76)
-        val bounds = f?.node?.let { n -> Rect().also { r -> if (n.refresh()) n.getBoundsInScreen(r) } }?.takeUnless { it.isEmpty }
-        val y = pillTop(height, keyboardTop = f?.keyboardTop ?: (screenH - px(140)), keyboardBottom = f?.keyboardBottom ?: screenH,
-                        fieldTop = bounds?.top, fieldBottom = bounds?.bottom, minTop = px(32), screenBottom = screenH, gap = px(8))
-        if (p.params.y != y) {
-            p.params.y = y
+        if (applyPillLayout(p.params, height)) {
             runCatching { wm.updateViewLayout(p.view, p.params) }
+        }
+        if (lastPlacement == Prefs.PLACEMENT_KEYBOARD_MIC) {
+            syncBubble(lastBubbleFor, pillState.value, lastPlacement)
         }
     }
 
@@ -307,10 +393,50 @@ class DictationOverlay(
         remove(pill)
         pill = null
         pillField = null
+        pillBounds = null
         pillStage = null
     }
 
+    data class HorizontalSpan(val x: Int, val width: Int)
+
     companion object {
+        fun isValidFieldBounds(left: Int, top: Int, right: Int, bottom: Int, screenW: Int, screenH: Int): Boolean =
+            right > left && bottom > top && right > 0 && left < screenW && bottom > 0 && top < screenH
+
+        fun rectsOverlap(aLeft: Int, aTop: Int, aRight: Int, aBottom: Int, bLeft: Int, bTop: Int, bRight: Int, bBottom: Int): Boolean =
+            aLeft < bRight && aRight > bLeft && aTop < bBottom && aBottom > bTop
+
+        /**
+         * Horizontal placement and width of the pill window. Phones keep full width (`x = 0`);
+         * wider displays (tablets, unfolded foldables) cap the pill to [maxWidth] and align it
+         * over the focused field so touches outside pass through and split-screen panes stay clear.
+         */
+        fun pillHorizontal(
+            screenWidth: Int,
+            fieldLeft: Int?,
+            fieldRight: Int?,
+            maxWidth: Int,
+            minTabletWidth: Int,
+            fieldPad: Int,
+        ): HorizontalSpan {
+            if (screenWidth <= 0) return HorizontalSpan(0, WindowManager.LayoutParams.MATCH_PARENT)
+            if (screenWidth <= maxWidth) return HorizontalSpan(0, screenWidth)
+            val validField = fieldLeft != null && fieldRight != null && fieldRight > fieldLeft
+            val fieldW = if (validField) fieldRight - fieldLeft else null
+            val width = if (fieldW != null && fieldW < maxWidth) {
+                (fieldW + fieldPad).coerceIn(minTabletWidth.coerceAtMost(maxWidth), maxWidth)
+            } else {
+                maxWidth
+            }.coerceAtMost(screenWidth)
+            val x = if (validField) {
+                val center = (fieldLeft + fieldRight) / 2
+                (center - width / 2).coerceIn(0, screenWidth - width)
+            } else {
+                (screenWidth - width) / 2
+            }
+            return HorizontalSpan(x, width)
+        }
+
         /**
          * The pill's top edge (screen pixels) so it never covers the field being filled:
          * just above the keyboard, which is below the field unless the field sits on the
@@ -451,8 +577,34 @@ private fun Pill(stateFlow: StateFlow<DictationState>, dictation: DictationContr
         if (state is DictationState.Done) { delay(4_000); dictation.dismiss() }
         if (state is DictationState.Failed) { delay(7_000); dictation.dismiss() }
     }
+    val swipeThresholdPx = with(LocalDensity.current) { 48.dp.toPx() }
+    val swipeVelocityPx = with(LocalDensity.current) { 300.dp.toPx() }
+    var dragTotal by remember(state::class) { mutableFloatStateOf(0f) }
+    val swipeable = state is DictationState.Done || state is DictationState.Failed
     Surface(
-        Modifier.padding(horizontal = 12.dp).fillMaxWidth(),
+        Modifier
+            .padding(horizontal = 12.dp)
+            .fillMaxWidth()
+            .then(
+                if (swipeable) {
+                    Modifier
+                        .graphicsLayer {
+                            translationX = dragTotal
+                            alpha = (1f - abs(dragTotal) / (swipeThresholdPx * 2.5f)).coerceIn(0.35f, 1f)
+                        }
+                        .draggable(
+                            orientation = Orientation.Horizontal,
+                            state = rememberDraggableState { delta -> dragTotal += delta },
+                            onDragStarted = { dragTotal = 0f },
+                            onDragStopped = { velocity ->
+                                if (abs(dragTotal) >= swipeThresholdPx || abs(velocity) >= swipeVelocityPx) {
+                                    dictation.dismiss()
+                                }
+                                dragTotal = 0f
+                            },
+                        )
+                } else Modifier,
+            ),
         shape = RoundedCornerShape(26.dp),
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         tonalElevation = 6.dp,
@@ -485,12 +637,18 @@ private fun Pill(stateFlow: StateFlow<DictationState>, dictation: DictationContr
                                    Modifier.weight(1f), maxHeight = linesHeight(MaterialTheme.typography.bodyMedium, 2),
                                    style = MaterialTheme.typography.bodyMedium)
                 }
-                is DictationState.Done -> Row(Modifier.padding(horizontal = 14.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                is DictationState.Done -> Row(
+                    Modifier
+                        .clickable { dictation.dismiss() }
+                        .padding(start = 14.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     Icon(Icons.Rounded.Check, null, tint = MaterialTheme.colorScheme.primary)
                     Spacer(Modifier.width(10.dp))
                     Text(s.text, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
-                    if (s.undo != null) IconButton(onClick = { s.undo.invoke(); dictation.dismiss() }) { Icon(Icons.AutoMirrored.Rounded.Undo, "Undo") }
-                    if (s.canEdit) IconButton(onClick = { dictation.startEdit() }) { Icon(Icons.Rounded.Edit, "Edit by voice") }
+                    if (s.undo != null) IconButton(onClick = { s.undo.invoke(); dictation.dismiss() }, modifier = Modifier.size(40.dp)) { Icon(Icons.AutoMirrored.Rounded.Undo, "Undo") }
+                    if (s.canEdit) IconButton(onClick = { dictation.startEdit() }, modifier = Modifier.size(40.dp)) { Icon(Icons.Rounded.Edit, "Edit by voice") }
+                    IconButton(onClick = { dictation.dismiss() }, modifier = Modifier.size(40.dp)) { Icon(Icons.Rounded.Close, "Dismiss") }
                 }
                 is DictationState.Failed -> Row(Modifier.padding(horizontal = 14.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Rounded.ErrorOutline, null, tint = MaterialTheme.colorScheme.error)
