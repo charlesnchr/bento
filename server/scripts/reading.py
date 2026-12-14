@@ -429,32 +429,42 @@ def cmd_import_folio(args, server: str, token: str):
     if not os.path.isfile(db_path):
         die(f"Folio database not found: {db_path}")
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-    conn.row_factory = sqlite3.Row
-    rows = conn.execute(
-        """
-        SELECT id, url, source, title, author, publishedAt, excerpt, contentText,
-               tags, minutes, saved, read, archived, progress
-        FROM articles
-        WHERE archived = 0 AND status = 'ready' AND length(trim(coalesce(contentText, ''))) > 80
-        ORDER BY saved DESC, publishedAt DESC
-        LIMIT ?
-        """,
-        (args.limit,),
-    ).fetchall()
-    imported = 0
-    for r in rows:
-        try:
-            tags = json.loads(r["tags"] or "[]")
-            if not isinstance(tags, list):
-                tags = []
-        except ValueError:
-            tags = []
-        pub_ms = None
-        if r["publishedAt"]:
-            try:
-                from datetime import datetime
+    raw_rows = conn.execute("SELECT id, url, data FROM articles").fetchall()
+    conn.close()
 
-                pub_ms = int(datetime.fromisoformat(r["publishedAt"].replace("Z", "+00:00")).timestamp() * 1000)
+    parsed = []
+    for row_id, row_url, raw_json in raw_rows:
+        try:
+            a = json.loads(raw_json)
+        except ValueError:
+            continue
+        if a.get("archived") or a.get("status") != "ready":
+            continue
+        content = (a.get("contentText") or "").strip()
+        if len(content) <= 80:
+            continue
+        a.setdefault("id", row_id)
+        a.setdefault("url", row_url)
+        parsed.append(a)
+
+    parsed.sort(
+        key=lambda a: (
+            bool(a.get("saved")),
+            float(a.get("score") or 0.0),
+            str(a.get("publishedAt") or ""),
+        ),
+        reverse=True,
+    )
+
+    from datetime import datetime
+
+    imported = 0
+    for r in parsed[: args.limit]:
+        tags = r.get("tags") if isinstance(r.get("tags"), list) else []
+        pub_ms = None
+        if r.get("publishedAt"):
+            try:
+                pub_ms = int(datetime.fromisoformat(str(r["publishedAt"]).replace("Z", "+00:00")).timestamp() * 1000)
             except ValueError:
                 pub_ms = None
         item_id = "folio-" + re.sub(r"[^A-Za-z0-9._:-]", "_", str(r["id"]))[:90]
@@ -463,23 +473,22 @@ def cmd_import_folio(args, server: str, token: str):
             token,
             args.device,
             item_id=item_id,
-            title=r["title"] or "Untitled",
-            author=r["author"],
-            source=r["source"] or "",
+            title=r.get("title") or "Untitled",
+            author=r.get("author"),
+            source=r.get("source") or "",
             kind="article",
-            url=r["url"],
-            excerpt=r["excerpt"] or make_excerpt(r["contentText"] or ""),
+            url=r.get("url"),
+            excerpt=r.get("excerpt") or make_excerpt(r.get("contentText") or ""),
             tags=[str(t) for t in tags[:6]],
-            content=r["contentText"] or "",
-            saved=bool(r["saved"]),
-            read=bool(r["read"]),
-            archived=bool(r["archived"]),
-            progress=float(r["progress"] or 0.0),
+            content=r.get("contentText") or "",
+            saved=bool(r.get("saved")),
+            read=bool(r.get("read")),
+            archived=bool(r.get("archived")),
+            progress=float(r.get("progress") or 0.0),
             published_at=pub_ms,
         )
         imported += 1
-    conn.close()
-    print(json.dumps({"imported": imported}, indent=2))
+    print(json.dumps({"imported": imported, "available": len(parsed)}, indent=2))
 
 
 def main():
