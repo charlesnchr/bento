@@ -310,6 +310,7 @@ private fun TriggersSection(context: Context, tick: Int) {
     val bubble by prefs.bubbleEnabled.flow.collectAsStateWithLifecycle()
     val rawPlacement by prefs.bubblePlacement.flow.collectAsStateWithLifecycle()
     val placement = if (!bubble) com.charles.bento.settings.Prefs.PLACEMENT_OFF else rawPlacement
+    val appMicDocking by prefs.appMicDocking.flow.collectAsStateWithLifecycle()
     val size by prefs.bubbleSize.flow.collectAsStateWithLifecycle()
     val autoStart by prefs.keyboardAutoStart.flow.collectAsStateWithLifecycle()
     val autoReturn by prefs.keyboardAutoReturn.flow.collectAsStateWithLifecycle()
@@ -343,7 +344,7 @@ private fun TriggersSection(context: Context, tick: Int) {
             "On-screen mic",
             when {
                 !a11y -> "Turn on Bento dictation in Accessibility below"
-                placement == com.charles.bento.settings.Prefs.PLACEMENT_KEYBOARD_MIC -> "Docks Bento's mic right over Gboard's mic button (no floating icon). Tap to talk, hold for push-to-talk"
+                placement == com.charles.bento.settings.Prefs.PLACEMENT_KEYBOARD_MIC -> "Docks Bento's mic over Gboard's mic (and in-app composer mics when enabled). Tap to talk, hold for push-to-talk"
                 placement == com.charles.bento.settings.Prefs.PLACEMENT_FLOATING -> "Draggable bubble beside the keyboard. Drag to the bottom edge to hide it in that app"
                 else -> "Hidden. Use the Bento keyboard or a held key"
             },
@@ -366,6 +367,14 @@ private fun TriggersSection(context: Context, tick: Int) {
                     shape = SegmentedButtonDefaults.itemShape(i, placements.size),
                 ) { Text(label) }
             }
+        }
+        if (placement == com.charles.bento.settings.Prefs.PLACEMENT_KEYBOARD_MIC && a11y) {
+            SwitchRow(
+                "Dock on app mic buttons",
+                appMicDocking,
+                "Also replace the mic inside chat composers (ChatGPT, Claude, T3 Code) when the keyboard is closed",
+                enabled = a11y,
+            ) { prefs.appMicDocking.value = it }
         }
         if (placement == com.charles.bento.settings.Prefs.PLACEMENT_FLOATING && a11y) {
             SliderRow("Bubble size", size.toFloat(), 40f..72f, "$size dp") { prefs.bubbleSize.value = it.toInt() }

@@ -45,19 +45,38 @@ class TextInserter(private val context: Context, private val node: Accessibility
 
         val canSet = node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_SET_TEXT }
         if (canSet) {
-            val args = Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, updated) }
-            val ok = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-            if (ok) {
-                // Compose and some views apply it on the next frame: look again before deciding
-                kotlinx.coroutines.delay(150)
-                setSelection(caret, caret)
-                if (verify(text, updated)) return true
+            if (trySetText(text, updated, caret)) return true
+            log("set text didn't stick on first try (${node.className}, focused=${node.isFocused})")
+        }
+        // Unfocused in-app composers (React Native, some Compose/WebViews) may ignore ACTION_SET_TEXT
+        // or ACTION_PASTE until the field receives input focus; focus once and retry.
+        if (!node.isFocused && focusField()) {
+            kotlinx.coroutines.delay(90)
+            node.refresh()
+            if (node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_SET_TEXT } &&
+                trySetText(text, updated, caret)
+            ) {
+                return true
             }
-            log("set text ${if (ok) "didn't stick" else "refused"} (${node.className})")
         }
         val pasted = paste(insertion)
         log("paste ${if (pasted) "worked" else "failed"}; set text ${if (canSet) "offered" else "not offered"}")
         return pasted
+    }
+
+    private suspend fun trySetText(beforeText: String, updated: String, caret: Int): Boolean {
+        val args = Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, updated) }
+        val ok = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        if (!ok) return false
+        // Compose and some views apply it on the next frame: look again before deciding
+        kotlinx.coroutines.delay(150)
+        setSelection(caret, caret)
+        return verify(beforeText, updated)
+    }
+
+    private fun focusField(): Boolean {
+        if (node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)) return true
+        return node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
     }
 
     /** Asks for a cursor at the end of [shown] (see [plan]), and puts the cursor back if it moved. */

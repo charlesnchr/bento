@@ -59,6 +59,8 @@ class Prefs(context: Context) {
     val bubbleEnabled = bool("voice.bubble", true)
     /** Where the accessibility mic sits: "keyboard_mic" (docked over Gboard's mic), "floating" (draggable bubble), or "off". */
     val bubblePlacement = string("voice.bubblePlacement", PLACEMENT_KEYBOARD_MIC)
+    /** Also dock Bento's mic over in-app composer mic buttons (ChatGPT, Claude, T3 Code, etc.) when no keyboard is open. */
+    val appMicDocking = bool("voice.appMicDocking", true)
     val bubbleSize = int("voice.bubbleSize", 52) // dp
     val bubbleX = float("voice.bubbleX", -1f) // fraction of screen width; -1 = default corner
     val bubbleY = float("voice.bubbleY", -1f)
