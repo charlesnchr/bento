@@ -139,4 +139,21 @@ class ReadingDocsTest {
         val folioIdx = ReadingPagination.pageIndexFor(pages16, charOffset = 0, position = 0, progress = 0.5)
         assertTrue(folioIdx in 1 until pages16.size)
     }
+
+    @Test fun scalesBudgetForHighDpiVirtualCanvasAndReservesFirstPageHeader() {
+        val paras = (1..12).map { i ->
+            ReadingBlock.Paragraph(
+                "Paragraph $i continues the journal with careful observations of the tides, marble statues, " +
+                    "and sunlit corridors stretching across the northern halls of the House."
+            )
+        }
+        val b21 = ReadingPagination.budgetFor(widthDp = 538f, heightDp = 991f, fontSp = 21, horizMarginDp = 51f, chromeHeightDp = 182f)
+        val b30 = ReadingPagination.budgetFor(widthDp = 538f, heightDp = 991f, fontSp = 30, horizMarginDp = 51f, chromeHeightDp = 182f)
+        assertTrue(b30.charsPerLine < b21.charsPerLine, "Larger scaled font should reduce chars/line")
+        assertTrue(b30.maxLines < b21.maxLines, "Larger scaled font should reduce lines/page")
+
+        val plain = ReadingPagination.paginate(paras, b21.charsPerLine, b21.maxLines, firstPageHeaderLines = 0f)
+        val withHeader = ReadingPagination.paginate(paras, b21.charsPerLine, b21.maxLines, firstPageHeaderLines = 3.8f)
+        assertTrue(withHeader.first().endOffset < plain.first().endOffset, "First page header should reserve room on page 0")
+    }
 }

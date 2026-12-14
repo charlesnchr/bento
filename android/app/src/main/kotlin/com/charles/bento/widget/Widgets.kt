@@ -42,11 +42,15 @@ import androidx.glance.layout.height
 import androidx.glance.layout.padding
 import androidx.glance.layout.size
 import androidx.glance.layout.width
+import androidx.glance.color.ColorProvider as DayNightColorProvider
+import androidx.glance.text.FontFamily
+import androidx.glance.text.FontStyle
 import androidx.glance.text.FontWeight
 import androidx.glance.text.Text
 import androidx.glance.text.TextDecoration
 import androidx.glance.text.TextStyle
 import androidx.glance.unit.ColorProvider
+import kotlin.math.roundToInt
 import com.charles.bento.MainActivity
 import com.charles.bento.R
 import com.charles.bento.ShortcutActivity
@@ -303,6 +307,70 @@ class ToggleTaskAction : ActionCallback {
 
 // MARK: Reading library (inline e-reader & shelf widget with synced progress)
 
+private object ReadingPalette {
+    val paper = DayNightColorProvider(day = Color(0xFFFAF7F2), night = Color(0xFF181614))
+    val card = DayNightColorProvider(day = Color(0xFFF1EBE1), night = Color(0xFF231F1C))
+    val hero = DayNightColorProvider(day = Color(0xFFEAE0D2), night = Color(0xFF2C2621))
+    val pill = DayNightColorProvider(day = Color(0xFFECE5DA), night = Color(0xFF2A2521))
+    val ink = DayNightColorProvider(day = Color(0xFF1F1B17), night = Color(0xFFEDE7DD))
+    val muted = DayNightColorProvider(day = Color(0xFF6F6559), night = Color(0xFF9E9386))
+    val accent = DayNightColorProvider(day = Color(0xFFB4532A), night = Color(0xFFDF885E))
+    val onAccent = DayNightColorProvider(day = Color(0xFFFFFBF7), night = Color(0xFF181614))
+    val hairline = DayNightColorProvider(day = Color(0xFFE2D9CB), night = Color(0xFF332D27))
+}
+
+internal data class WidgetReaderMetrics(
+    val scale: Float,
+    val effectiveFontSp: Int,
+    val horizMarginDp: Float,
+    val chromeHeightDp: Float,
+    val firstPageHeaderLines: Float,
+)
+
+/**
+ * Launchers such as ColorOS on dense grids (e.g. 5x9) inflate widgets onto a virtual canvas
+ * larger than the physical screen and scale the view down (~0.60x). Detecting that ratio from
+ * `LocalSize` vs physical display dp keeps text and tap targets properly sized everywhere.
+ */
+internal fun widgetDisplayScale(
+    widthDp: Float,
+    heightDp: Float,
+    screenWidthDp: Float,
+    screenHeightDp: Float,
+): Float {
+    if (screenWidthDp <= 0f || screenHeightDp <= 0f) return 1f
+    val overW = widthDp / (screenWidthDp * 0.92f)
+    val overH = heightDp / (screenHeightDp * 0.78f)
+    val raw = maxOf(overW, overH)
+    return if (raw > 1.08f) raw.coerceIn(1f, 1.85f) else 1f
+}
+
+private fun widgetDisplayScale(context: Context, widthDp: Float, heightDp: Float): Float {
+    val dm = context.resources.displayMetrics
+    return widgetDisplayScale(widthDp, heightDp, dm.widthPixels / dm.density, dm.heightPixels / dm.density)
+}
+
+private fun widgetReaderMetrics(
+    context: Context,
+    widthDp: Float,
+    heightDp: Float,
+    logicalFontSp: Int,
+): WidgetReaderMetrics {
+    val scale = widgetDisplayScale(context, widthDp, heightDp)
+    val effFont = (logicalFontSp.coerceIn(11, 22) * scale).roundToInt().coerceIn(11, 36)
+    val horizPad = 18f * scale
+    // Outer vertical padding (26) + top bar (34+8) + progress (3) + body pad (16) + footer (34+6) = 127dp logical.
+    val chrome = 128f * scale
+    val showTitleHeader = heightDp / scale >= 340f
+    return WidgetReaderMetrics(
+        scale = scale,
+        effectiveFontSp = effFont,
+        horizMarginDp = horizPad * 2f,
+        chromeHeightDp = chrome,
+        firstPageHeaderLines = if (showTitleHeader) 3.8f else 0f,
+    )
+}
+
 class ReadingWidget : GlanceAppWidget() {
     override val sizeMode = SizeMode.Exact
 
@@ -321,13 +389,14 @@ class ReadingWidget : GlanceAppWidget() {
             val docs by graph.reading.docs.collectAsState()
             val configs by graph.widgetConfigs.changes.collectAsState()
             val fontSp by graph.prefs.widgetReaderFontSize.flow.collectAsState()
+            val serif by graph.prefs.readerSerif.flow.collectAsState()
             val openId = remember(configs) { graph.widgetConfigs.openReading(appWidgetId) }
             val openItem = remember(docs, openId) { openId?.let { graph.reading.item(it) } }
             val view = remember(configs) { graph.widgetConfigs.readingView(appWidgetId) }
             val list = remember(docs, configs) { graph.widgetData.reading(view, 40) }
             GlanceTheme {
                 if (openItem != null) {
-                    ReadingInlineReader(context, openItem, fontSp)
+                    ReadingInlineReader(context, openItem, fontSp, serif)
                 } else {
                     ReadingShelfContent(context, appWidgetId, list)
                 }
@@ -351,13 +420,29 @@ private fun ReadingInlineReader(
     context: Context,
     item: com.charles.bento.core.reading.ReadingItem,
     fontSp: Int,
+    serif: Boolean,
 ) {
     val size = LocalSize.current
     val widthDp = size.width.value.coerceAtLeast(180f)
     val heightDp = size.height.value.coerceAtLeast(180f)
+    val metrics = remember(widthDp, heightDp, fontSp) { widgetReaderMetrics(context, widthDp, heightDp, fontSp) }
+    val s = metrics.scale
+    val bodyFont = if (serif) FontFamily.Serif else FontFamily.SansSerif
     val content = context.graph.reading.cachedContent(item)
-    val pages = remember(item.effectiveContentId, content, widthDp, heightDp, fontSp) {
-        content?.let { context.graph.reading.pagesFor(item, it, widthDp, heightDp, fontSp) }
+    val pages = remember(item.effectiveContentId, content, widthDp, heightDp, fontSp, serif) {
+        content?.let {
+            context.graph.reading.pagesFor(
+                item = item,
+                content = it,
+                widthDp = widthDp,
+                heightDp = heightDp,
+                fontSp = metrics.effectiveFontSp,
+                horizMarginDp = metrics.horizMarginDp,
+                chromeHeightDp = metrics.chromeHeightDp,
+                serif = serif,
+                firstPageHeaderLines = metrics.firstPageHeaderLines,
+            )
+        }
     }
     val pageIndex = remember(pages, item.charOffset, item.position, item.progress) {
         if (pages == null) 0
@@ -375,83 +460,111 @@ private fun ReadingInlineReader(
     Column(
         GlanceModifier
             .fillMaxSize()
-            .cornerRadius(22.dp)
-            .background(GlanceTheme.colors.widgetBackground)
-            .padding(horizontal = 12.dp, vertical = 9.dp),
+            .cornerRadius((24f * s).dp)
+            .background(ReadingPalette.paper)
+            .padding(horizontal = (18f * s).dp, vertical = (13f * s).dp),
     ) {
-        // Compact e-reader top bar
-        Row(GlanceModifier.fillMaxWidth().padding(bottom = 5.dp), verticalAlignment = Alignment.CenterVertically) {
+        // Quiet editorial top bar
+        Row(GlanceModifier.fillMaxWidth().padding(bottom = (8f * s).dp), verticalAlignment = Alignment.CenterVertically) {
             Box(
                 GlanceModifier
-                    .size(28.dp)
-                    .cornerRadius(14.dp)
-                    .background(GlanceTheme.colors.secondaryContainer)
+                    .size((34f * s).dp)
+                    .cornerRadius((17f * s).dp)
+                    .background(ReadingPalette.pill)
                     .clickable(actionRunCallback<CloseReadingInWidgetAction>()),
                 contentAlignment = Alignment.Center,
             ) {
                 Image(
                     ImageProvider(R.drawable.ic_w_back),
                     "Back to shelf",
-                    GlanceModifier.size(16.dp),
-                    colorFilter = ColorFilter.tint(GlanceTheme.colors.onSecondaryContainer),
+                    GlanceModifier.size((18f * s).dp),
+                    colorFilter = ColorFilter.tint(ReadingPalette.ink),
                 )
             }
-            Spacer(GlanceModifier.width(7.dp))
+            Spacer(GlanceModifier.width((9f * s).dp))
+            val showHeaderBlock = page?.index == 0 && metrics.firstPageHeaderLines > 0f
+            val topLabel = if (showHeaderBlock) {
+                listOfNotNull(item.kindLabel.uppercase(), item.source.takeIf { it.isNotBlank() }).joinToString("  ·  ")
+            } else {
+                item.title
+            }
             Text(
-                item.title,
+                topLabel,
                 maxLines = 1,
                 modifier = GlanceModifier.defaultWeight(),
                 style = TextStyle(
-                    color = GlanceTheme.colors.onSurfaceVariant,
+                    color = if (showHeaderBlock) ReadingPalette.accent else ReadingPalette.muted,
                     fontWeight = FontWeight.Medium,
-                    fontSize = 12.sp,
+                    fontSize = (if (showHeaderBlock) 11f * s else 12.5f * s).sp,
+                    fontFamily = FontFamily.SansSerif,
                 ),
             )
-            Spacer(GlanceModifier.width(4.dp))
+            Spacer(GlanceModifier.width((6f * s).dp))
             Box(
                 GlanceModifier
-                    .height(24.dp)
-                    .cornerRadius(12.dp)
-                    .background(GlanceTheme.colors.secondaryContainer)
-                    .padding(horizontal = 7.dp)
+                    .height((30f * s).dp)
+                    .cornerRadius((15f * s).dp)
+                    .background(ReadingPalette.pill)
+                    .padding(horizontal = (9f * s).dp)
                     .clickable(actionRunCallback<StepWidgetFontAction>(actionParametersOf(fontDeltaKey to -1))),
                 contentAlignment = Alignment.Center,
             ) {
-                Text("A-", style = TextStyle(color = GlanceTheme.colors.onSecondaryContainer, fontSize = 10.sp, fontWeight = FontWeight.Medium))
+                Text(
+                    "A-",
+                    style = TextStyle(
+                        color = ReadingPalette.ink,
+                        fontSize = (11.5f * s).sp,
+                        fontWeight = FontWeight.Medium,
+                        fontFamily = FontFamily.SansSerif,
+                    ),
+                )
             }
-            Spacer(GlanceModifier.width(3.dp))
+            Spacer(GlanceModifier.width((4f * s).dp))
             Box(
                 GlanceModifier
-                    .height(24.dp)
-                    .cornerRadius(12.dp)
-                    .background(GlanceTheme.colors.secondaryContainer)
-                    .padding(horizontal = 7.dp)
+                    .height((30f * s).dp)
+                    .cornerRadius((15f * s).dp)
+                    .background(ReadingPalette.pill)
+                    .padding(horizontal = (9f * s).dp)
                     .clickable(actionRunCallback<StepWidgetFontAction>(actionParametersOf(fontDeltaKey to 1))),
                 contentAlignment = Alignment.Center,
             ) {
-                Text("A+", style = TextStyle(color = GlanceTheme.colors.onSecondaryContainer, fontSize = 11.sp, fontWeight = FontWeight.Medium))
+                Text(
+                    "A+",
+                    style = TextStyle(
+                        color = ReadingPalette.ink,
+                        fontSize = (12.5f * s).sp,
+                        fontWeight = FontWeight.Medium,
+                        fontFamily = FontFamily.SansSerif,
+                    ),
+                )
             }
-            Spacer(GlanceModifier.width(3.dp))
+            Spacer(GlanceModifier.width((4f * s).dp))
             Box(
                 GlanceModifier
-                    .size(24.dp)
-                    .cornerRadius(12.dp)
+                    .size((30f * s).dp)
+                    .cornerRadius((15f * s).dp)
                     .clickable(actionStartActivity(open(context, MainActivity.ACTION_OPEN_READING, item.id))),
                 contentAlignment = Alignment.Center,
             ) {
                 Image(
                     ImageProvider(R.drawable.ic_w_open),
                     "Open in Bento",
-                    GlanceModifier.size(14.dp),
-                    colorFilter = ColorFilter.tint(GlanceTheme.colors.onSurfaceVariant),
+                    GlanceModifier.size((16f * s).dp),
+                    colorFilter = ColorFilter.tint(ReadingPalette.muted),
                 )
             }
         }
 
-        // Subtle 2dp reading progress line
-        WidgetProgressBar(page?.displayPercent ?: item.progressPercent, heightDp = 2)
+        // Smooth 20-segment hairline progress track
+        WidgetProgressBar(
+            percent = page?.displayPercent ?: item.progressPercent,
+            heightDp = (2.2f * s).coerceAtLeast(2f),
+            fillColor = ReadingPalette.accent,
+            trackColor = ReadingPalette.hairline,
+        )
 
-        // Reading body (tapping turns to the next page, Kindle-style)
+        // Reading body (tapping anywhere turns to the next page, Kindle-style)
         if (page == null) {
             Box(
                 GlanceModifier
@@ -462,81 +575,90 @@ private fun ReadingInlineReader(
             ) {
                 Text(
                     "Tap to download text from Bento",
-                    style = TextStyle(color = GlanceTheme.colors.onSurfaceVariant, fontSize = 12.sp),
+                    style = TextStyle(color = ReadingPalette.muted, fontSize = (14f * s).sp, fontFamily = bodyFont),
                 )
             }
         } else {
             val isLast = page.index >= page.total - 1
+            val showTitleHeader = page.index == 0 && metrics.firstPageHeaderLines > 0f
             Column(
                 GlanceModifier
                     .fillMaxWidth()
                     .defaultWeight()
-                    .padding(top = 7.dp, bottom = 4.dp)
+                    .padding(top = (10f * s).dp, bottom = (6f * s).dp)
                     .then(if (!isLast) GlanceModifier.clickable(turnNext) else GlanceModifier),
             ) {
-                for (block in page.blocks) {
-                    when (block) {
-                        is com.charles.bento.core.reading.ReadingBlock.Heading -> Text(
-                            block.text,
-                            modifier = GlanceModifier.fillMaxWidth().padding(top = 2.dp, bottom = 4.dp),
+                if (showTitleHeader) {
+                    Column(GlanceModifier.fillMaxWidth().padding(bottom = (10f * s).dp)) {
+                        Text(
+                            item.title,
+                            maxLines = 2,
                             style = TextStyle(
-                                color = GlanceTheme.colors.onSurface,
+                                color = ReadingPalette.ink,
                                 fontWeight = FontWeight.Bold,
-                                fontSize = (fontSp + 1).sp,
+                                fontSize = (metrics.effectiveFontSp + (4f * s).roundToInt()).sp,
+                                fontFamily = bodyFont,
                             ),
                         )
-                        is com.charles.bento.core.reading.ReadingBlock.Quote -> Text(
-                            block.text,
-                            modifier = GlanceModifier.fillMaxWidth().padding(start = 10.dp, bottom = 5.dp),
-                            style = TextStyle(
-                                color = GlanceTheme.colors.onSurfaceVariant,
-                                fontSize = fontSp.sp,
-                            ),
-                        )
-                        is com.charles.bento.core.reading.ReadingBlock.Bullet -> Text(
-                            "• ${block.text}",
-                            modifier = GlanceModifier.fillMaxWidth().padding(bottom = 4.dp),
-                            style = TextStyle(
-                                color = GlanceTheme.colors.onSurface,
-                                fontSize = fontSp.sp,
-                            ),
-                        )
-                        is com.charles.bento.core.reading.ReadingBlock.Paragraph -> Text(
-                            block.text,
-                            modifier = GlanceModifier.fillMaxWidth().padding(bottom = 6.dp),
-                            style = TextStyle(
-                                color = GlanceTheme.colors.onSurface,
-                                fontSize = fontSp.sp,
-                            ),
-                        )
+                        val byline = listOfNotNull(
+                            item.author,
+                            item.source.takeIf { it.isNotBlank() && it != item.author },
+                            "${item.minutes} min read",
+                        ).joinToString("  ·  ")
+                        if (byline.isNotBlank()) {
+                            Spacer(GlanceModifier.height((3f * s).dp))
+                            Text(
+                                byline,
+                                maxLines = 1,
+                                style = TextStyle(
+                                    color = ReadingPalette.muted,
+                                    fontSize = (11.5f * s).sp,
+                                    fontFamily = FontFamily.SansSerif,
+                                ),
+                            )
+                        }
+                        Spacer(GlanceModifier.height((8f * s).dp))
+                        Box(GlanceModifier.fillMaxWidth().height((1f * s).coerceAtLeast(1f).dp).background(ReadingPalette.hairline)) {}
+                    }
+                }
+
+                // Glance Columns cap direct children at 10; chunking protects pages with many short paragraphs.
+                val groups = if (page.blocks.size > 8) page.blocks.chunked(8) else listOf(page.blocks)
+                for (group in groups) {
+                    Column(GlanceModifier.fillMaxWidth()) {
+                        for (block in group) {
+                            ReadingBlockView(block, metrics.effectiveFontSp, s, bodyFont)
+                        }
                     }
                 }
             }
 
-            // Compact bottom pager
-            Row(GlanceModifier.fillMaxWidth().padding(top = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+            // Comfortable bottom pager
+            Row(GlanceModifier.fillMaxWidth().padding(top = (6f * s).dp), verticalAlignment = Alignment.CenterVertically) {
                 val hasPrev = page.index > 0
                 Row(
                     GlanceModifier
-                        .height(28.dp)
-                        .cornerRadius(14.dp)
-                        .background(GlanceTheme.colors.secondaryContainer)
-                        .padding(horizontal = 10.dp)
+                        .height((34f * s).dp)
+                        .cornerRadius((17f * s).dp)
+                        .background(ReadingPalette.pill)
+                        .padding(horizontal = (12f * s).dp)
                         .then(if (hasPrev) GlanceModifier.clickable(turnPrev) else GlanceModifier),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Image(
                         ImageProvider(R.drawable.ic_w_prev),
                         "Previous page",
-                        GlanceModifier.size(16.dp),
-                        colorFilter = ColorFilter.tint(if (hasPrev) GlanceTheme.colors.onSecondaryContainer else GlanceTheme.colors.onSurfaceVariant),
+                        GlanceModifier.size((18f * s).dp),
+                        colorFilter = ColorFilter.tint(if (hasPrev) ReadingPalette.ink else ReadingPalette.muted),
                     )
+                    Spacer(GlanceModifier.width((2f * s).dp))
                     Text(
                         "Prev",
                         style = TextStyle(
-                            color = if (hasPrev) GlanceTheme.colors.onSecondaryContainer else GlanceTheme.colors.onSurfaceVariant,
-                            fontSize = 11.sp,
+                            color = if (hasPrev) ReadingPalette.ink else ReadingPalette.muted,
+                            fontSize = (12.5f * s).sp,
                             fontWeight = FontWeight.Medium,
+                            fontFamily = FontFamily.SansSerif,
                         ),
                     )
                 }
@@ -548,33 +670,39 @@ private fun ReadingInlineReader(
                     Text(
                         "${page.index + 1} / ${page.total}  ·  ${page.displayPercent}%",
                         maxLines = 1,
-                        style = TextStyle(color = GlanceTheme.colors.onSurfaceVariant, fontSize = 11.sp),
+                        style = TextStyle(
+                            color = ReadingPalette.muted,
+                            fontSize = (12f * s).sp,
+                            fontFamily = FontFamily.SansSerif,
+                        ),
                     )
                 }
 
                 Row(
                     GlanceModifier
-                        .height(28.dp)
-                        .cornerRadius(14.dp)
-                        .background(if (isLast) GlanceTheme.colors.primary else GlanceTheme.colors.secondaryContainer)
-                        .padding(horizontal = 10.dp)
+                        .height((34f * s).dp)
+                        .cornerRadius((17f * s).dp)
+                        .background(if (isLast) ReadingPalette.accent else ReadingPalette.pill)
+                        .padding(horizontal = (12f * s).dp)
                         .clickable(if (isLast) actionRunCallback<FinishReadingInWidgetAction>(actionParametersOf(readingIdKey to item.id)) else turnNext),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
                         if (isLast) "Done" else "Next",
                         style = TextStyle(
-                            color = if (isLast) GlanceTheme.colors.onPrimary else GlanceTheme.colors.onSecondaryContainer,
-                            fontSize = 11.sp,
+                            color = if (isLast) ReadingPalette.onAccent else ReadingPalette.ink,
+                            fontSize = (12.5f * s).sp,
                             fontWeight = FontWeight.Medium,
+                            fontFamily = FontFamily.SansSerif,
                         ),
                     )
                     if (!isLast) {
+                        Spacer(GlanceModifier.width((2f * s).dp))
                         Image(
                             ImageProvider(R.drawable.ic_w_next),
                             "Next page",
-                            GlanceModifier.size(16.dp),
-                            colorFilter = ColorFilter.tint(GlanceTheme.colors.onSecondaryContainer),
+                            GlanceModifier.size((18f * s).dp),
+                            colorFilter = ColorFilter.tint(ReadingPalette.ink),
                         )
                     }
                 }
@@ -584,70 +712,143 @@ private fun ReadingInlineReader(
 }
 
 @Composable
+private fun ReadingBlockView(
+    block: com.charles.bento.core.reading.ReadingBlock,
+    effectiveFontSp: Int,
+    scale: Float,
+    bodyFont: FontFamily,
+) {
+    when (block) {
+        is com.charles.bento.core.reading.ReadingBlock.Heading -> Text(
+            block.text,
+            modifier = GlanceModifier.fillMaxWidth().padding(top = (4f * scale).dp, bottom = (6f * scale).dp),
+            style = TextStyle(
+                color = ReadingPalette.ink,
+                fontWeight = FontWeight.Bold,
+                fontSize = (effectiveFontSp + (2f * scale).roundToInt()).sp,
+                fontFamily = bodyFont,
+            ),
+        )
+        is com.charles.bento.core.reading.ReadingBlock.Quote -> Row(
+            GlanceModifier.fillMaxWidth().padding(bottom = (8f * scale).dp),
+        ) {
+            Box(
+                GlanceModifier
+                    .width((3f * scale).dp)
+                    .height((effectiveFontSp * 1.4f).dp)
+                    .cornerRadius((1.5f * scale).dp)
+                    .background(ReadingPalette.accent),
+            ) {}
+            Spacer(GlanceModifier.width((10f * scale).dp))
+            Text(
+                block.text,
+                modifier = GlanceModifier.defaultWeight(),
+                style = TextStyle(
+                    color = ReadingPalette.muted,
+                    fontSize = effectiveFontSp.sp,
+                    fontStyle = FontStyle.Italic,
+                    fontFamily = bodyFont,
+                ),
+            )
+        }
+        is com.charles.bento.core.reading.ReadingBlock.Bullet -> Text(
+            "•  ${block.text}",
+            modifier = GlanceModifier.fillMaxWidth().padding(start = (6f * scale).dp, bottom = (6f * scale).dp),
+            style = TextStyle(
+                color = ReadingPalette.ink,
+                fontSize = effectiveFontSp.sp,
+                fontFamily = bodyFont,
+            ),
+        )
+        is com.charles.bento.core.reading.ReadingBlock.Paragraph -> Text(
+            block.text,
+            modifier = GlanceModifier.fillMaxWidth().padding(bottom = (9f * scale).dp),
+            style = TextStyle(
+                color = ReadingPalette.ink,
+                fontSize = effectiveFontSp.sp,
+                fontFamily = bodyFont,
+            ),
+        )
+    }
+}
+
+@Composable
 private fun ReadingShelfContent(context: Context, appWidgetId: Int, list: ReadingList) {
     val size = LocalSize.current
-    val tall = size.height >= 260.dp
+    val s = widgetDisplayScale(context, size.width.value.coerceAtLeast(180f), size.height.value.coerceAtLeast(180f))
+    val tall = (size.height.value / s) >= 260f
     val switchView = WidgetConfigActivity.intent(context, appWidgetId, WidgetConfigActivity.KIND_READING)
 
     Column(
         GlanceModifier
             .fillMaxSize()
-            .cornerRadius(22.dp)
-            .background(GlanceTheme.colors.widgetBackground)
-            .padding(horizontal = 11.dp, vertical = 9.dp),
+            .cornerRadius((24f * s).dp)
+            .background(ReadingPalette.paper)
+            .padding(horizontal = (15f * s).dp, vertical = (13f * s).dp),
     ) {
-        // Economical shelf header
-        Row(GlanceModifier.fillMaxWidth().padding(bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+        // Editorial shelf header
+        Row(GlanceModifier.fillMaxWidth().padding(bottom = (10f * s).dp), verticalAlignment = Alignment.CenterVertically) {
             Row(GlanceModifier.defaultWeight().clickable(actionStartActivity(switchView)), verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     list.title,
                     maxLines = 1,
-                    style = TextStyle(color = GlanceTheme.colors.onSurface, fontWeight = FontWeight.Bold, fontSize = 15.sp),
+                    style = TextStyle(
+                        color = ReadingPalette.ink,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = (18f * s).sp,
+                        fontFamily = FontFamily.Serif,
+                    ),
                 )
+                Spacer(GlanceModifier.width((3f * s).dp))
                 Image(
                     ImageProvider(R.drawable.ic_w_expand),
                     "Switch shelf",
-                    GlanceModifier.size(17.dp),
-                    colorFilter = ColorFilter.tint(GlanceTheme.colors.onSurfaceVariant),
+                    GlanceModifier.size((19f * s).dp),
+                    colorFilter = ColorFilter.tint(ReadingPalette.muted),
                 )
                 if (list.items.isNotEmpty()) {
-                    Spacer(GlanceModifier.width(5.dp))
+                    Spacer(GlanceModifier.width((6f * s).dp))
                     Text(
                         "${list.items.size}",
                         maxLines = 1,
-                        style = TextStyle(color = GlanceTheme.colors.primary, fontSize = 12.sp, fontWeight = FontWeight.Medium),
+                        style = TextStyle(
+                            color = ReadingPalette.accent,
+                            fontSize = (13f * s).sp,
+                            fontWeight = FontWeight.Medium,
+                            fontFamily = FontFamily.SansSerif,
+                        ),
                     )
                 }
             }
             Box(
                 GlanceModifier
-                    .size(30.dp)
-                    .cornerRadius(15.dp)
-                    .background(GlanceTheme.colors.secondaryContainer)
+                    .size((34f * s).dp)
+                    .cornerRadius((17f * s).dp)
+                    .background(ReadingPalette.pill)
                     .clickable(actionRunCallback<SyncReadingWidgetAction>()),
                 contentAlignment = Alignment.Center,
             ) {
                 Image(
                     ImageProvider(R.drawable.ic_w_sync),
                     "Sync",
-                    GlanceModifier.size(16.dp),
-                    colorFilter = ColorFilter.tint(GlanceTheme.colors.onSecondaryContainer),
+                    GlanceModifier.size((18f * s).dp),
+                    colorFilter = ColorFilter.tint(ReadingPalette.ink),
                 )
             }
-            Spacer(GlanceModifier.width(5.dp))
+            Spacer(GlanceModifier.width((7f * s).dp))
             Box(
                 GlanceModifier
-                    .size(30.dp)
-                    .cornerRadius(15.dp)
-                    .background(GlanceTheme.colors.secondaryContainer)
+                    .size((34f * s).dp)
+                    .cornerRadius((17f * s).dp)
+                    .background(ReadingPalette.pill)
                     .clickable(actionStartActivity(open(context, MainActivity.ACTION_ADD_READING))),
                 contentAlignment = Alignment.Center,
             ) {
                 Image(
                     ImageProvider(R.drawable.ic_w_add),
                     "Add article",
-                    GlanceModifier.size(16.dp),
-                    colorFilter = ColorFilter.tint(GlanceTheme.colors.onSecondaryContainer),
+                    GlanceModifier.size((18f * s).dp),
+                    colorFilter = ColorFilter.tint(ReadingPalette.ink),
                 )
             }
         }
@@ -661,17 +862,23 @@ private fun ReadingShelfContent(context: Context, appWidgetId: Int, list: Readin
                     Image(
                         ImageProvider(R.drawable.ic_w_book),
                         "Reading library",
-                        GlanceModifier.size(26.dp),
-                        colorFilter = ColorFilter.tint(GlanceTheme.colors.onSurfaceVariant),
+                        GlanceModifier.size((30f * s).dp),
+                        colorFilter = ColorFilter.tint(ReadingPalette.muted),
                     )
-                    Spacer(GlanceModifier.height(6.dp))
+                    Spacer(GlanceModifier.height((8f * s).dp))
                     Text(
                         "Your reading shelf is clear",
-                        style = TextStyle(color = GlanceTheme.colors.onSurface, fontWeight = FontWeight.Medium, fontSize = 13.sp),
+                        style = TextStyle(
+                            color = ReadingPalette.ink,
+                            fontWeight = FontWeight.Medium,
+                            fontSize = (15f * s).sp,
+                            fontFamily = FontFamily.Serif,
+                        ),
                     )
+                    Spacer(GlanceModifier.height((3f * s).dp))
                     Text(
                         "Tap + to add an article or sync",
-                        style = TextStyle(color = GlanceTheme.colors.onSurfaceVariant, fontSize = 11.sp),
+                        style = TextStyle(color = ReadingPalette.muted, fontSize = (12.5f * s).sp, fontFamily = FontFamily.SansSerif),
                     )
                 }
             }
@@ -682,14 +889,14 @@ private fun ReadingShelfContent(context: Context, appWidgetId: Int, list: Readin
         val rest = if (hero != null) list.items.filterNot { it.id == hero.id } else list.items
 
         if (hero != null) {
-            ReadingHeroCard(hero)
-            if (rest.isNotEmpty()) Spacer(GlanceModifier.height(6.dp))
+            ReadingHeroCard(hero, s)
+            if (rest.isNotEmpty()) Spacer(GlanceModifier.height((9f * s).dp))
         }
 
         if (rest.isNotEmpty()) {
             LazyColumn(GlanceModifier.fillMaxSize()) {
                 items(rest, itemId = { it.id.hashCode().toLong() }) { item ->
-                    ReadingRowCard(item, showExcerpt = tall)
+                    ReadingRowCard(item, showExcerpt = tall, scale = s)
                 }
             }
         }
@@ -697,57 +904,77 @@ private fun ReadingShelfContent(context: Context, appWidgetId: Int, list: Readin
 }
 
 @Composable
-private fun ReadingHeroCard(item: ReadingCard) {
+private fun ReadingHeroCard(item: ReadingCard, scale: Float) {
     val openInline = actionRunCallback<OpenReadingInWidgetAction>(actionParametersOf(readingIdKey to item.id))
     Column(
         GlanceModifier
             .fillMaxWidth()
-            .cornerRadius(14.dp)
-            .background(GlanceTheme.colors.primaryContainer)
-            .padding(horizontal = 11.dp, vertical = 9.dp)
+            .cornerRadius((16f * scale).dp)
+            .background(ReadingPalette.hero)
+            .padding(horizontal = (14f * scale).dp, vertical = (12f * scale).dp)
             .clickable(openInline),
     ) {
         Row(GlanceModifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text(
                 "CONTINUE",
                 maxLines = 1,
-                style = TextStyle(color = GlanceTheme.colors.primary, fontWeight = FontWeight.Bold, fontSize = 10.sp),
+                style = TextStyle(
+                    color = ReadingPalette.accent,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = (10.5f * scale).sp,
+                    fontFamily = FontFamily.SansSerif,
+                ),
             )
-            Spacer(GlanceModifier.width(6.dp))
+            Spacer(GlanceModifier.width((7f * scale).dp))
             val meta = listOfNotNull(item.kindLabel, item.source.takeIf { it.isNotBlank() }).joinToString(" · ")
             Text(
                 meta,
                 maxLines = 1,
                 modifier = GlanceModifier.defaultWeight(),
-                style = TextStyle(color = GlanceTheme.colors.onPrimaryContainer, fontSize = 10.sp),
+                style = TextStyle(color = ReadingPalette.muted, fontSize = (11f * scale).sp, fontFamily = FontFamily.SansSerif),
             )
             Text(
                 "${item.remainingMinutes}m left · ${item.progressPercent}%",
                 maxLines = 1,
-                style = TextStyle(color = GlanceTheme.colors.primary, fontWeight = FontWeight.Medium, fontSize = 10.sp),
+                style = TextStyle(
+                    color = ReadingPalette.accent,
+                    fontWeight = FontWeight.Medium,
+                    fontSize = (11f * scale).sp,
+                    fontFamily = FontFamily.SansSerif,
+                ),
             )
         }
-        Spacer(GlanceModifier.height(3.dp))
+        Spacer(GlanceModifier.height((5f * scale).dp))
         Text(
             item.title,
             maxLines = 2,
-            style = TextStyle(color = GlanceTheme.colors.onPrimaryContainer, fontWeight = FontWeight.Bold, fontSize = 14.sp),
+            style = TextStyle(
+                color = ReadingPalette.ink,
+                fontWeight = FontWeight.Bold,
+                fontSize = (16.5f * scale).sp,
+                fontFamily = FontFamily.Serif,
+            ),
         )
-        Spacer(GlanceModifier.height(6.dp))
-        WidgetProgressBar(item.progressPercent, heightDp = 3)
+        Spacer(GlanceModifier.height((9f * scale).dp))
+        WidgetProgressBar(
+            percent = item.progressPercent,
+            heightDp = (3f * scale).coerceAtLeast(2.5f),
+            fillColor = ReadingPalette.accent,
+            trackColor = ReadingPalette.hairline,
+        )
     }
 }
 
 @Composable
-private fun ReadingRowCard(item: ReadingCard, showExcerpt: Boolean) {
+private fun ReadingRowCard(item: ReadingCard, showExcerpt: Boolean, scale: Float) {
     val openInline = actionRunCallback<OpenReadingInWidgetAction>(actionParametersOf(readingIdKey to item.id))
-    Column(GlanceModifier.fillMaxWidth().padding(bottom = 5.dp)) {
+    Column(GlanceModifier.fillMaxWidth().padding(bottom = (7f * scale).dp)) {
         Column(
             GlanceModifier
                 .fillMaxWidth()
-                .cornerRadius(12.dp)
-                .background(GlanceTheme.colors.secondaryContainer)
-                .padding(horizontal = 10.dp, vertical = 7.dp)
+                .cornerRadius((14f * scale).dp)
+                .background(ReadingPalette.card)
+                .padding(horizontal = (13f * scale).dp, vertical = (10f * scale).dp)
                 .clickable(openInline),
         ) {
             Row(GlanceModifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -760,58 +987,75 @@ private fun ReadingRowCard(item: ReadingCard, showExcerpt: Boolean) {
                     meta,
                     maxLines = 1,
                     modifier = GlanceModifier.defaultWeight(),
-                    style = TextStyle(color = GlanceTheme.colors.onSurfaceVariant, fontSize = 10.sp),
+                    style = TextStyle(color = ReadingPalette.muted, fontSize = (11f * scale).sp, fontFamily = FontFamily.SansSerif),
                 )
-                Spacer(GlanceModifier.width(6.dp))
+                Spacer(GlanceModifier.width((8f * scale).dp))
                 Image(
                     ImageProvider(if (item.saved) R.drawable.ic_w_bookmark_filled else R.drawable.ic_w_bookmark),
                     if (item.saved) "Saved" else "Save",
-                    GlanceModifier.size(16.dp).clickable(
+                    GlanceModifier.size((19f * scale).dp).clickable(
                         actionRunCallback<ToggleReadingSavedAction>(actionParametersOf(readingIdKey to item.id)),
                     ),
-                    colorFilter = ColorFilter.tint(if (item.saved) GlanceTheme.colors.primary else GlanceTheme.colors.onSurfaceVariant),
+                    colorFilter = ColorFilter.tint(if (item.saved) ReadingPalette.accent else ReadingPalette.muted),
                 )
             }
-            Spacer(GlanceModifier.height(2.dp))
+            Spacer(GlanceModifier.height((3f * scale).dp))
             Text(
                 item.title,
                 maxLines = 2,
                 style = TextStyle(
-                    color = if (item.read) GlanceTheme.colors.onSurfaceVariant else GlanceTheme.colors.onSecondaryContainer,
+                    color = if (item.read) ReadingPalette.muted else ReadingPalette.ink,
                     fontWeight = FontWeight.Medium,
-                    fontSize = 13.sp,
+                    fontSize = (14.5f * scale).sp,
+                    fontFamily = FontFamily.Serif,
                 ),
             )
             if (showExcerpt && item.excerpt.isNotBlank()) {
+                Spacer(GlanceModifier.height((2f * scale).dp))
                 Text(
                     item.excerpt,
-                    maxLines = 1,
-                    style = TextStyle(color = GlanceTheme.colors.onSurfaceVariant, fontSize = 11.sp),
+                    maxLines = 2,
+                    style = TextStyle(color = ReadingPalette.muted, fontSize = (12f * scale).sp, fontFamily = FontFamily.SansSerif),
                 )
             }
             if (item.progressPercent > 0 && !item.read) {
-                Spacer(GlanceModifier.height(5.dp))
-                WidgetProgressBar(item.progressPercent, heightDp = 2)
+                Spacer(GlanceModifier.height((7f * scale).dp))
+                WidgetProgressBar(
+                    percent = item.progressPercent,
+                    heightDp = (2.2f * scale).coerceAtLeast(2f),
+                    fillColor = ReadingPalette.accent,
+                    trackColor = ReadingPalette.hairline,
+                )
             }
         }
     }
 }
 
-/** Crisp progress bar built from Glance segments (no bitmap needed). */
+/** Smooth 20-segment hairline progress bar built within Glance's 10-child Row limit (4 x 5). */
 @Composable
-private fun WidgetProgressBar(percent: Int, heightDp: Int = 3) {
-    val filled = (percent.coerceIn(0, 100) / 10).coerceIn(if (percent > 0) 1 else 0, 10)
+private fun WidgetProgressBar(
+    percent: Int,
+    heightDp: Float = 3f,
+    fillColor: ColorProvider = GlanceTheme.colors.primary,
+    trackColor: ColorProvider = GlanceTheme.colors.surfaceVariant,
+) {
+    val filled = (percent.coerceIn(0, 100) / 5).coerceIn(if (percent > 0) 1 else 0, 20)
     val h = heightDp.dp
     Row(
-        GlanceModifier.fillMaxWidth().height(h).cornerRadius(2.dp).background(GlanceTheme.colors.surfaceVariant),
+        GlanceModifier.fillMaxWidth().height(h).cornerRadius((heightDp / 2f).dp).background(trackColor),
     ) {
-        for (i in 0 until 10) {
-            Box(
-                GlanceModifier
-                    .defaultWeight()
-                    .height(h)
-                    .background(if (i < filled) GlanceTheme.colors.primary else GlanceTheme.colors.surfaceVariant),
-            ) {}
+        for (group in 0 until 4) {
+            Row(GlanceModifier.defaultWeight().height(h)) {
+                for (slot in 0 until 5) {
+                    val idx = group * 5 + slot
+                    Box(
+                        GlanceModifier
+                            .defaultWeight()
+                            .height(h)
+                            .background(if (idx < filled) fillColor else trackColor),
+                    ) {}
+                }
+            }
         }
     }
 }
@@ -845,8 +1089,20 @@ class TurnReadingPageAction : ActionCallback {
         val g = context.graph
         val item = g.reading.item(id) ?: return
         val content = g.reading.cachedContent(item) ?: g.reading.loadContent(item).getOrNull() ?: return
-        val fontSp = g.prefs.widgetReaderFontSize.value
-        val pages = g.reading.pagesFor(item, content, widthDp, heightDp, fontSp)
+        val logicalFontSp = g.prefs.widgetReaderFontSize.value
+        val serif = g.prefs.readerSerif.value
+        val metrics = widgetReaderMetrics(context, widthDp, heightDp, logicalFontSp)
+        val pages = g.reading.pagesFor(
+            item = item,
+            content = content,
+            widthDp = widthDp,
+            heightDp = heightDp,
+            fontSp = metrics.effectiveFontSp,
+            horizMarginDp = metrics.horizMarginDp,
+            chromeHeightDp = metrics.chromeHeightDp,
+            serif = serif,
+            firstPageHeaderLines = metrics.firstPageHeaderLines,
+        )
         if (pages.isEmpty()) return
         val cur = com.charles.bento.core.reading.ReadingPagination.pageIndexFor(pages, item.charOffset, item.position, item.progress)
         val target = (cur + delta).coerceIn(0, pages.lastIndex)
@@ -871,7 +1127,7 @@ class StepWidgetFontAction : ActionCallback {
     override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
         val delta = parameters[fontDeltaKey] ?: return
         val prefs = context.graph.prefs
-        prefs.widgetReaderFontSize.value = (prefs.widgetReaderFontSize.value + delta).coerceIn(10, 18)
+        prefs.widgetReaderFontSize.value = (prefs.widgetReaderFontSize.value + delta).coerceIn(11, 22)
         ReadingWidget().update(context, glanceId)
     }
 }
