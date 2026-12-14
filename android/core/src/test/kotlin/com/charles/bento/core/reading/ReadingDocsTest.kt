@@ -109,4 +109,34 @@ class ReadingDocsTest {
         assertEquals(1, mins)
         assertFalse(ReadingFormat.makeExcerpt(md).startsWith("#"))
     }
+
+    @Test fun paginatesLongParagraphsAndPreservesPositionAcrossFontChanges() {
+        val longPara = (1..40).joinToString(" ") { "Sentence number $it describes a small detail of the House." }
+        val blocks = listOf(
+            ReadingBlock.Heading("Entry for the Seventh Day", 1),
+            ReadingBlock.Paragraph(longPara),
+            ReadingBlock.Paragraph("A brief closing note."),
+        )
+        val pages13 = ReadingPagination.paginate(blocks, widthDp = 320f, heightDp = 420f, fontSp = 13)
+        assertTrue(pages13.size >= 2, "Expected multiple pages, got ${pages13.size}")
+        // Every page has non-empty content and monotonic offsets
+        for (i in pages13.indices) {
+            assertTrue(pages13[i].blocks.isNotEmpty())
+            assertEquals(i, pages13[i].index)
+            assertEquals(pages13.size, pages13[i].total)
+            if (i > 0) assertTrue(pages13[i].startOffset > pages13[i - 1].startOffset)
+        }
+
+        // Changing font size keeps the reader on the matching character offset
+        val midOffset = pages13[1].startOffset + 10
+        val pages16 = ReadingPagination.paginate(blocks, widthDp = 320f, heightDp = 420f, fontSp = 16)
+        assertTrue(pages16.size >= pages13.size)
+        val mappedIdx = ReadingPagination.pageIndexFor(pages16, charOffset = midOffset, position = 0, progress = 0.0)
+        assertTrue(pages16[mappedIdx].startOffset <= midOffset)
+        assertTrue(mappedIdx == pages16.lastIndex || pages16[mappedIdx + 1].startOffset > midOffset)
+
+        // Folio-style progress-only item (charOffset=0, position=0, progress=0.5) lands in the middle
+        val folioIdx = ReadingPagination.pageIndexFor(pages16, charOffset = 0, position = 0, progress = 0.5)
+        assertTrue(folioIdx in 1 until pages16.size)
+    }
 }

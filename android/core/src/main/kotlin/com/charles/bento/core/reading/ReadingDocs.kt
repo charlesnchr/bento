@@ -56,6 +56,7 @@ val FieldDoc.readingWordCount: Int get() = (fields["wordCount"]?.int64 ?: 0L).to
 val FieldDoc.readingMinutes: Int get() = (fields["minutes"]?.int64 ?: 1L).toInt().coerceAtLeast(1)
 val FieldDoc.readingProgress: Double get() = (fields["progress"]?.double ?: 0.0).coerceIn(0.0, 1.0)
 val FieldDoc.readingPosition: Int get() = (fields["position"]?.int64 ?: 0L).toInt().coerceAtLeast(0)
+val FieldDoc.readingCharOffset: Int get() = (fields["charOffset"]?.int64 ?: 0L).toInt().coerceAtLeast(0)
 val FieldDoc.readingSaved: Boolean get() = fields["saved"]?.bool ?: false
 val FieldDoc.readingRead: Boolean get() = fields["read"]?.bool ?: false
 val FieldDoc.readingArchived: Boolean get() = fields["archived"]?.bool ?: false
@@ -75,6 +76,7 @@ fun FieldDoc.setReadingWordCount(v: Int, at: Long? = null) = set("wordCount", JS
 fun FieldDoc.setReadingMinutes(v: Int, at: Long? = null) = set("minutes", JSONValue.Number(v.coerceAtLeast(1).toDouble()), at)
 fun FieldDoc.setReadingProgress(v: Double, at: Long? = null) = set("progress", JSONValue.Number(v.coerceIn(0.0, 1.0)), at)
 fun FieldDoc.setReadingPosition(v: Int, at: Long? = null) = set("position", JSONValue.Number(v.coerceAtLeast(0).toDouble()), at)
+fun FieldDoc.setReadingCharOffset(v: Int, at: Long? = null) = set("charOffset", JSONValue.Number(v.coerceAtLeast(0).toDouble()), at)
 fun FieldDoc.setReadingSaved(v: Boolean, at: Long? = null) = set("saved", JSONValue.Bool(v), at)
 fun FieldDoc.setReadingRead(v: Boolean, at: Long? = null) = set("read", JSONValue.Bool(v), at)
 fun FieldDoc.setReadingArchived(v: Boolean, at: Long? = null) = set("archived", JSONValue.Bool(v), at)
@@ -138,6 +140,7 @@ data class ReadingItem(
     val minutes: Int,
     val progress: Double,
     val position: Int,
+    val charOffset: Int = 0,
     val saved: Boolean,
     val read: Boolean,
     val archived: Boolean,
@@ -178,6 +181,7 @@ data class ReadingItem(
             minutes = d.readingMinutes,
             progress = d.readingProgress,
             position = d.readingPosition,
+            charOffset = d.readingCharOffset,
             saved = d.readingSaved,
             read = d.readingRead,
             archived = d.readingArchived,
@@ -300,3 +304,271 @@ fun readingLabel(d: FieldDoc): String = FieldDocCollectionSync.shortLabel(d.read
 
 fun readingCollectionSync(repo: FieldDocRepository): FieldDocCollectionSync =
     FieldDocCollectionSync(READING_COLLECTION, repo, ::readingLabel)
+
+/** One rendered page inside an inline e-reader surface (e.g. the home-screen Reading widget). */
+data class ReadingPage(
+    val index: Int,
+    val total: Int,
+    val startOffset: Int,
+    val endOffset: Int,
+    val startBlock: Int,
+    val blocks: List<ReadingBlock>,
+) {
+    val progress: Double
+        get() = if (total <= 1) 1.0 else (index.toDouble() / (total - 1).toDouble()).coerceIn(0.0, 1.0)
+
+    val displayPercent: Int
+        get() = if (total <= 1) 100 else (((index + 1).toDouble() / total.toDouble()) * 100.0).roundToInt().coerceIn(1, 100)
+}
+
+/**
+ * Line-aware pagination for widget reading. Estimates how many wrapped lines fit inside a
+ * widget of `(widthDp, heightDp)` at `fontSp`, splits overlong paragraphs at sentence or word
+ * boundaries, and preserves exact character offsets so resizing or changing font size keeps
+ * the reader on the same sentence.
+ */
+object ReadingPagination {
+    data class LayoutBudget(val charsPerLine: Int, val maxLines: Float)
+
+    fun budgetFor(widthDp: Float, heightDp: Float, fontSp: Int): LayoutBudget {
+        val sp = fontSp.coerceIn(10, 20)
+        val bodyWidth = (widthDp - 30f).coerceAtLeast(130f)
+        val bodyHeight = (heightDp - 96f).coerceAtLeast(90f)
+        // Average proportional sans glyph width (~0.54em) and Android TextView line height (~1.38em)
+        val charsPerLine = (bodyWidth / (sp * 0.55f)).toInt().coerceIn(22, 110)
+        val lineHeightDp = sp * 1.44f
+        val maxLines = ((bodyHeight / lineHeightDp) * 0.88f).coerceAtLeast(4f)
+        return LayoutBudget(charsPerLine, maxLines)
+    }
+
+    fun paginate(blocks: List<ReadingBlock>, widthDp: Float, heightDp: Float, fontSp: Int): List<ReadingPage> {
+        val b = budgetFor(widthDp, heightDp, fontSp)
+        return paginate(blocks, b.charsPerLine, b.maxLines)
+    }
+
+    fun paginate(blocks: List<ReadingBlock>, charsPerLine: Int, maxLines: Float): List<ReadingPage> {
+        if (blocks.isEmpty()) {
+            return listOf(ReadingPage(0, 1, 0, 0, 0, emptyList()))
+        }
+        val safeCpl = charsPerLine.coerceAtLeast(18)
+        val safeMaxLines = maxLines.coerceAtLeast(3f)
+        val paraGap = 0.55f
+
+        data class DraftPage(val startOffset: Int, var endOffset: Int, val startBlock: Int, val blocks: MutableList<ReadingBlock>)
+
+        val pages = ArrayList<DraftPage>()
+        var curBlocks = ArrayList<ReadingBlock>()
+        var curLines = 0f
+        var pageStartOffset = 0
+        var pageStartBlock = 0
+        var globalOffset = 0
+
+        fun flush(endOffset: Int) {
+            if (curBlocks.isEmpty()) return
+            pages.add(DraftPage(pageStartOffset, endOffset, pageStartBlock, curBlocks))
+            curBlocks = ArrayList()
+            curLines = 0f
+        }
+
+        fun blockText(b: ReadingBlock): String = when (b) {
+            is ReadingBlock.Heading -> b.text
+            is ReadingBlock.Quote -> b.text
+            is ReadingBlock.Bullet -> b.text
+            is ReadingBlock.Paragraph -> b.text
+        }
+
+        fun rebuildBlock(template: ReadingBlock, text: String): ReadingBlock = when (template) {
+            is ReadingBlock.Heading -> ReadingBlock.Heading(text, template.level)
+            is ReadingBlock.Quote -> ReadingBlock.Quote(text)
+            is ReadingBlock.Bullet -> ReadingBlock.Bullet(text)
+            is ReadingBlock.Paragraph -> ReadingBlock.Paragraph(text)
+        }
+
+        fun blockCost(b: ReadingBlock, text: String): Float = when (b) {
+            is ReadingBlock.Heading -> wrappedLines(text, (safeCpl * 0.88f).toInt().coerceAtLeast(14)) * 1.25f + 0.65f
+            is ReadingBlock.Quote -> wrappedLines(text, (safeCpl - 3).coerceAtLeast(14)) + paraGap
+            is ReadingBlock.Bullet -> wrappedLines("• $text", safeCpl) + 0.35f
+            is ReadingBlock.Paragraph -> wrappedLines(text, safeCpl) + paraGap
+        }
+
+        for ((blockIdx, block) in blocks.withIndex()) {
+            val fullText = blockText(block)
+            var remaining = fullText
+            var pieceOffset = globalOffset
+
+            while (remaining.isNotEmpty()) {
+                val cost = blockCost(block, remaining)
+                if (curBlocks.isEmpty()) {
+                    pageStartOffset = pieceOffset
+                    pageStartBlock = blockIdx
+                }
+                if (curLines + cost <= safeMaxLines) {
+                    curBlocks.add(rebuildBlock(block, remaining))
+                    curLines += cost
+                    pieceOffset += remaining.length
+                    remaining = ""
+                    break
+                }
+                // Headings should stay with the start of the following text when possible.
+                if (block is ReadingBlock.Heading && curBlocks.isNotEmpty()) {
+                    flush(pieceOffset)
+                    continue
+                }
+                val availLines = safeMaxLines - curLines - paraGap
+                // If the current page is already comfortably filled or barely any room remains, turn page cleanly.
+                if (curBlocks.isNotEmpty() && (availLines < 2.5f || curLines >= safeMaxLines * 0.72f)) {
+                    flush(pieceOffset)
+                    continue
+                }
+                val targetLines = availLines.coerceAtLeast(2f).toInt()
+                val effCpl = when (block) {
+                    is ReadingBlock.Quote -> (safeCpl - 3).coerceAtLeast(14)
+                    is ReadingBlock.Heading -> (safeCpl * 0.88f).toInt().coerceAtLeast(14)
+                    else -> safeCpl
+                }
+                val splitAt = takeForLines(remaining, effCpl, targetLines)
+                if (splitAt <= 0 || splitAt >= remaining.length) {
+                    // Couldn't split smaller: put it on its own page and move on.
+                    if (curBlocks.isNotEmpty()) {
+                        flush(pieceOffset)
+                        pageStartOffset = pieceOffset
+                        pageStartBlock = blockIdx
+                    }
+                    curBlocks.add(rebuildBlock(block, remaining))
+                    pieceOffset += remaining.length
+                    flush(pieceOffset)
+                    remaining = ""
+                    break
+                }
+                val head = remaining.substring(0, splitAt).trimEnd()
+                val tail = remaining.substring(splitAt).trimStart()
+                val consumed = remaining.length - tail.length
+                if (head.isNotEmpty()) {
+                    curBlocks.add(rebuildBlock(block, head))
+                }
+                pieceOffset += consumed
+                flush(pieceOffset)
+                remaining = tail
+            }
+            globalOffset += fullText.length + 1
+        }
+        flush(globalOffset)
+
+        val total = pages.size
+        return pages.mapIndexed { idx, p ->
+            ReadingPage(
+                index = idx,
+                total = total,
+                startOffset = p.startOffset,
+                endOffset = p.endOffset,
+                startBlock = p.startBlock,
+                blocks = p.blocks,
+            )
+        }
+    }
+
+    /** Resolves which page to display from synced `(charOffset, position, progress)`. */
+    fun pageIndexFor(pages: List<ReadingPage>, charOffset: Int, position: Int, progress: Double): Int {
+        if (pages.size <= 1) return 0
+        if (charOffset > 0) {
+            val hit = pages.indexOfLast { it.startOffset <= charOffset }
+            if (hit >= 0) return hit
+        }
+        if (position > 0) {
+            val hit = pages.indexOfLast { it.startBlock <= position }
+            if (hit >= 0) return hit
+        }
+        if (progress > 0.01) {
+            return ((pages.size - 1) * progress.coerceIn(0.0, 1.0)).roundToInt().coerceIn(0, pages.lastIndex)
+        }
+        return 0
+    }
+
+    /** Counts wrapped lines by word boundaries. */
+    fun wrappedLines(text: String, charsPerLine: Int): Int {
+        if (text.isEmpty()) return 0
+        val cpl = charsPerLine.coerceAtLeast(10)
+        var lines = 1
+        var col = 0
+        var i = 0
+        val n = text.length
+        while (i < n) {
+            while (i < n && text[i] == ' ') i++
+            if (i >= n) break
+            var end = i
+            while (end < n && text[end] != ' ') end++
+            val wordLen = end - i
+            if (col == 0) {
+                if (wordLen > cpl) {
+                    lines += (wordLen - 1) / cpl
+                    col = ((wordLen - 1) % cpl) + 1
+                } else {
+                    col = wordLen
+                }
+            } else if (col + 1 + wordLen <= cpl) {
+                col += 1 + wordLen
+            } else {
+                lines++
+                if (wordLen > cpl) {
+                    lines += (wordLen - 1) / cpl
+                    col = ((wordLen - 1) % cpl) + 1
+                } else {
+                    col = wordLen
+                }
+            }
+            i = end
+        }
+        return lines
+    }
+
+    /** Finds a clean sentence or word split point fitting within [maxLines] lines. */
+    private fun takeForLines(text: String, charsPerLine: Int, maxLines: Int): Int {
+        val cpl = charsPerLine.coerceAtLeast(10)
+        val limit = maxLines.coerceAtLeast(1)
+        var lines = 1
+        var col = 0
+        var i = 0
+        var lastWordEnd = 0
+        var lastSentenceEnd = 0
+        val n = text.length
+        while (i < n) {
+            while (i < n && text[i] == ' ') i++
+            if (i >= n) break
+            var end = i
+            while (end < n && text[end] != ' ') end++
+            val wordLen = end - i
+            var nextLines = lines
+            var nextCol = col
+            if (nextCol == 0) {
+                if (wordLen > cpl) {
+                    nextLines += (wordLen - 1) / cpl
+                    nextCol = ((wordLen - 1) % cpl) + 1
+                } else {
+                    nextCol = wordLen
+                }
+            } else if (nextCol + 1 + wordLen <= cpl) {
+                nextCol += 1 + wordLen
+            } else {
+                nextLines++
+                if (wordLen > cpl) {
+                    nextLines += (wordLen - 1) / cpl
+                    nextCol = ((wordLen - 1) % cpl) + 1
+                } else {
+                    nextCol = wordLen
+                }
+            }
+            if (nextLines > limit) break
+            lines = nextLines
+            col = nextCol
+            lastWordEnd = end
+            val lastChar = text[end - 1]
+            if (lastChar == '.' || lastChar == '!' || lastChar == '?' || lastChar == '”' || lastChar == '"') {
+                lastSentenceEnd = end
+            }
+            i = end
+        }
+        if (lastWordEnd == 0) return minOf(n, cpl * limit)
+        // Prefer a sentence break if it uses at least 60% of the available space.
+        return if (lastSentenceEnd >= (lastWordEnd * 0.6f).toInt()) lastSentenceEnd else lastWordEnd
+    }
+}

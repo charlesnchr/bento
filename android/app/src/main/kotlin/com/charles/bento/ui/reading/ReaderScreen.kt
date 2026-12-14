@@ -138,7 +138,7 @@ fun ReaderScreen(id: String, nav: NavController) {
             latestPos = pos
             latestProg = prog
             delay(800)
-            graph.reading.saveProgress(item.id, pos, prog)
+            graph.reading.saveProgress(item.id, pos, prog, charOffset = 0)
         }
     }
 
@@ -146,7 +146,7 @@ fun ReaderScreen(id: String, nav: NavController) {
     DisposableEffect(id) {
         onDispose {
             if (restored) {
-                graph.main.launch { graph.reading.saveProgress(id, latestPos, latestProg) }
+                graph.main.launch { graph.reading.saveProgress(id, latestPos, latestProg, charOffset = 0) }
             }
         }
     }

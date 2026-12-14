@@ -8,16 +8,20 @@ import com.charles.bento.core.reading.READING_CONTENT_COLLECTION
 import com.charles.bento.core.reading.ReadingFormat
 import com.charles.bento.core.reading.ReadingItem
 import com.charles.bento.core.reading.ReadingItemKind
+import com.charles.bento.core.reading.ReadingPage
+import com.charles.bento.core.reading.ReadingPagination
 import com.charles.bento.core.reading.ReadingView
 import com.charles.bento.core.reading.isReadingItem
 import com.charles.bento.core.reading.newReadingItem
 import com.charles.bento.core.reading.readingArchived
+import com.charles.bento.core.reading.readingCharOffset
 import com.charles.bento.core.reading.readingPosition
 import com.charles.bento.core.reading.readingProgress
 import com.charles.bento.core.reading.readingRead
 import com.charles.bento.core.reading.readingSaved
 import com.charles.bento.core.reading.readingCollectionSync
 import com.charles.bento.core.reading.setReadingArchived
+import com.charles.bento.core.reading.setReadingCharOffset
 import com.charles.bento.core.reading.setReadingLastReadAt
 import com.charles.bento.core.reading.setReadingPosition
 import com.charles.bento.core.reading.setReadingProgress
@@ -72,6 +76,13 @@ class ReadingModule(
 
     private val cacheDir = File(context.filesDir, CONTENT_DIR).apply { mkdirs() }
     private val json = Json { ignoreUnknownKeys = true }
+    private val memContent = object : LinkedHashMap<String, String>(6, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean = size > 4
+    }
+    private data class PageCacheKey(val contentId: String, val length: Int, val charsPerLine: Int, val maxLinesTenths: Int)
+    private val memPages = object : LinkedHashMap<PageCacheKey, List<ReadingPage>>(6, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<PageCacheKey, List<ReadingPage>>?): Boolean = size > 4
+    }
 
     init {
         store.onChange = { _, remote -> if (remote) Widgets.refresh(context) }
@@ -86,14 +97,33 @@ class ReadingModule(
     fun item(id: String): ReadingItem? =
         docs.value.firstOrNull { it.id == id && it.isReadingItem }?.let(ReadingItem::of)
 
+    /** Returns already-cached body text without network I/O (safe inside widget composition). */
+    fun cachedContent(item: ReadingItem): String? {
+        item.inlineContent?.takeIf { it.isNotBlank() }?.let { return it }
+        val cid = item.effectiveContentId
+        synchronized(memContent) { memContent[cid] }?.let { return it }
+        val file = cacheFile(cid)
+        if (!file.isFile || file.length() <= 0L) return null
+        return runCatching { file.readText() }.getOrNull()?.also { text ->
+            synchronized(memContent) { memContent[cid] = text }
+        }
+    }
+
+    /** Cached line-aware pagination for inline widget reading (sub-ms on page turns). */
+    fun pagesFor(item: ReadingItem, content: String, widthDp: Float, heightDp: Float, fontSp: Int): List<ReadingPage> {
+        val budget = ReadingPagination.budgetFor(widthDp, heightDp, fontSp)
+        val key = PageCacheKey(item.effectiveContentId, content.length, budget.charsPerLine, (budget.maxLines * 10f).toInt())
+        synchronized(memPages) { memPages[key] }?.let { return it }
+        val pages = ReadingPagination.paginate(ReadingFormat.parseBlocks(content), budget.charsPerLine, budget.maxLines)
+        synchronized(memPages) { memPages[key] = pages }
+        return pages
+    }
+
     /** Loads the document body from inline content, local cache, or the Bento sync server. */
     suspend fun loadContent(item: ReadingItem): Result<String> = withContext(Dispatchers.IO) {
-        item.inlineContent?.takeIf { it.isNotBlank() }?.let { return@withContext Result.success(it) }
+        cachedContent(item)?.let { return@withContext Result.success(it) }
         val cid = item.effectiveContentId
         val file = cacheFile(cid)
-        if (file.isFile && file.length() > 0L) {
-            return@withContext runCatching { file.readText() }
-        }
         val ep = hub.endpointNow()
             ?: return@withContext Result.failure(IllegalStateException("Pair with a Bento sync server to download reading content"))
         runCatching {
@@ -105,28 +135,32 @@ class ReadingModule(
             client.newCall(req).execute().use { resp ->
                 if (resp.code == 404) error("Document body not found on server")
                 if (!resp.isSuccessful) error("Server returned ${resp.code}")
-                val raw = resp.body?.string().orEmpty()
+                val raw = resp.body.string()
                 val body = json.parseToJsonElement(raw).jsonObject["doc"]?.jsonObject?.get("body")?.jsonPrimitive?.content
                     ?: error("Unexpected content response")
                 cacheDir.mkdirs()
                 file.writeText(body)
+                synchronized(memContent) { memContent[cid] = body }
                 body
             }
         }
     }
 
     /** Updates synced reading position and progress; auto-marks read near the end. */
-    suspend fun saveProgress(id: String, position: Int, progress: Double) {
+    suspend fun saveProgress(id: String, position: Int, progress: Double, charOffset: Int? = null) {
         val clampedPos = position.coerceAtLeast(0)
         val clampedProg = progress.coerceIn(0.0, 1.0)
+        val clampedOffset = charOffset?.coerceAtLeast(0)
         withContext(engine) {
             val doc = store.doc(id)?.takeIf { it.isReadingItem } ?: return@withContext
             val posChanged = doc.readingPosition != clampedPos
-            val progChanged = abs(doc.readingProgress - clampedProg) >= 0.01
+            val offsetChanged = clampedOffset != null && doc.readingCharOffset != clampedOffset
+            val progChanged = abs(doc.readingProgress - clampedProg) >= 0.005
             val reachedEnd = clampedProg >= 0.96 && !doc.readingRead
-            if (!posChanged && !progChanged && !reachedEnd) return@withContext
+            if (!posChanged && !offsetChanged && !progChanged && !reachedEnd) return@withContext
             val now = FieldDoc.now()
             doc.setReadingPosition(clampedPos, now)
+            if (clampedOffset != null) doc.setReadingCharOffset(clampedOffset, now)
             doc.setReadingProgress(clampedProg, now)
             doc.setReadingLastReadAt(now, now)
             if (reachedEnd) doc.setReadingRead(true, now)
@@ -186,7 +220,7 @@ class ReadingModule(
                 .build()
             client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) error("HTTP ${resp.code}")
-                val bytes = resp.body?.byteStream()?.use { stream ->
+                val bytes = resp.body.byteStream().use { stream ->
                     val buf = ByteArray(MAX_FETCH_BYTES)
                     var total = 0
                     while (total < buf.size) {
@@ -195,7 +229,7 @@ class ReadingModule(
                         total += n
                     }
                     buf.copyOf(total)
-                } ?: ByteArray(0)
+                }
                 String(bytes, Charsets.UTF_8)
             }
         }.getOrElse { return@withContext Result.failure(it) }
