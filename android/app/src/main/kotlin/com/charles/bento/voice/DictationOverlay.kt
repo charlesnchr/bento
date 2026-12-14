@@ -302,7 +302,6 @@ class DictationOverlay(
         val moved = fieldChanged || state::class != pillStage
         if (fieldChanged) {
             if (f.pkg != pillField?.pkg) pillBounds = null
-            f.fieldBounds?.takeUnless { it.isEmpty }?.let { pillBounds = Rect(it) }
             pillField = f
         }
         pillStage = state::class
@@ -349,10 +348,17 @@ class DictationOverlay(
         val minTop = maxOf(px(32), topInset + px(8))
         val liveBounds = f?.node?.let { n -> Rect().also { r -> if (n.refresh()) n.getBoundsInScreen(r) } }
             ?.takeIf { isValidFieldBounds(it.left, it.top, it.right, it.bottom, screenW, screenH) }
-        if (liveBounds != null) pillBounds = Rect(liveBounds)
-        val bounds = liveBounds
-            ?: pillBounds?.takeIf { isValidFieldBounds(it.left, it.top, it.right, it.bottom, screenW, screenH) }
-            ?: f?.fieldBounds?.takeIf { isValidFieldBounds(it.left, it.top, it.right, it.bottom, screenW, screenH) }
+        val snapshotBounds = f?.fieldBounds
+            ?.takeIf { isValidFieldBounds(it.left, it.top, it.right, it.bottom, screenW, screenH) }
+        val cachedBounds = pillBounds
+            ?.takeIf { isValidFieldBounds(it.left, it.top, it.right, it.bottom, screenW, screenH) }
+        val bounds = resolveFieldBounds(live = liveBounds, snapshot = snapshotBounds, cached = cachedBounds)
+        if (bounds != null && (liveBounds != null || snapshotBounds != null)) {
+            pillBounds = Rect(bounds)
+        }
+        val appWindow = f?.screen?.takeIf {
+            isValidFieldBounds(it.left, it.top, it.right, it.bottom, screenW, screenH)
+        }
         val y = pillTop(
             height = estimatedHeight,
             keyboardTop = f?.keyboardTop ?: (screenH - px(140)),
@@ -370,6 +376,8 @@ class DictationOverlay(
             maxWidth = px(520),
             minTabletWidth = px(380),
             fieldPad = px(48),
+            windowLeft = appWindow?.left ?: 0,
+            windowRight = appWindow?.right ?: screenW,
         )
         val changed = params.x != horiz.x || params.y != y || params.width != horiz.width
         params.x = horiz.x
@@ -406,10 +414,14 @@ class DictationOverlay(
         fun rectsOverlap(aLeft: Int, aTop: Int, aRight: Int, aBottom: Int, bLeft: Int, bTop: Int, bRight: Int, bBottom: Int): Boolean =
             aLeft < bRight && aRight > bLeft && aTop < bBottom && aBottom > bTop
 
+        fun <T> resolveFieldBounds(live: T?, snapshot: T?, cached: T?): T? =
+            live ?: snapshot ?: cached
+
         /**
          * Horizontal placement and width of the pill window. Phones keep full width (`x = 0`);
-         * wider displays (tablets, unfolded foldables) cap the pill to [maxWidth] and align it
-         * over the focused field so touches outside pass through and split-screen panes stay clear.
+         * wider displays (tablets, unfolded foldables) cap the pill to [maxWidth], clamp it to
+         * the focused app window `[windowLeft, windowRight]` so split-screen siblings never lose
+         * touches, and center it over the focused field.
          */
         fun pillHorizontal(
             screenWidth: Int,
@@ -418,21 +430,31 @@ class DictationOverlay(
             maxWidth: Int,
             minTabletWidth: Int,
             fieldPad: Int,
+            windowLeft: Int = 0,
+            windowRight: Int = screenWidth,
         ): HorizontalSpan {
             if (screenWidth <= 0) return HorizontalSpan(0, WindowManager.LayoutParams.MATCH_PARENT)
-            if (screenWidth <= maxWidth) return HorizontalSpan(0, screenWidth)
+            val winLeft = windowLeft.coerceIn(0, screenWidth)
+            val winRight = windowRight.coerceIn(winLeft, screenWidth).takeIf { it > winLeft } ?: screenWidth
+            val winW = winRight - winLeft
+            if (screenWidth <= maxWidth && winLeft == 0 && winRight == screenWidth) {
+                return HorizontalSpan(0, screenWidth)
+            }
+            if (winW <= maxWidth) {
+                return HorizontalSpan(winLeft, winW)
+            }
             val validField = fieldLeft != null && fieldRight != null && fieldRight > fieldLeft
             val fieldW = if (validField) fieldRight - fieldLeft else null
             val width = if (fieldW != null && fieldW < maxWidth) {
                 (fieldW + fieldPad).coerceIn(minTabletWidth.coerceAtMost(maxWidth), maxWidth)
             } else {
                 maxWidth
-            }.coerceAtMost(screenWidth)
+            }.coerceAtMost(winW)
             val x = if (validField) {
                 val center = (fieldLeft + fieldRight) / 2
-                (center - width / 2).coerceIn(0, screenWidth - width)
+                (center - width / 2).coerceIn(winLeft, winRight - width)
             } else {
-                (screenWidth - width) / 2
+                winLeft + (winW - width) / 2
             }
             return HorizontalSpan(x, width)
         }

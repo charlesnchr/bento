@@ -124,6 +124,21 @@ class DictationPlacementTest {
             maxWidth = 1_040, minTabletWidth = 760, fieldPad = 96,
         )
         assertEquals(DictationOverlay.HorizontalSpan(760, 1_040), centered)
+
+        // Split-screen right pane narrower than minTabletWidth: clamped inside the focused app window, never spilling into left pane
+        val splitRight = DictationOverlay.pillHorizontal(
+            screenWidth = 1_400, fieldLeft = 708, fieldRight = 1_300,
+            maxWidth = 1_040, minTabletWidth = 760, fieldPad = 96,
+            windowLeft = 700, windowRight = 1_400,
+        )
+        assertEquals(DictationOverlay.HorizontalSpan(700, 700), splitRight)
+    }
+
+    @Test fun resolveFieldBoundsKeepsValidCacheWhenLiveAndSnapshotFail() {
+        val valid = "valid"
+        assertEquals(valid, DictationOverlay.resolveFieldBounds<String>(live = null, snapshot = null, cached = valid))
+        assertEquals("live", DictationOverlay.resolveFieldBounds(live = "live", snapshot = "snap", cached = valid))
+        assertEquals("snap", DictationOverlay.resolveFieldBounds(live = null, snapshot = "snap", cached = valid))
     }
 
     @Test fun validFieldBoundsRejectsEmptyAndOffscreenRects() {

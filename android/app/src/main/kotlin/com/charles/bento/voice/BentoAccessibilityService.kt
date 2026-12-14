@@ -42,6 +42,7 @@ class BentoAccessibilityService : AccessibilityService() {
     val keyboardTop: StateFlow<Int?> = _keyboardTop.asStateFlow()
     private var refreshJob: Job? = null
     private var settleJob: Job? = null
+    private var doneDismissJob: Job? = null
     private var lastKeyboardTop: Int? = null
     private var holdJob: Job? = null
     private var holdStarted = false
@@ -90,6 +91,8 @@ class BentoAccessibilityService : AccessibilityService() {
                 } else {
                     doneShownAt = 0L
                     donePkg = null
+                    doneDismissJob?.cancel()
+                    doneDismissJob = null
                 }
                 overlay.update(showFor, fieldAndMode.first, state, fieldAndMode.second)
             }
@@ -150,11 +153,35 @@ class BentoAccessibilityService : AccessibilityService() {
     private fun dismissDoneIfMovedOn(f: FocusedField?, kbTop: Int?) {
         val dictation = graph.dictation
         if (!dictation.intoOtherApp || dictation.state.value !is DictationState.Done) return
-        val elapsed = if (doneShownAt > 0L) SystemClock.uptimeMillis() - doneShownAt else 0L
-        val switchedApp = f != null && donePkg != null && f.pkg != donePkg
-        val keyboardClosed = kbTop == null && elapsed >= DONE_DISMISS_GRACE_MS
-        if (switchedApp || keyboardClosed) dictation.dismiss()
+        val activePkg = f?.pkg ?: activeAppPackage()
+        val switchedApp = activePkg != null && donePkg != null && activePkg != donePkg
+        if (switchedApp) {
+            dictation.dismiss()
+            return
+        }
+        if (kbTop != null) {
+            doneDismissJob?.cancel()
+            doneDismissJob = null
+            return
+        }
+        val elapsed = if (doneShownAt > 0L) SystemClock.uptimeMillis() - doneShownAt else DONE_DISMISS_GRACE_MS
+        if (elapsed >= DONE_DISMISS_GRACE_MS) {
+            dictation.dismiss()
+        } else {
+            val remaining = DONE_DISMISS_GRACE_MS - elapsed
+            doneDismissJob?.cancel()
+            doneDismissJob = scope.launch {
+                delay(remaining)
+                val nowField = currentField()
+                val nowKbTop = nowField?.keyboardTop ?: effectiveImeTop()
+                dismissDoneIfMovedOn(nowField, nowKbTop)
+            }
+        }
     }
+
+    private fun activeAppPackage(): String? =
+        windows.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_APPLICATION && it.isActive }
+            ?.let { runCatching { it.root?.packageName?.toString() }.getOrNull() }
 
     private fun imeWindowAndBounds(): Pair<AccessibilityWindowInfo, Rect>? {
         for (w in windows) {
@@ -203,7 +230,12 @@ class BentoAccessibilityService : AccessibilityService() {
             KeyboardMicFinder.WindowInspection(rawKeyboard, null)
         }
         val keyboard = inspection.keyboard
-        val screen = Rect().also { r -> windows.firstOrNull { it.isActive }?.getBoundsInScreen(r) }
+        val screen = Rect().also { r ->
+            val appWin = runCatching { node.window }.getOrNull()
+                ?: windows.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_APPLICATION && it.isActive }
+                ?: windows.firstOrNull { it.isActive }
+            appWin?.getBoundsInScreen(r)
+        }
         val fieldBounds = Rect().also(node::getBoundsInScreen).takeUnless { it.isEmpty }
         return FocusedField(node, pkg, appLabel(pkg), node.hintText?.toString(), node.isMultiLine.not(), keyboard.top, screen, keyboard.bottom, inspection.mic, fieldBounds)
     }
