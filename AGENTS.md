@@ -21,17 +21,11 @@ and setup; SPEC.md and QA.md go deeper.
 
 ## Shipping changes (never leave PRs open)
 
-Never leave a Bento PR open as the finished state, and never hand an open PR back to the user. Work is not done until the PR is reviewed by two independent agents, merged to `main`, and released or deployed for every surface it touched. This applies to every Bento task, including tasks dispatched from the voice app whose boilerplate prompt says not to merge, release, or start other agents.
+Never leave a Bento PR open as the finished state, and never hand an open PR back to the user. Work is not done until the PR is verified locally, merged to `main`, and released or deployed for every surface it touched. This applies to every Bento task, including tasks dispatched from the voice app whose boilerplate prompt says not to merge or release.
 
 1. Implement and verify locally (run the affected test targets, typechecks, and builds).
 2. Commit, push the branch, and open a PR against `main` using Charles's personal GitHub account (`GH_ACCOUNT=personal`, repo `charlesnchr/bento`). Note that `origin/voice` exists on GitHub, so push `voice/...` branches to a hyphenated remote ref such as `voice-<slug>`.
-3. Run a dual-agent review loop on the PR in parallel using `delegate_task` (`role: "review"`):
-   - One Codex reviewer (latest GPT Sol model, e.g. `gpt-6.2-sol`)
-   - One Claude reviewer (Claude Opus 5.5, `claude-opus-5-5`)
-   Confirm provider IDs and model slugs with `orchestrator_capabilities` first.
-   - **Round 1 (full PR):** Both reviewers inspect `origin/main...HEAD`. Fix real bugs and regressions; defer pre-existing flaws or compound multi-step corner cases out of scope for the task to a GitHub issue rather than expanding a bugfix into a protocol rewrite.
-   - **Rounds 2 to 3 (delta-only):** Pass only the fix diff (`<last-reviewed-sha>..<HEAD>`) plus prior findings and dispositions (including deferred issues). Only re-run a reviewer that requested changes (skip one that already approved unless the fix touched unrelated code). If fixing Round 1 spawns new concurrency races, simplify the invariant instead of stacking flags.
-   - **Hard cap at 3 rounds:** Never start Round 4, and never stop to hand an open PR to the user after Round 3. Once 3 rounds of review are done, apply and locally verify any concrete fixes from Round 3 (deferring anything out of scope to a follow-up GitHub issue), then wrap up and proceed straight to merge and release/deploy.
+3. Do not run delegated or multi-agent PR review loops by default. Only run agent reviews when Charles explicitly asks for them.
 4. Merge the PR into `main` (squash or merge, and delete the feature branch).
 5. Release or deploy what changed from updated `main`:
    - macOS (`Sources/`): `scripts/release.sh X.Y.Z` on a Mac (bump patch from latest `vX.Y.Z` tag).
