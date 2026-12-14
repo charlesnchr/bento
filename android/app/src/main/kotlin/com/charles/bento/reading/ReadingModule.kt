@@ -79,7 +79,13 @@ class ReadingModule(
     private val memContent = object : LinkedHashMap<String, String>(6, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean = size > 4
     }
-    private data class PageCacheKey(val contentId: String, val length: Int, val charsPerLine: Int, val maxLinesTenths: Int)
+    private data class PageCacheKey(
+        val contentId: String,
+        val length: Int,
+        val charsPerLine: Int,
+        val maxLinesTenths: Int,
+        val headerLinesTenths: Int,
+    )
     private val memPages = object : LinkedHashMap<PageCacheKey, List<ReadingPage>>(6, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<PageCacheKey, List<ReadingPage>>?): Boolean = size > 4
     }
@@ -110,11 +116,32 @@ class ReadingModule(
     }
 
     /** Cached line-aware pagination for inline widget reading (sub-ms on page turns). */
-    fun pagesFor(item: ReadingItem, content: String, widthDp: Float, heightDp: Float, fontSp: Int): List<ReadingPage> {
-        val budget = ReadingPagination.budgetFor(widthDp, heightDp, fontSp)
-        val key = PageCacheKey(item.effectiveContentId, content.length, budget.charsPerLine, (budget.maxLines * 10f).toInt())
+    fun pagesFor(
+        item: ReadingItem,
+        content: String,
+        widthDp: Float,
+        heightDp: Float,
+        fontSp: Int,
+        horizMarginDp: Float = 36f,
+        chromeHeightDp: Float = 122f,
+        serif: Boolean = true,
+        firstPageHeaderLines: Float = 0f,
+    ): List<ReadingPage> {
+        val budget = ReadingPagination.budgetFor(widthDp, heightDp, fontSp, horizMarginDp, chromeHeightDp, serif)
+        val key = PageCacheKey(
+            item.effectiveContentId,
+            content.length,
+            budget.charsPerLine,
+            (budget.maxLines * 10f).toInt(),
+            (firstPageHeaderLines * 10f).toInt(),
+        )
         synchronized(memPages) { memPages[key] }?.let { return it }
-        val pages = ReadingPagination.paginate(ReadingFormat.parseBlocks(content), budget.charsPerLine, budget.maxLines)
+        val pages = ReadingPagination.paginate(
+            ReadingFormat.parseBlocks(content),
+            budget.charsPerLine,
+            budget.maxLines,
+            firstPageHeaderLines,
+        )
         synchronized(memPages) { memPages[key] = pages }
         return pages
     }

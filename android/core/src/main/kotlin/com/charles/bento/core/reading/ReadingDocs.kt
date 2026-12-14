@@ -330,35 +330,55 @@ data class ReadingPage(
 object ReadingPagination {
     data class LayoutBudget(val charsPerLine: Int, val maxLines: Float)
 
-    fun budgetFor(widthDp: Float, heightDp: Float, fontSp: Int): LayoutBudget {
-        val sp = fontSp.coerceIn(10, 20)
-        val bodyWidth = (widthDp - 30f).coerceAtLeast(130f)
-        val bodyHeight = (heightDp - 96f).coerceAtLeast(90f)
-        // Average proportional sans glyph width (~0.54em) and Android TextView line height (~1.38em)
-        val charsPerLine = (bodyWidth / (sp * 0.55f)).toInt().coerceIn(22, 110)
-        val lineHeightDp = sp * 1.44f
-        val maxLines = ((bodyHeight / lineHeightDp) * 0.88f).coerceAtLeast(4f)
+    fun budgetFor(
+        widthDp: Float,
+        heightDp: Float,
+        fontSp: Int,
+        horizMarginDp: Float = 36f,
+        chromeHeightDp: Float = 122f,
+        serif: Boolean = true,
+    ): LayoutBudget {
+        val sp = fontSp.coerceIn(10, 36)
+        val bodyWidth = (widthDp - horizMarginDp).coerceAtLeast(130f)
+        val bodyHeight = (heightDp - chromeHeightDp).coerceAtLeast(90f)
+        // Calibrated against Android TextView (Noto Serif ~0.49em / 1.34em, Roboto ~0.46em / 1.29em).
+        val charEm = if (serif) 0.49f else 0.46f
+        val lineHeightEm = if (serif) 1.34f else 1.29f
+        val charsPerLine = (bodyWidth / (sp * charEm)).toInt().coerceIn(22, 110)
+        val lineHeightDp = sp * lineHeightEm
+        val maxLines = ((bodyHeight / lineHeightDp) * 0.92f).coerceAtLeast(4f)
         return LayoutBudget(charsPerLine, maxLines)
     }
 
-    fun paginate(blocks: List<ReadingBlock>, widthDp: Float, heightDp: Float, fontSp: Int): List<ReadingPage> {
+    fun paginate(
+        blocks: List<ReadingBlock>,
+        widthDp: Float,
+        heightDp: Float,
+        fontSp: Int,
+        firstPageHeaderLines: Float = 0f,
+    ): List<ReadingPage> {
         val b = budgetFor(widthDp, heightDp, fontSp)
-        return paginate(blocks, b.charsPerLine, b.maxLines)
+        return paginate(blocks, b.charsPerLine, b.maxLines, firstPageHeaderLines)
     }
 
-    fun paginate(blocks: List<ReadingBlock>, charsPerLine: Int, maxLines: Float): List<ReadingPage> {
+    fun paginate(
+        blocks: List<ReadingBlock>,
+        charsPerLine: Int,
+        maxLines: Float,
+        firstPageHeaderLines: Float = 0f,
+    ): List<ReadingPage> {
         if (blocks.isEmpty()) {
             return listOf(ReadingPage(0, 1, 0, 0, 0, emptyList()))
         }
         val safeCpl = charsPerLine.coerceAtLeast(18)
         val safeMaxLines = maxLines.coerceAtLeast(3f)
-        val paraGap = 0.55f
+        val paraGap = 0.48f
 
         data class DraftPage(val startOffset: Int, var endOffset: Int, val startBlock: Int, val blocks: MutableList<ReadingBlock>)
 
         val pages = ArrayList<DraftPage>()
         var curBlocks = ArrayList<ReadingBlock>()
-        var curLines = 0f
+        var curLines = firstPageHeaderLines.coerceIn(0f, (safeMaxLines - 3f).coerceAtLeast(0f))
         var pageStartOffset = 0
         var pageStartBlock = 0
         var globalOffset = 0
@@ -385,8 +405,8 @@ object ReadingPagination {
         }
 
         fun blockCost(b: ReadingBlock, text: String): Float = when (b) {
-            is ReadingBlock.Heading -> wrappedLines(text, (safeCpl * 0.88f).toInt().coerceAtLeast(14)) * 1.25f + 0.65f
-            is ReadingBlock.Quote -> wrappedLines(text, (safeCpl - 3).coerceAtLeast(14)) + paraGap
+            is ReadingBlock.Heading -> wrappedLines(text, (safeCpl * 0.86f).toInt().coerceAtLeast(14)) * 1.25f + 0.65f
+            is ReadingBlock.Quote -> wrappedLines(text, (safeCpl - 4).coerceAtLeast(14)) + paraGap
             is ReadingBlock.Bullet -> wrappedLines("• $text", safeCpl) + 0.35f
             is ReadingBlock.Paragraph -> wrappedLines(text, safeCpl) + paraGap
         }
@@ -415,15 +435,15 @@ object ReadingPagination {
                     continue
                 }
                 val availLines = safeMaxLines - curLines - paraGap
-                // If the current page is already comfortably filled or barely any room remains, turn page cleanly.
-                if (curBlocks.isNotEmpty() && (availLines < 2.5f || curLines >= safeMaxLines * 0.72f)) {
+                // Turn the page cleanly only when nearly full or too little room remains for a readable slice.
+                if (curBlocks.isNotEmpty() && (availLines < 2.2f || curLines >= safeMaxLines * 0.90f)) {
                     flush(pieceOffset)
                     continue
                 }
                 val targetLines = availLines.coerceAtLeast(2f).toInt()
                 val effCpl = when (block) {
-                    is ReadingBlock.Quote -> (safeCpl - 3).coerceAtLeast(14)
-                    is ReadingBlock.Heading -> (safeCpl * 0.88f).toInt().coerceAtLeast(14)
+                    is ReadingBlock.Quote -> (safeCpl - 4).coerceAtLeast(14)
+                    is ReadingBlock.Heading -> (safeCpl * 0.86f).toInt().coerceAtLeast(14)
                     else -> safeCpl
                 }
                 val splitAt = takeForLines(remaining, effCpl, targetLines)
