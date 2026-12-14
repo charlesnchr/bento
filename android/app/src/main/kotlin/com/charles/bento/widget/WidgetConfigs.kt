@@ -25,9 +25,21 @@ class WidgetConfigs(private val get: (String) -> String?, private val put: (Stri
     fun readingView(appWidgetId: Int): String = get(readingKey(appWidgetId)) ?: READING_DEFAULT
     fun setReadingView(appWidgetId: Int, view: String) = set(readingKey(appWidgetId), view)
 
+    /** The reading item currently open inline inside this reading widget, or null for shelf mode. */
+    fun openReading(appWidgetId: Int): String? = get(readingOpenKey(appWidgetId))
+    fun setOpenReading(appWidgetId: Int, itemId: String?) {
+        put(readingOpenKey(appWidgetId), itemId)
+        _changes.update { it + 1 }
+    }
+
     /** Widgets removed from the home screen. */
     fun forget(appWidgetIds: IntArray) {
-        appWidgetIds.forEach { put(tasksKey(it), null); put(noteKey(it), null); put(readingKey(it), null) }
+        appWidgetIds.forEach {
+            put(tasksKey(it), null)
+            put(noteKey(it), null)
+            put(readingKey(it), null)
+            put(readingOpenKey(it), null)
+        }
         _changes.update { it + 1 }
     }
 
@@ -44,6 +56,7 @@ class WidgetConfigs(private val get: (String) -> String?, private val put: (Stri
         fun tasksKey(appWidgetId: Int) = "widget.tasks.$appWidgetId"
         fun noteKey(appWidgetId: Int) = "widget.note.$appWidgetId"
         fun readingKey(appWidgetId: Int) = "widget.reading.$appWidgetId"
+        fun readingOpenKey(appWidgetId: Int) = "widget.reading.open.$appWidgetId"
 
         /** The list a task widget shows: its stored view, or Today once its project is gone. */
         fun resolve(view: String, projectIds: Collection<String>): TodoListView =

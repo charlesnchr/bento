@@ -46,6 +46,7 @@ class Prefs(context: Context) {
     val todoView = string("todo.view", "today") // inbox | today | upcoming | project:<id> | label:<name>
     val readerFontSize = int("reading.fontSize", 17)
     val readerSerif = bool("reading.serif", true)
+    val widgetReaderFontSize = int("reading.widgetFontSize", 13)
 
     // Dictation
     val liveTranscription = bool("voice.live", true)

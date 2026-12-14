@@ -86,12 +86,16 @@ class WidgetConfigsTest {
     @Test fun readingWidgetKeepsItsOwnShelfAndForgetsOnDelete() {
         val c = configs()
         assertEquals("queue", c.readingView(21))
+        assertNull(c.openReading(21))
         c.setReadingView(21, "ebooks")
+        c.setOpenReading(21, "book-1")
         c.setReadingView(22, "saved")
         assertEquals("ebooks", c.readingView(21))
+        assertEquals("book-1", c.openReading(21))
         assertEquals("saved", c.readingView(22))
         c.forget(intArrayOf(21))
         assertEquals("queue", c.readingView(21))
+        assertNull(c.openReading(21))
         assertEquals("saved", c.readingView(22))
     }
 
