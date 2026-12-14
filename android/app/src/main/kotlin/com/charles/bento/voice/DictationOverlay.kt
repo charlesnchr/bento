@@ -132,11 +132,11 @@ class DictationOverlay(
         }
         val idle = state is DictationState.Idle
         if (placement == Prefs.PLACEMENT_KEYBOARD_MIC && showBubbleFor.keyboardMic != null) {
-            // Keep Gboard's mic masked during Done/Failed unless the pill sits over it, so back-to-back dictation works immediately.
+            // Keep the host mic masked during Done/Failed unless the pill sits over it, so back-to-back dictation works immediately.
             if (!idle && pillOverlaps(showBubbleFor.keyboardMic)) {
                 hideBubble()
             } else {
-                showDockedMic(showBubbleFor.keyboardMic)
+                showDockedMic(showBubbleFor.keyboardMic, showBubbleFor.isAppComposer)
             }
         } else if (placement == Prefs.PLACEMENT_FLOATING && idle) {
             showBubble(showBubbleFor)
@@ -207,11 +207,12 @@ class DictationOverlay(
         return x to y
     }
 
-    private fun showDockedMic(mic: Rect) {
-        val w = mic.width().coerceAtLeast(1)
-        val h = mic.height().coerceAtLeast(1)
-        val x = mic.left
-        val y = mic.top
+    private fun showDockedMic(mic: Rect, isAppComposer: Boolean = false) {
+        val minTouch = if (isAppComposer) px(36) else 1
+        val w = mic.width().coerceAtLeast(minTouch)
+        val h = mic.height().coerceAtLeast(minTouch)
+        val x = (mic.centerX() - w / 2).coerceAtLeast(0)
+        val y = (mic.centerY() - h / 2).coerceAtLeast(0)
         if (bubble != null && !bubbleDocked) hideBubble()
         bubble?.let { b ->
             if (b.params.x != x || b.params.y != y || b.params.width != w || b.params.height != h) {
@@ -359,10 +360,12 @@ class DictationOverlay(
         val appWindow = f?.screen?.takeIf {
             isValidFieldBounds(it.left, it.top, it.right, it.bottom, screenW, screenH)
         }
+        val anchorTop = f?.keyboardTop ?: bounds?.top ?: (screenH - px(140))
+        val anchorBottom = f?.keyboardBottom ?: bounds?.bottom ?: screenH
         val y = pillTop(
             height = estimatedHeight,
-            keyboardTop = f?.keyboardTop ?: (screenH - px(140)),
-            keyboardBottom = f?.keyboardBottom ?: screenH,
+            keyboardTop = anchorTop,
+            keyboardBottom = anchorBottom,
             fieldTop = bounds?.top,
             fieldBottom = bounds?.bottom,
             minTop = minTop,

@@ -49,8 +49,9 @@ class BentoAccessibilityService : AccessibilityService() {
     private var holdDownAt = 0L
     /** Apps where the bubble was swiped away (until another app's field is focused). */
     private var hiddenIn: String? = null
-    /** Package of the field last dictated into, and when the Done banner appeared. */
+    /** Package of the field last dictated into, whether a keyboard was up, and when the Done banner appeared. */
     private var dictatedPkg: String? = null
+    private var dictatedWithKeyboard = false
     private var doneShownAt = 0L
     private var donePkg: String? = null
 
@@ -65,6 +66,7 @@ class BentoAccessibilityService : AccessibilityService() {
         val keyboardBottom: Int? = null,
         val keyboardMic: Rect? = null,
         val fieldBounds: Rect? = null,
+        val isAppComposer: Boolean = false,
     )
 
     override fun onServiceConnected() {
@@ -72,6 +74,9 @@ class BentoAccessibilityService : AccessibilityService() {
         val g = graph
         overlay = DictationOverlay(this, g.prefs, g.dictation, onHide = { hiddenIn = _field.value?.pkg; refreshSoon(0) })
         g.wake.accessibilityChanged()
+        scope.launch {
+            g.prefs.appMicDocking.flow.collect { refreshSoon(0) }
+        }
         scope.launch {
             combine(_field, g.prefs.bubbleEnabled.flow, g.prefs.bubblePlacement.flow, g.dictation.state) { f, enabled, placement, state ->
                 val mode = if (!enabled) Prefs.PLACEMENT_OFF else placement
@@ -118,6 +123,14 @@ class BentoAccessibilityService : AccessibilityService() {
             AccessibilityEvent.TYPE_VIEW_FOCUSED, AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
             AccessibilityEvent.TYPE_WINDOWS_CHANGED, AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED -> refreshSoon(60)
             AccessibilityEvent.TYPE_VIEW_CLICKED -> refreshSoon(if (event.packageName?.toString() != _field.value?.pkg) 110 else 60)
+            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
+                if (lastKeyboardTop == null && wantAppComposerMic() &&
+                    event.packageName?.toString() != packageName &&
+                    refreshJob?.isActive != true
+                ) {
+                    refreshSoon(160)
+                }
+            }
         }
     }
 
@@ -159,7 +172,8 @@ class BentoAccessibilityService : AccessibilityService() {
             dictation.dismiss()
             return
         }
-        if (kbTop != null) {
+        val stillPresent = if (dictatedWithKeyboard) kbTop != null else f != null
+        if (stillPresent) {
             doneDismissJob?.cancel()
             doneDismissJob = null
             return
@@ -208,8 +222,17 @@ class BentoAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun wantAppComposerMic(): Boolean =
+        graph.prefs.bubbleEnabled.value &&
+            graph.prefs.bubblePlacement.value == Prefs.PLACEMENT_KEYBOARD_MIC &&
+            graph.prefs.appMicDocking.value
+
     private fun currentField(): FocusedField? {
+        if (usingBentoKeyboard()) return null // the Bento keyboard has its own mic
         val imeAndBounds = imeWindowAndBounds()
+        if (imeAndBounds == null) {
+            return if (wantAppComposerMic()) currentAppComposerField() else null
+        }
         val focus = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
         val node = focus?.takeIf { it.isEditable } ?: focus?.let(::focusedEditableIn)
             ?: lastEditable?.takeIf { it.refresh() && it.isFocused && it.isEditable }
@@ -219,8 +242,6 @@ class BentoAccessibilityService : AccessibilityService() {
         val pkg = node.packageName?.toString() ?: return null
         if (pkg == packageName) return null // Bento's own editors have their own mic
         if (hiddenIn != null && hiddenIn != pkg) hiddenIn = null
-        if (usingBentoKeyboard()) return null // the Bento keyboard has its own mic
-        if (imeAndBounds == null) { trace("no keyboard window (${windows.size} windows)"); return null }
         val (ime, rawKeyboard) = imeAndBounds
         val density = resources.displayMetrics.density
         val wantMic = graph.prefs.bubbleEnabled.value && graph.prefs.bubblePlacement.value == Prefs.PLACEMENT_KEYBOARD_MIC
@@ -238,6 +259,35 @@ class BentoAccessibilityService : AccessibilityService() {
         }
         val fieldBounds = Rect().also(node::getBoundsInScreen).takeUnless { it.isEmpty }
         return FocusedField(node, pkg, appLabel(pkg), node.hintText?.toString(), node.isMultiLine.not(), keyboard.top, screen, keyboard.bottom, inspection.mic, fieldBounds)
+    }
+
+    /** Finds a visible bottom chat/prompt composer and its inline dictation mic when no keyboard is open. */
+    private fun currentAppComposerField(): FocusedField? {
+        val appWin = windows.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_APPLICATION && it.isActive }
+            ?: return null
+        val rootPkg = runCatching { appWin.root?.packageName?.toString() }.getOrNull() ?: return null
+        if (rootPkg == packageName || rootPkg in COMPOSER_EXCLUDED_PACKAGES) return null
+        val winBounds = Rect().also(appWin::getBoundsInScreen)
+        if (winBounds.isEmpty) return null
+        val density = resources.displayMetrics.density
+        val match = AppComposerFinder.findInWindow(appWin, winBounds, density) ?: return null
+        val pkg = match.field.packageName?.toString() ?: rootPkg
+        if (pkg == packageName || pkg in COMPOSER_EXCLUDED_PACKAGES) return null
+        if (hiddenIn != null && hiddenIn != pkg) hiddenIn = null
+        trace("app composer mic in $pkg field=${match.fieldBounds} mic=${match.mic}")
+        return FocusedField(
+            node = match.field,
+            pkg = pkg,
+            appLabel = appLabel(pkg),
+            hint = match.field.hintText?.toString(),
+            singleLine = match.field.isMultiLine.not(),
+            keyboardTop = null,
+            screen = winBounds,
+            keyboardBottom = null,
+            keyboardMic = match.mic,
+            fieldBounds = match.fieldBounds,
+            isAppComposer = true,
+        )
     }
 
     /** The focused editable node anywhere in the apps' windows (bounded walk). */
@@ -280,6 +330,7 @@ class BentoAccessibilityService : AccessibilityService() {
     fun dictateIntoField(handsFree: Boolean): Boolean {
         val f = _field.value ?: currentField() ?: return false
         dictatedPkg = f.pkg
+        dictatedWithKeyboard = f.keyboardTop != null
         val inserter = TextInserter(this, f.node)
         val ctx = FieldContext(appPackage = f.pkg, appLabel = f.appLabel, hint = f.hint,
                                textBefore = inserter.textBeforeCursor(), singleLine = f.singleLine)
@@ -350,6 +401,14 @@ class BentoAccessibilityService : AccessibilityService() {
 
     companion object {
         private const val DONE_DISMISS_GRACE_MS = 250L
+
+        private val COMPOSER_EXCLUDED_PACKAGES = setOf(
+            "com.android.systemui",
+            "com.android.launcher",
+            "com.android.launcher3",
+            "com.google.android.apps.nexuslauncher",
+            "com.coloros.assistantscreen",
+        )
 
         @Volatile var instance: BentoAccessibilityService? = null
             private set
