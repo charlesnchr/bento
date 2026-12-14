@@ -49,4 +49,35 @@ class AppWidgetData(private val graph: AppGraph) : WidgetData {
     override suspend fun toggleTask(id: String) {
         graph.todo.perform { toggleComplete(listOf(id)) }
     }
+
+    override fun reading(view: String, limit: Int): ReadingList {
+        val rv = com.charles.bento.core.reading.ReadingView.fromId(view)
+        val items = graph.reading.items(rv)
+        val inProgress = items.count { it.inProgress }
+        return ReadingList(
+            title = rv.label,
+            items = items.take(limit).map { item ->
+                ReadingCard(
+                    id = item.id,
+                    title = item.title,
+                    author = item.author,
+                    source = item.source,
+                    kindLabel = item.kindLabel,
+                    isBook = item.kind == com.charles.bento.core.reading.ReadingItemKind.EBOOK,
+                    excerpt = item.excerpt,
+                    minutes = item.minutes,
+                    remainingMinutes = item.remainingMinutes,
+                    progressPercent = item.progressPercent,
+                    inProgress = item.inProgress,
+                    saved = item.saved,
+                    read = item.read,
+                )
+            },
+            inProgressCount = inProgress,
+        )
+    }
+
+    override suspend fun toggleReadingSaved(id: String) {
+        graph.reading.toggleSaved(id)
+    }
 }

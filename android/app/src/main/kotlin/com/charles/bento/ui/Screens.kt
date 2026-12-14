@@ -13,6 +13,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 object Screens {
     @Composable fun notes(modifier: Modifier, nav: NavController) = com.charles.bento.ui.notes.NotesScreen(modifier, nav)
     @Composable fun todo(modifier: Modifier, nav: NavController, action: MutableStateFlow<HomeAction?>) = com.charles.bento.ui.todo.TodoScreen(modifier, nav, action)
+    @Composable fun reading(modifier: Modifier, nav: NavController, action: MutableStateFlow<HomeAction?>) = com.charles.bento.ui.reading.ReadingScreen(modifier, nav, action)
+    @Composable fun reader(id: String, nav: NavController) = com.charles.bento.ui.reading.ReaderScreen(id, nav)
     @Composable fun voice(modifier: Modifier, nav: NavController) = com.charles.bento.ui.voice.VoiceScreen(modifier, nav)
     @Composable fun assistant(modifier: Modifier, nav: NavController, action: MutableStateFlow<HomeAction?>) = com.charles.bento.ui.assistant.AssistantScreen(modifier, nav, action)
     @Composable fun noteEditor(id: String, nav: NavController) = com.charles.bento.ui.notes.NoteEditorScreen(id, nav)

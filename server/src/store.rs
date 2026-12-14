@@ -128,7 +128,7 @@ pub const INVALID_COLLECTION: &str = "invalid collection (1-32 chars: a-z, then 
 
 /// Collections whose live bodies are JSON objects (field-clock documents). Clients drop a
 /// body they can't parse, so the server refuses one rather than store it.
-pub const JSON_BODY_COLLECTIONS: [&str; 2] = ["todos", "voice"];
+pub const JSON_BODY_COLLECTIONS: [&str; 3] = ["todos", "voice", "reading"];
 
 impl NoteIn {
     /// Validate a client note. `path_id` / `path_collection` come from the URL

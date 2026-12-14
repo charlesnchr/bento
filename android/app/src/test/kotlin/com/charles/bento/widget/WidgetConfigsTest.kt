@@ -83,11 +83,26 @@ class WidgetConfigsTest {
         assertEquals(TodoListView.Inbox, WidgetConfigs.addTo(null, projects))
     }
 
+    @Test fun readingWidgetKeepsItsOwnShelfAndForgetsOnDelete() {
+        val c = configs()
+        assertEquals("queue", c.readingView(21))
+        c.setReadingView(21, "ebooks")
+        c.setReadingView(22, "saved")
+        assertEquals("ebooks", c.readingView(21))
+        assertEquals("saved", c.readingView(22))
+        c.forget(intArrayOf(21))
+        assertEquals("queue", c.readingView(21))
+        assertEquals("saved", c.readingView(22))
+    }
+
     @Test fun updatesGoToEachReceiversOwnWidget() {
         // a notes update must never reach a tasks widget's ids (and the other way round)
         val receivers = Widgets.dataWidgets.map { it.first }
         assertEquals(receivers.distinct(), receivers)
-        assertEquals(setOf(NotesWidgetReceiver::class.java, NoteWidgetReceiver::class.java, TasksWidgetReceiver::class.java), receivers.toSet())
+        assertEquals(
+            setOf(NotesWidgetReceiver::class.java, NoteWidgetReceiver::class.java, TasksWidgetReceiver::class.java, ReadingWidgetReceiver::class.java),
+            receivers.toSet(),
+        )
         Widgets.dataWidgets.forEach { (receiver, widget) ->
             assertEquals(receiver.getDeclaredConstructor().newInstance().glanceAppWidget::class, widget()::class, receiver.simpleName)
         }

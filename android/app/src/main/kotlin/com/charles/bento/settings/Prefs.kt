@@ -44,6 +44,8 @@ class Prefs(context: Context) {
     val theme = string("ui.theme", "system") // system | graphite | paper
     val notesGrid = bool("notes.grid", false)
     val todoView = string("todo.view", "today") // inbox | today | upcoming | project:<id> | label:<name>
+    val readerFontSize = int("reading.fontSize", 17)
+    val readerSerif = bool("reading.serif", true)
 
     // Dictation
     val liveTranscription = bool("voice.live", true)

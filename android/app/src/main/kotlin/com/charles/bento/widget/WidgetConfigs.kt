@@ -22,9 +22,12 @@ class WidgetConfigs(private val get: (String) -> String?, private val put: (Stri
     fun note(appWidgetId: Int): String? = get(noteKey(appWidgetId))
     fun setNote(appWidgetId: Int, noteId: String) = set(noteKey(appWidgetId), noteId)
 
+    fun readingView(appWidgetId: Int): String = get(readingKey(appWidgetId)) ?: READING_DEFAULT
+    fun setReadingView(appWidgetId: Int, view: String) = set(readingKey(appWidgetId), view)
+
     /** Widgets removed from the home screen. */
     fun forget(appWidgetIds: IntArray) {
-        appWidgetIds.forEach { put(tasksKey(it), null); put(noteKey(it), null) }
+        appWidgetIds.forEach { put(tasksKey(it), null); put(noteKey(it), null); put(readingKey(it), null) }
         _changes.update { it + 1 }
     }
 
@@ -35,10 +38,12 @@ class WidgetConfigs(private val get: (String) -> String?, private val put: (Stri
 
     companion object {
         const val TODAY = "today"
+        const val READING_DEFAULT = "queue"
 
         // the keys the first widgets were configured under
         fun tasksKey(appWidgetId: Int) = "widget.tasks.$appWidgetId"
         fun noteKey(appWidgetId: Int) = "widget.note.$appWidgetId"
+        fun readingKey(appWidgetId: Int) = "widget.reading.$appWidgetId"
 
         /** The list a task widget shows: its stored view, or Today once its project is gone. */
         fun resolve(view: String, projectIds: Collection<String>): TodoListView =

@@ -763,3 +763,35 @@ async fn blobs() {
     let dir = srv.stop().await;
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn get_single_collection_doc_and_reading_json_validation() {
+    let srv = Server::start("reading").await;
+    let a = srv.addr;
+
+    // reading requires a JSON object body (like todos and voice)
+    let bad = json!({"updated_at": 100, "body": "plain text"}).to_string();
+    assert_eq!(http(a, "PUT", "/v1/c/reading/r1", Some(TOKEN), Some(&bad)).await.0, 400);
+
+    let item_body = json!({"type": "item", "fields": {"title": "On Reading", "progress": 0.25}, "clocks": {}}).to_string();
+    let put_item = json!({"updated_at": 100, "body": item_body}).to_string();
+    assert_eq!(http(a, "PUT", "/v1/c/reading/r1", Some(TOKEN), Some(&put_item)).await.0, 200);
+
+    // reading-content stores plain/markdown body text, fetched on demand by id
+    let put_content = json!({"updated_at": 100, "body": "# On Reading\n\nParagraph one."}).to_string();
+    assert_eq!(http(a, "PUT", "/v1/c/reading-content/r1-body", Some(TOKEN), Some(&put_content)).await.0, 200);
+
+    // GET /v1/c/{collection}/{id} returns the stored doc for its own collection only
+    let (st, v) = http(a, "GET", "/v1/c/reading-content/r1-body", Some(TOKEN), None).await;
+    assert_eq!(st, 200);
+    assert_eq!(v["doc"]["id"], "r1-body");
+    assert_eq!(v["doc"]["body"], "# On Reading\n\nParagraph one.");
+
+    assert_eq!(http(a, "GET", "/v1/c/reading/r1-body", Some(TOKEN), None).await.0, 404);
+    assert_eq!(http(a, "GET", "/v1/c/reading-content/missing", Some(TOKEN), None).await.0, 404);
+    assert_eq!(http(a, "GET", "/v1/c/BAD/r1", Some(TOKEN), None).await.0, 400);
+    assert_eq!(http(a, "GET", "/v1/c/reading-content/r1-body", None, None).await.0, 401);
+
+    let dir = srv.stop().await;
+    let _ = std::fs::remove_dir_all(dir);
+}

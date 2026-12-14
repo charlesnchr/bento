@@ -30,10 +30,30 @@ interface WidgetData {
     fun notes(limit: Int): List<NoteCard>
     fun note(id: String): NoteCard?
     fun tasks(view: String, limit: Int): TaskList
+    fun reading(view: String, limit: Int): ReadingList = ReadingList("Reading", emptyList(), 0)
     suspend fun toggleTask(id: String)
+    suspend fun toggleReadingSaved(id: String) {}
     /** Ticks or unticks the `- [ ]` item on a body line of a note. */
     suspend fun toggleChecklistItem(noteId: String, line: Int)
 }
+
+data class ReadingList(val title: String, val items: List<ReadingCard>, val inProgressCount: Int)
+
+data class ReadingCard(
+    val id: String,
+    val title: String,
+    val author: String?,
+    val source: String,
+    val kindLabel: String,
+    val isBook: Boolean,
+    val excerpt: String,
+    val minutes: Int,
+    val remainingMinutes: Int,
+    val progressPercent: Int,
+    val inProgress: Boolean,
+    val saved: Boolean,
+    val read: Boolean,
+)
 
 data class NoteCard(
     val id: String,
@@ -83,6 +103,7 @@ object Widgets {
         NotesWidgetReceiver::class.java to ::NotesWidget,
         NoteWidgetReceiver::class.java to ::NoteWidget,
         TasksWidgetReceiver::class.java to ::TasksWidget,
+        ReadingWidgetReceiver::class.java to ::ReadingWidget,
     )
 
     @Synchronized

@@ -60,6 +60,9 @@ class MainActivity : ComponentActivity() {
         const val ACTION_OPEN_TASK = "com.charles.bento.OPEN_TASK"
         const val ACTION_QUICK_ADD = "com.charles.bento.QUICK_ADD"
         const val ACTION_OPEN_TODO = "com.charles.bento.OPEN_TODO"
+        const val ACTION_OPEN_READING = "com.charles.bento.OPEN_READING"
+        const val ACTION_OPEN_LIBRARY = "com.charles.bento.OPEN_LIBRARY"
+        const val ACTION_ADD_READING = "com.charles.bento.ADD_READING"
         const val ACTION_OPEN_ASSISTANT = "com.charles.bento.OPEN_ASSISTANT"
         /** A new Hermes chat with a voice call on it (the Hermes call widget). */
         const val ACTION_NEW_CALL = "com.charles.bento.NEW_HERMES_CALL"
