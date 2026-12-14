@@ -57,6 +57,7 @@ import com.charles.bento.voice.CaptureActivity
 private val noteIdKey = ActionParameters.Key<String>("noteId")
 private val lineKey = ActionParameters.Key<Int>("line")
 private val taskIdKey = ActionParameters.Key<String>("taskId")
+private val readingIdKey = ActionParameters.Key<String>("readingId")
 
 private fun open(context: Context, action: String, id: String? = null) =
     Intent(context, MainActivity::class.java).setAction(action).apply { id?.let { putExtra(MainActivity.EXTRA_ID, it) } }
@@ -293,6 +294,272 @@ class ToggleTaskAction : ActionCallback {
         val id = parameters[taskIdKey] ?: return
         context.graph.widgetData.toggleTask(id)
         TasksWidget().update(context, glanceId)
+    }
+}
+
+// MARK: Reading library (full-page editorial reading shelf with synced progress)
+
+class ReadingWidget : GlanceAppWidget() {
+    override val sizeMode = SizeMode.Exact
+
+    override suspend fun provideGlance(context: Context, id: GlanceId) {
+        val graph = context.graph
+        val appWidgetId = GlanceAppWidgetManager(context).getAppWidgetId(id)
+        provideContent {
+            val docs by graph.reading.docs.collectAsState()
+            val configs by graph.widgetConfigs.changes.collectAsState()
+            val view = remember(configs) { graph.widgetConfigs.readingView(appWidgetId) }
+            val list = remember(docs, configs) { graph.widgetData.reading(view, 30) }
+            GlanceTheme { ReadingContent(context, appWidgetId, list) }
+        }
+    }
+}
+
+class ReadingWidgetReceiver : GlanceAppWidgetReceiver() {
+    override val glanceAppWidget: GlanceAppWidget = ReadingWidget()
+    override fun onEnabled(context: Context) { super.onEnabled(context); Widgets.scheduleSync(context) }
+    override fun onDisabled(context: Context) { super.onDisabled(context); Widgets.scheduleSync(context) }
+    override fun onDeleted(context: Context, appWidgetIds: IntArray) {
+        super.onDeleted(context, appWidgetIds)
+        context.graph.widgetConfigs.forget(appWidgetIds)
+    }
+}
+
+@Composable
+private fun ReadingContent(context: Context, appWidgetId: Int, list: ReadingList) {
+    val size = LocalSize.current
+    val tall = size.height >= 280.dp
+    val switchView = WidgetConfigActivity.intent(context, appWidgetId, WidgetConfigActivity.KIND_READING)
+    val openLibrary = actionStartActivity(open(context, MainActivity.ACTION_OPEN_LIBRARY))
+
+    WidgetSurface(onClick = openLibrary) {
+        Header(
+            title = list.title,
+            menu = true,
+            subtitle = list.items.size.takeIf { it > 0 }?.toString(),
+            onTitle = actionStartActivity(switchView),
+            buttons = listOf(
+                R.drawable.ic_w_sync to actionRunCallback<SyncReadingWidgetAction>(),
+                R.drawable.ic_w_add to actionStartActivity(open(context, MainActivity.ACTION_ADD_READING)),
+            ),
+        )
+        if (list.items.isEmpty()) {
+            Box(
+                GlanceModifier.fillMaxSize().clickable(actionStartActivity(open(context, MainActivity.ACTION_ADD_READING))),
+                contentAlignment = Alignment.Center,
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Image(
+                        ImageProvider(R.drawable.ic_w_book),
+                        "Reading library",
+                        GlanceModifier.size(30.dp),
+                        colorFilter = ColorFilter.tint(GlanceTheme.colors.onSurfaceVariant),
+                    )
+                    Spacer(GlanceModifier.height(8.dp))
+                    Text(
+                        "Your reading shelf is clear",
+                        style = TextStyle(color = GlanceTheme.colors.onSurface, fontWeight = FontWeight.Medium, fontSize = 15.sp),
+                    )
+                    Spacer(GlanceModifier.height(2.dp))
+                    Text(
+                        "Tap to add an article or sync from Bento",
+                        style = TextStyle(color = GlanceTheme.colors.onSurfaceVariant, fontSize = 12.sp),
+                    )
+                }
+            }
+            return@WidgetSurface
+        }
+
+        val hero = if (tall) list.items.firstOrNull { it.inProgress } ?: list.items.firstOrNull() else null
+        val rest = if (hero != null) list.items.drop(1) else list.items
+
+        if (hero != null) {
+            ReadingHeroCard(context, hero)
+            if (rest.isNotEmpty()) Spacer(GlanceModifier.height(10.dp))
+        }
+
+        if (rest.isNotEmpty()) {
+            LazyColumn(GlanceModifier.fillMaxSize()) {
+                items(rest, itemId = { it.id.hashCode().toLong() }) { item ->
+                    ReadingRowCard(context, item, showExcerpt = tall)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReadingHeroCard(context: Context, item: ReadingCard) {
+    val openItem = actionStartActivity(open(context, MainActivity.ACTION_OPEN_READING, item.id))
+    Column(
+        GlanceModifier
+            .fillMaxWidth()
+            .cornerRadius(18.dp)
+            .background(GlanceTheme.colors.primaryContainer)
+            .padding(horizontal = 14.dp, vertical = 12.dp)
+            .clickable(openItem),
+    ) {
+        Row(GlanceModifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                if (item.inProgress) "CONTINUE READING" else "UP NEXT",
+                maxLines = 1,
+                style = TextStyle(
+                    color = GlanceTheme.colors.primary,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 11.sp,
+                ),
+            )
+            Spacer(GlanceModifier.width(8.dp))
+            val meta = listOfNotNull(
+                item.kindLabel,
+                item.source.takeIf { it.isNotBlank() },
+            ).joinToString(" · ")
+            Text(
+                meta,
+                maxLines = 1,
+                modifier = GlanceModifier.defaultWeight(),
+                style = TextStyle(color = GlanceTheme.colors.onPrimaryContainer, fontSize = 11.sp),
+            )
+            Text(
+                if (item.inProgress) "${item.remainingMinutes}m left" else "${item.minutes} min",
+                maxLines = 1,
+                style = TextStyle(color = GlanceTheme.colors.primary, fontWeight = FontWeight.Medium, fontSize = 11.sp),
+            )
+        }
+        Spacer(GlanceModifier.height(5.dp))
+        Text(
+            item.title,
+            maxLines = 2,
+            style = TextStyle(
+                color = GlanceTheme.colors.onPrimaryContainer,
+                fontWeight = FontWeight.Bold,
+                fontSize = 16.sp,
+            ),
+        )
+        val sub = item.author?.takeIf { it.isNotBlank() } ?: item.excerpt.takeIf { it.isNotBlank() }
+        if (sub != null) {
+            Spacer(GlanceModifier.height(3.dp))
+            Text(
+                sub,
+                maxLines = 2,
+                style = TextStyle(color = GlanceTheme.colors.onPrimaryContainer, fontSize = 12.sp),
+            )
+        }
+        if (item.progressPercent > 0) {
+            Spacer(GlanceModifier.height(9.dp))
+            Row(GlanceModifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Box(GlanceModifier.defaultWeight()) {
+                    WidgetProgressBar(item.progressPercent)
+                }
+                Spacer(GlanceModifier.width(8.dp))
+                Text(
+                    "${item.progressPercent}%",
+                    maxLines = 1,
+                    style = TextStyle(
+                        color = GlanceTheme.colors.onPrimaryContainer,
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 11.sp,
+                    ),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReadingRowCard(context: Context, item: ReadingCard, showExcerpt: Boolean) {
+    val openItem = actionStartActivity(open(context, MainActivity.ACTION_OPEN_READING, item.id))
+    Column(GlanceModifier.fillMaxWidth().padding(bottom = 7.dp)) {
+        Column(
+            GlanceModifier
+                .fillMaxWidth()
+                .cornerRadius(14.dp)
+                .background(GlanceTheme.colors.secondaryContainer)
+                .padding(horizontal = 12.dp, vertical = 10.dp)
+                .clickable(openItem),
+        ) {
+            Row(GlanceModifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                val meta = listOfNotNull(
+                    item.kindLabel,
+                    item.source.takeIf { it.isNotBlank() },
+                    if (item.inProgress) "${item.remainingMinutes}m left · ${item.progressPercent}%" else "${item.minutes} min",
+                ).joinToString("  ·  ")
+                Text(
+                    meta,
+                    maxLines = 1,
+                    modifier = GlanceModifier.defaultWeight(),
+                    style = TextStyle(color = GlanceTheme.colors.onSurfaceVariant, fontSize = 11.sp),
+                )
+                Spacer(GlanceModifier.width(6.dp))
+                Image(
+                    ImageProvider(if (item.saved) R.drawable.ic_w_bookmark_filled else R.drawable.ic_w_bookmark),
+                    if (item.saved) "Saved" else "Save",
+                    GlanceModifier.size(18.dp).clickable(
+                        actionRunCallback<ToggleReadingSavedAction>(actionParametersOf(readingIdKey to item.id)),
+                    ),
+                    colorFilter = ColorFilter.tint(if (item.saved) GlanceTheme.colors.primary else GlanceTheme.colors.onSurfaceVariant),
+                )
+            }
+            Spacer(GlanceModifier.height(3.dp))
+            Text(
+                item.title,
+                maxLines = 2,
+                style = TextStyle(
+                    color = if (item.read) GlanceTheme.colors.onSurfaceVariant else GlanceTheme.colors.onSecondaryContainer,
+                    fontWeight = FontWeight.Medium,
+                    fontSize = 14.sp,
+                ),
+            )
+            if (showExcerpt && item.excerpt.isNotBlank()) {
+                Spacer(GlanceModifier.height(2.dp))
+                Text(
+                    item.excerpt,
+                    maxLines = 2,
+                    style = TextStyle(color = GlanceTheme.colors.onSurfaceVariant, fontSize = 12.sp),
+                )
+            }
+            if (item.progressPercent > 0 && !item.read) {
+                Spacer(GlanceModifier.height(7.dp))
+                WidgetProgressBar(item.progressPercent)
+            }
+        }
+    }
+}
+
+/** Crisp progress bar built from Glance segments (no bitmap needed). */
+@Composable
+private fun WidgetProgressBar(percent: Int) {
+    val filled = (percent.coerceIn(0, 100) / 10).coerceIn(if (percent > 0) 1 else 0, 10)
+    Row(
+        GlanceModifier.fillMaxWidth().height(4.dp).cornerRadius(2.dp).background(GlanceTheme.colors.surfaceVariant),
+    ) {
+        for (i in 0 until 10) {
+            Box(
+                GlanceModifier
+                    .defaultWeight()
+                    .height(4.dp)
+                    .background(if (i < filled) GlanceTheme.colors.primary else GlanceTheme.colors.surfaceVariant),
+            ) {}
+        }
+    }
+}
+
+class ToggleReadingSavedAction : ActionCallback {
+    override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
+        val id = parameters[readingIdKey] ?: return
+        context.graph.widgetData.toggleReadingSaved(id)
+        ReadingWidget().update(context, glanceId)
+    }
+}
+
+class SyncReadingWidgetAction : ActionCallback {
+    override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
+        val g = context.graph
+        if (g.sync.paired) {
+            g.sync.syncOnce()
+            g.sync.syncNow()
+        }
+        ReadingWidget().update(context, glanceId)
     }
 }
 

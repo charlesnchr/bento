@@ -26,9 +26,10 @@ class AppGraph(val app: Application) {
     init {
         if (prefs.resetPending.value) {
             // paired with another server: this phone's documents and sync state described the old one
-            listOf("notes.db", "todos.db", "voice.db").forEach(app::deleteDatabase)
-            // the notes' images too: pending uploads belong to the old server's notes
+            listOf("notes.db", "todos.db", "voice.db", com.charles.bento.reading.ReadingModule.DB_FILE).forEach(app::deleteDatabase)
+            // the notes' images and cached reading bodies too: they belong to the old server
             java.io.File(app.filesDir, com.charles.bento.notes.NotesModule.IMAGES_DIR).deleteRecursively()
+            java.io.File(app.filesDir, com.charles.bento.reading.ReadingModule.CONTENT_DIR).deleteRecursively()
             prefs.thoughtNote.value = ""
             prefs.resetPending.value = false
             prefs.flush()
@@ -56,6 +57,7 @@ class AppGraph(val app: Application) {
 
     val notes = com.charles.bento.notes.NotesModule(app, prefs, sync, http, engineDispatcher, engine)
     val todo = com.charles.bento.todo.TodoModule(app, prefs, sync, engineDispatcher)
+    val reading = com.charles.bento.reading.ReadingModule(app, prefs, sync, http, engineDispatcher)
 
     init {
         // images still to upload count as unsent changes: background sync sends them

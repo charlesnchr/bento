@@ -11,10 +11,12 @@ import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.AutoStories
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.automirrored.outlined.StickyNote2
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.AutoStories
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.automirrored.rounded.StickyNote2
@@ -52,6 +54,7 @@ import kotlinx.serialization.Serializable
 
 @Serializable data object HomeRoute
 @Serializable data class NoteRoute(val id: String)
+@Serializable data class ReaderRoute(val id: String)
 @Serializable data object SettingsRoute
 @Serializable data object TrashRoute
 @Serializable data class MeetingRoute(val id: String)
@@ -61,6 +64,7 @@ import kotlinx.serialization.Serializable
 enum class Tab(val label: String, val icon: ImageVector, val selectedIcon: ImageVector) {
     Notes("Notes", Icons.AutoMirrored.Outlined.StickyNote2, Icons.AutoMirrored.Rounded.StickyNote2),
     Todo("Todo", Icons.Outlined.CheckCircle, Icons.Rounded.CheckCircle),
+    Read("Read", Icons.Outlined.AutoStories, Icons.Rounded.AutoStories),
     Voice("Voice", Icons.Outlined.Mic, Icons.Rounded.Mic),
     Assistant("Hermes", Icons.Outlined.AutoAwesome, Icons.Rounded.AutoAwesome),
 }
@@ -69,6 +73,7 @@ enum class Tab(val label: String, val icon: ImageVector, val selectedIcon: Image
 sealed interface HomeAction {
     data object QuickAdd : HomeAction
     data object NewCall : HomeAction
+    data class AddReading(val url: String? = null) : HomeAction
     data class ShowTab(val tab: Tab) : HomeAction
 }
 
@@ -90,6 +95,7 @@ fun BentoRoot(activity: MainActivity, pendingIntent: MutableStateFlow<Intent?>) 
         val id = i.getStringExtra(MainActivity.EXTRA_ID)
         // actions that land on a tab start from the home screen, whatever was open
         if (i.action in setOf(MainActivity.ACTION_QUICK_ADD, MainActivity.ACTION_OPEN_TODO, MainActivity.ACTION_OPEN_TASK,
+                              MainActivity.ACTION_OPEN_LIBRARY, MainActivity.ACTION_ADD_READING, Intent.ACTION_SEND,
                               MainActivity.ACTION_OPEN_MEETING, MainActivity.ACTION_TOGGLE_MEETING)) {
             nav.popBackStack(HomeRoute, inclusive = false)
         }
@@ -99,10 +105,19 @@ fun BentoRoot(activity: MainActivity, pendingIntent: MutableStateFlow<Intent?>) 
                     ?: HermesLink.parse(link)?.let { hermesLink = it }
                     ?: Routes.fromLink(link)?.let { nav.navigate(it) }
             }
+            Intent.ACTION_SEND -> {
+                val shared = i.getStringExtra(Intent.EXTRA_TEXT).orEmpty()
+                val url = Regex("https?://\\S+", RegexOption.IGNORE_CASE).find(shared)?.value?.trimEnd('.', ',', ')', ']')
+                tab = Tab.Read
+                homeAction.value = HomeAction.AddReading(url)
+            }
             MainActivity.ACTION_GRANT_MIC -> micPermission.launch(Manifest.permission.RECORD_AUDIO)
             MainActivity.ACTION_WAKE_ON -> if (MainActivity.isInternal(i)) graph.wake.setEnabled(true)
             MainActivity.ACTION_OPEN_NOTE -> id?.let { nav.navigate(NoteRoute(it)) }
             MainActivity.ACTION_NEW_NOTE -> nav.navigate(NoteRoute(Routes.NEW))
+            MainActivity.ACTION_OPEN_READING -> id?.let { tab = Tab.Read; nav.navigate(ReaderRoute(it)) }
+            MainActivity.ACTION_OPEN_LIBRARY -> tab = Tab.Read
+            MainActivity.ACTION_ADD_READING -> { tab = Tab.Read; homeAction.value = HomeAction.AddReading() }
             MainActivity.ACTION_QUICK_ADD -> { tab = Tab.Todo; homeAction.value = HomeAction.QuickAdd }
             MainActivity.ACTION_OPEN_TODO -> tab = Tab.Todo
             MainActivity.ACTION_OPEN_ASSISTANT -> { nav.popBackStack(HomeRoute, inclusive = false); tab = Tab.Assistant }
@@ -143,6 +158,7 @@ fun BentoRoot(activity: MainActivity, pendingIntent: MutableStateFlow<Intent?>) 
                 when (tab) {
                     Tab.Notes -> Screens.notes(m, nav)
                     Tab.Todo -> Screens.todo(m, nav, homeAction)
+                    Tab.Read -> Screens.reading(m, nav, homeAction)
                     Tab.Voice -> Screens.voice(m, nav)
                     // the chat's composer rises with the keyboard, which covers the navigation bar
                     Tab.Assistant -> Screens.assistant(m.consumeWindowInsets(PaddingValues(bottom = padding.calculateBottomPadding())), nav, homeAction)
@@ -150,6 +166,7 @@ fun BentoRoot(activity: MainActivity, pendingIntent: MutableStateFlow<Intent?>) 
             }
         }
         composable<NoteRoute> { Screens.noteEditor(it.toRoute<NoteRoute>().id, nav) }
+        composable<ReaderRoute> { Screens.reader(it.toRoute<ReaderRoute>().id, nav) }
         composable<SettingsRoute> { SettingsScreen(nav) }
         composable<TrashRoute> { Screens.trash(nav) }
         composable<MeetingRoute> { Screens.meeting(it.toRoute<MeetingRoute>().id, nav) }
@@ -182,6 +199,7 @@ object Routes {
         if (uri.scheme != "bento") return null
         return when (uri.host) {
             "note" -> uri.lastPathSegment?.let(::NoteRoute)
+            "read" -> uri.lastPathSegment?.let(::ReaderRoute)
             "settings" -> SettingsRoute
             else -> null
         }

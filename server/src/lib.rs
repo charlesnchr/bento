@@ -235,6 +235,23 @@ async fn list_docs(
     list(st, collection, q, DOC_KEYS).await
 }
 
+async fn get_doc(
+    State(st): State<AppState>,
+    Path((collection, id)): Path<(String, String)>,
+) -> Response {
+    if !store::valid_collection(&collection) {
+        return bad_request(store::INVALID_COLLECTION);
+    }
+    if !store::valid_id(&id) {
+        return bad_request("invalid id (1-128 chars of A-Z a-z 0-9 - _ . :)");
+    }
+    match st.get_note(id).await {
+        Ok(Some(n)) if n.collection == collection => json_response(StatusCode::OK, json!({"doc": n})),
+        Ok(_) => not_found().await,
+        Err(e) => error_response(e),
+    }
+}
+
 async fn list(st: AppState, collection: String, q: SinceQuery, keys: Keys) -> Response {
     let since = match q.since.as_deref().map(str::parse::<i64>) {
         None => 0,
@@ -452,7 +469,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/notes", get(list_notes))
         .route("/v1/notes/{id}", axum::routing::put(put_note).delete(delete_note))
         .route("/v1/c/{collection}", get(list_docs))
-        .route("/v1/c/{collection}/{id}", axum::routing::put(put_doc).delete(delete_doc))
+        .route("/v1/c/{collection}/{id}", get(get_doc).put(put_doc).delete(delete_doc))
         .route("/v1/blobs/missing", axum::routing::post(missing_blobs))
         .route(
             "/v1/blobs/{hash}",

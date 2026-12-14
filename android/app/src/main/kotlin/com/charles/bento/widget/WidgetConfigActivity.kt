@@ -55,7 +55,11 @@ class WidgetConfigActivity : ComponentActivity() {
         setContent {
             val theme by graph.prefs.theme.flow.collectAsStateWithLifecycle()
             BentoTheme(theme) {
-                if (kind == KIND_NOTE) NotePicker() else ListPicker()
+                when (kind) {
+                    KIND_NOTE -> NotePicker()
+                    KIND_READING -> ReadingViewPicker()
+                    else -> ListPicker()
+                }
             }
         }
     }
@@ -93,6 +97,28 @@ class WidgetConfigActivity : ComponentActivity() {
         }
     }
 
+    @OptIn(ExperimentalMaterial3Api::class)
+    @Composable
+    private fun ReadingViewPicker() {
+        val views = com.charles.bento.core.reading.ReadingView.entries.filter {
+            it != com.charles.bento.core.reading.ReadingView.ARCHIVE
+        }
+        Scaffold(topBar = { TopAppBar(title = { Text("Choose a reading shelf") }) }) { padding ->
+            LazyColumn(Modifier.fillMaxSize().padding(padding)) {
+                items(views, key = { it.id }) { v ->
+                    Column(Modifier.fillMaxWidth().clickable {
+                        graph.widgetConfigs.setReadingView(appWidgetId, v.id)
+                        done(ReadingWidget())
+                    }) {
+                        Text(v.label, style = MaterialTheme.typography.bodyLarge,
+                             modifier = Modifier.padding(horizontal = 20.dp, vertical = 16.dp))
+                        HorizontalDivider()
+                    }
+                }
+            }
+        }
+    }
+
     /** Saved: redraw this widget (a running one redraws itself too) and close. */
     private fun done(widget: GlanceAppWidget) {
         lifecycleScope.launch {
@@ -104,13 +130,18 @@ class WidgetConfigActivity : ComponentActivity() {
 
     private fun kindFor(appWidgetId: Int): String {
         val info = AppWidgetManager.getInstance(this).getAppWidgetInfo(appWidgetId)
-        return if (info?.provider?.className == NoteWidgetReceiver::class.java.name) KIND_NOTE else KIND_TASKS
+        return when (info?.provider?.className) {
+            NoteWidgetReceiver::class.java.name -> KIND_NOTE
+            ReadingWidgetReceiver::class.java.name -> KIND_READING
+            else -> KIND_TASKS
+        }
     }
 
     companion object {
         const val EXTRA_KIND = "kind"
         const val KIND_NOTE = "note"
         const val KIND_TASKS = "tasks"
+        const val KIND_READING = "reading"
 
         /** From a widget: a fresh picker for that widget (never another widget's, left open behind the home screen). */
         fun intent(context: Context, appWidgetId: Int, kind: String): Intent =

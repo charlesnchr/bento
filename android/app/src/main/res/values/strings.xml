@@ -17,6 +17,7 @@
     <string name="widget_notes">Notes</string>
     <string name="widget_note">Note</string>
     <string name="widget_tasks">Tasks</string>
+    <string name="widget_reading">Reading</string>
     <string name="widget_capture">Capture</string>
     <string name="widget_hermes_call">Hermes call</string>
 </resources>
