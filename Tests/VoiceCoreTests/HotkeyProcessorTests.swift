@@ -37,6 +37,46 @@ import Testing
         #expect(send(.hotkeyUp, at: 2.1).intents == [])
     }
 
+    private func handsFreeStop() {
+        processor = HotkeyProcessor()
+        send(.hotkeyDown, at: 0)
+        send(.hotkeyUp, at: 0.08)
+        send(.doubleTapTimeout, at: 0.6)
+        #expect(send(.hotkeyDown, at: 2).intents == [.finalize])
+        send(.hotkeyUp, at: 2.05)
+    }
+
+    @Test func quickSecondStopTapSendsExactlyOnce() {
+        handsFreeStop()
+        #expect(send(.hotkeyDown, at: 2.15).intents.isEmpty)
+        #expect(send(.hotkeyUp, at: 2.22).intents == [.sendAfterInsert])
+        #expect(send(.hotkeyUp, at: 2.23).intents.isEmpty)
+        #expect(!processor.isSessionActive)
+        #expect(send(.hotkeyDown, at: 2.24).intents == [.begin])
+    }
+
+    @Test func lateOrInterruptedStopTapStartsFresh() {
+        handsFreeStop()
+        #expect(send(.hotkeyDown, at: 2.31).intents == [.begin])
+        for event in [HotkeyProcessor.Event.escDown, .otherKeyDown] {
+            handsFreeStop()
+            send(event, at: 2.1)
+            #expect(send(.hotkeyDown, at: 2.17).intents == [.begin])
+        }
+        handsFreeStop()
+        processor.reset()
+        #expect(send(.hotkeyDown, at: 2.17).intents == [.begin])
+    }
+
+    @Test func holdsDoNotSend() {
+        handsFreeStop()
+        send(.hotkeyDown, at: 2.15)
+        #expect(send(.hotkeyUp, at: 2.6).intents.isEmpty)
+        send(.hotkeyDown, at: 3)
+        #expect(send(.hotkeyUp, at: 4).intents == [.finalize])
+        #expect(send(.hotkeyDown, at: 4.1).intents == [.begin])
+    }
+
     @Test func defaultDoublePressFinalizesOnSecondRelease() {
         processor = HotkeyProcessor()
         send(.hotkeyDown, at: 0)

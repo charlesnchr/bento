@@ -759,6 +759,7 @@ final class DictationController {
                     if !accepted { assistant.finishRecording() }
                     return accepted
                 }
+                AccessibilityWaker.wakeIfNeeded(bundleID: context.targetAppBundleID, pid: context.targetPID)
                 return coordinator.handle(.begin, context: context)
             }
             if intent == .beginEditing, !composer.hasDraft {

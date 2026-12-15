@@ -135,6 +135,97 @@ import Testing
         }
     }
 
+    @MainActor
+    final class FakeTarget: DictationSendTarget {
+        var pid: pid_t = 42
+        var valid = true
+        var received: [String] = []
+        var returns = 0
+        var ready = true
+        func hasTextAtCaret(_ text: String) -> Bool { received.append(text); return ready }
+        func pressReturn() async { returns += 1 }
+        func stop() { valid = false }
+    }
+
+    private func stopHandsFree(target: FakeTarget, outcome: InsertionOutcome = .inserted,
+                               context: DictationContext = DictationContext(targetPID: 42)) async -> DictationCoordinator {
+        let c = makeCoordinator()
+        c.makeSendTarget = { target }
+        inserter.outcome = outcome
+        c.handle(.begin, context: context)
+        await pump()
+        c.handle(.lockIn)
+        c.handle(.finalize)
+        return c
+    }
+
+    @Test func sendBeforeOrAfterInsert() async {
+        for fast in [false, true] {
+            let target = FakeTarget()
+            let c = await stopHandsFree(target: target)
+            if fast { await settle() }
+            #expect(target.returns == 0)
+            #expect(c.handle(.sendAfterInsert))
+            await settle()
+            await pump()
+            #expect(c.state == .done(.inserted))
+            #expect(target.received == ["clean"])
+            #expect(target.returns == 1)
+            c.handle(.sendAfterInsert)
+            await pump()
+            #expect(target.returns == 1)
+        }
+    }
+
+    @Test func sendRequiresSuccessfulInsertionInTheSameEditor() async {
+        for outcome in [InsertionOutcome.frontmostChanged, .blockedSecureField, .fellBackToClipboard, .inserted] {
+            let target = FakeTarget()
+            if outcome == .inserted { target.pid = 99 }
+            let c = await stopHandsFree(target: target, outcome: outcome)
+            c.handle(.sendAfterInsert)
+            await settle()
+            await pump()
+            #expect(target.returns == 0)
+            #expect(!target.valid)
+        }
+    }
+
+    @Test func sendStopsOnActivityAndCancellation() async {
+        let target = FakeTarget()
+        target.ready = false
+        let c = await stopHandsFree(target: target)
+        c.handle(.sendAfterInsert)
+        await settle()
+        await pump()
+        #expect(!target.received.isEmpty)
+        #expect(target.returns == 0)
+        target.valid = false
+        target.ready = true
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        #expect(target.returns == 0)
+
+        let cancelled = FakeTarget()
+        let next = await stopHandsFree(target: cancelled)
+        next.handle(.sendAfterInsert)
+        next.handle(.cancel)
+        await pump()
+        #expect(cancelled.returns == 0)
+        #expect(!cancelled.valid)
+    }
+
+    @Test func sendIgnoresOtherDestinations() async {
+        for key in [\DictationContext.isAssistant, \.captureToNote, \.useComposer] {
+            var context = DictationContext(targetPID: 42)
+            context[keyPath: key] = true
+            let target = FakeTarget()
+            let c = await stopHandsFree(target: target, context: context)
+            c.handle(.sendAfterInsert)
+            await settle()
+            await pump()
+            #expect(target.returns == 0)
+        }
+    }
+
     // MARK: Tests
 
     /// Releasing the key mid-word must not clip the ending: capture carries

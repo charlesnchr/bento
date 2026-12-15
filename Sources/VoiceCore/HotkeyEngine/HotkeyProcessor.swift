@@ -62,10 +62,21 @@ public struct HotkeyProcessor {
 
     public private(set) var phase: Phase = .idle
 
+    // Stopping finalizes immediately. Remember the gesture separately so a
+    // single tap never delays transcription or leaves a phantom session.
+    private var stopDown: TimeInterval?
+    private var sendDown: TimeInterval?
+
+    mutating func interruptStopGesture() {
+        stopDown = nil
+        sendDown = nil
+    }
+
     /// Snap back to idle after the coordinator REFUSES a begin (secure field,
     /// busy) — otherwise a Space-lock on the phantom session strands the grammar
     /// in .locked and silently eats the next dictation attempt.
     public mutating func reset() {
+        interruptStopGesture()
         phase = .idle
         swallowNextUp = false
     }
@@ -98,14 +109,28 @@ public struct HotkeyProcessor {
 
         // MARK: idle
         case (.idle, .hotkeyDown):
+            if let stopDown, !swallowNextUp, now - stopDown <= HotkeyTuning.sendWindow {
+                self.stopDown = nil
+                sendDown = now
+                break
+            }
+            interruptStopGesture()
             phase = .pressed(downAt: now, sessionStartAt: now)
             swallowNextUp = false
             fx.intents = [.begin]
 
         case (.idle, .hotkeyUp):
+            if let sendDown {
+                self.sendDown = nil
+                if now - sendDown < HotkeyTuning.holdThreshold {
+                    fx.intents = [.sendAfterInsert]
+                }
+            }
             // Residual up from a press we already classified (lock stop, cancel…).
             swallowNextUp = false
 
+        case (.idle, .escDown), (.idle, .otherKeyDown):
+            interruptStopGesture()
         case (.idle, _):
             break
 
@@ -160,6 +185,7 @@ public struct HotkeyProcessor {
                 phase = .pushToTalk(sessionStartAt: startAt)
             } else {
                 // A delayed timer must not turn a late stop into a double-tap.
+                stopDown = now
                 phase = .idle
                 swallowNextUp = true
                 fx.intents = [.finalize]
@@ -206,6 +232,7 @@ public struct HotkeyProcessor {
 
         // MARK: locked (hands-free)
         case (.locked, .hotkeyDown):
+            stopDown = now
             phase = .idle
             swallowNextUp = true
             fx.intents = [.finalize]

@@ -31,6 +31,8 @@ public final class DictationCoordinator: ObservableObject {
     /// "Delete All History" should also forget the paste-last buffer — a user
     /// wiping their words expects them gone from everywhere we hold them.
     public func clearLastResult() {
+        directSend?.cancel()
+        directSend = nil
         lastResult = nil
         lastDictation = nil
         editingSessions.clear()
@@ -116,6 +118,8 @@ public final class DictationCoordinator: ObservableObject {
     /// The in-flight transcription task — cancelled when the user cancels the
     /// session (audit L8: Esc previously left the network work running).
     private var inFlightTask: Task<Void, Never>?
+    private var directSend: DictationSend?
+    var makeSendTarget: () -> DictationSendTarget? = { FocusedEditor() }
 
     /// Folder of the live session, if any — Delete All must not sweep it (audit L7).
     public var activeSessionFolder: URL? { session?.folder }
@@ -267,7 +271,13 @@ public final class DictationCoordinator: ObservableObject {
         case .finalize:
             finalizeSession()
             return true
+        case .sendAfterInsert:
+            guard let directSend else { return false }
+            directSend.arm(makeTarget: makeSendTarget)
+            return true
         case .cancel:
+            directSend?.cancel()
+            directSend = nil
             cancelSession(hint: nil)
             return true
         case .shortTapHint:
@@ -576,10 +586,12 @@ public final class DictationCoordinator: ObservableObject {
 
     private func finalizeSession() {
         guard session != nil else { return }
+        let handsFree = state == .recording(locked: true)
         // The machine decides first; side effects only on an ACCEPTED finalize
         // (same pattern as cancelSession, audit #10). A second stop while a
         // session is in flight must not stop capture or clobber meta.
         guard apply(.finalize) else { return }
+        if handsFree { directSend = DictationSend() }
         stopCapTimers()
         // Hand the engine off and release it immediately: stop() now drains the
         // HAL's in-flight buffer (~50ms mean of real speech) and tears the graph
@@ -777,6 +789,7 @@ public final class DictationCoordinator: ObservableObject {
         let pipelineSeconds = Date().timeIntervalSince(startedAt)
         switch insertionOutcome {
         case .inserted:
+            directSend?.didInsert(outcome.cleanedTranscript, context: context)
             var chain = context.editingSession ?? EditingSession(seed: outcome.cleanedTranscript, now: now())
             if context.editingSession != nil {
                 chain.append(instruction: outcome.rawTranscript, revision: outcome.cleanedTranscript, now: now())
@@ -939,6 +952,10 @@ public final class DictationCoordinator: ObservableObject {
         guard let next = DictationStateMachine.transition(state, on: event) else {
             Log.session.debug("ignored event \(String(describing: event), privacy: .public) in \(String(describing: self.state), privacy: .public)")
             return false
+        }
+        if next == .warming || (next.isTerminal && next != .done(.inserted)) {
+            directSend?.cancel()
+            directSend = nil
         }
         state = next
         Log.session.info("state → \(String(describing: next), privacy: .public)")

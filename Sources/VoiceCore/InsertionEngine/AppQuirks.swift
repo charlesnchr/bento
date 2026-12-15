@@ -34,6 +34,7 @@ public enum AppQuirks {
     public static let needsManualAccessibility: Set<String> = [
         "com.tinyspeck.slackmacgap",
         "com.microsoft.VSCode",
+        "com.t3tools.t3code",
         "com.todesktop.230313mzl4w4u92", // Cursor
         "com.exafunction.windsurf",
         "com.hnc.Discord",
