@@ -638,7 +638,17 @@ struct MeetingsSettingsView: View {
 
     var body: some View {
         let _ = revision.value
+        let route = MeetingRoute()
         Form {
+            if route.dedicated {
+                Section("Transcription") {
+                    if route.runtime.config != nil {
+                        Text("Vertex AI handles meeting audio and notes. Dictation uses its own settings.")
+                    } else {
+                        Text("Check meeting-runtime.json and restart Bento. Meetings will record locally without transcription.")
+                    }
+                }
+            }
             Section {
                 MicrophoneRow()
             } header: {

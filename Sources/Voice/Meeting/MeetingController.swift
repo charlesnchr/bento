@@ -3,8 +3,7 @@ import BentoCore
 import Combine
 import VoiceCore
 
-/// App-side glue for meeting recording: builds the recorder from the same
-/// transport configuration dictation uses, keeps a dictation out of the
+/// App-side glue for meeting recording: builds the recorder, keeps a dictation out of the
 /// meeting's notes, and owns the widget, the notes windows and the library.
 ///
 /// Deliberately beside `DictationController`, not inside it. The two share the
@@ -16,6 +15,7 @@ final class MeetingController: ObservableObject {
     /// built far from here and only needs to read.
     static weak var current: MeetingController?
 
+    private let services: MeetingServices
     let recorder: MeetingRecorder
     /// Meetings whose capture is over but whose notes are still being finished.
     @Published private(set) var finishing: [MeetingProcessor] = []
@@ -43,10 +43,13 @@ final class MeetingController: ObservableObject {
 
     /// `recorder` is injectable so the whole controller can be driven by fakes.
     init(coordinator: DictationCoordinator, recorder: MeetingRecorder? = nil) {
+        let route = MeetingRoute()
+        let services = route.services
+        self.services = services
         self.recorder = recorder ?? MeetingRecorder(
-            services: Self.makeServices(),
+            services: services,
             makeAudioSource: { MeetingCapture(captureSystemAudio: SettingsStore().meetingCaptureSystemAudio) },
-            makeLiveSession: Self.makeLiveSessionFactory()
+            makeLiveSession: Self.makeLiveSessionFactory(route)
         )
         self.recorder.onNotice = { [weak self] message in self?.onNotice?(message) }
         widget = MeetingWidgetController(controller: self)
@@ -103,41 +106,16 @@ final class MeetingController: ObservableObject {
         recorder.setMicMuted((dictationCapturing || assistantCallActive) && SettingsStore().meetingExcludesDictation)
     }
 
-    // MARK: - Transport, mirroring DictationController
-
-    private static func makeServices() -> MeetingServices {
-        switch VertexRuntimeConfig.state() {
-        case .configured(let config) where config.isDirect:
-            let models = GeminiMeetingModels(client: GeminiClient(apiKey: { config.bifrostKey }))
-            return MeetingServices(batch: models, text: models)
-        case .configured(let config):
-            // The verbatim Vertex route has no text model behind it: the notes
-            // are the raw transcript with dictionary corrections, unsummarized.
-            return MeetingServices(batch: VertexTranscriptionService(config: config), text: nil)
-        case .invalid:
-            return MeetingServices(batch: nil, text: nil)
-        case .notConfigured:
-            let models = GeminiMeetingModels(client: GeminiClient(apiKey: { APIKeyStore.loadAPIKey() }))
-            return MeetingServices(batch: models, text: models)
-        }
-    }
-
     /// Live for meetings follows the transport, not the dictation Live toggle or
     /// its failure streak: a meeting without Live is transcribed from the
     /// recording every few minutes instead, which is slower but loses nothing.
-    private static func makeLiveSessionFactory() -> (@MainActor () -> MeetingLiveSession?)? {
-        let state = VertexRuntimeConfig.state()
-        let vertex = state.config
-        if state.isRequested, vertex?.isDirect != true { return nil }
+    private static func makeLiveSessionFactory(_ route: MeetingRoute) -> (@MainActor () -> MeetingLiveSession?)? {
+        guard route.supportsLive else { return nil }
         return {
-            if SettingsStore().transcriptionEngine.helperModel != nil { return nil }
-            if vertex == nil, SettingsStore().usesLegacyTranscribeEndpoint { return nil }
-            guard let key = vertex?.bifrostKey ?? APIKeyStore.loadAPIKey(), !key.isEmpty else { return nil }
-            let model = vertex?.isDirect == true ? "gemini-3.5-transcribe-live-preview" : "gemini-transcribe-live-1"
+            guard let connection = route.liveConnection() else { return nil }
             return MeetingLiveSession(
-                transport: WebSocketTransport(apiKey: { key },
-                                              endpoint: vertex?.liveEndpoint ?? URL(string: WebSocketTransport.endpoint)!),
-                setupFrame: MeetingLiveProtocol.setupFrame(model: model, vocabulary: DictionaryStore().sanitizedVocabulary())
+                transport: WebSocketTransport(apiKey: { connection.key }, endpoint: connection.endpoint),
+                setupFrame: MeetingLiveProtocol.setupFrame(model: connection.model, vocabulary: DictionaryStore().sanitizedVocabulary())
             )
         }
     }
@@ -285,7 +263,7 @@ final class MeetingController: ObservableObject {
                 for document in documents {
                     // The library may already hold an idle copy; this one supersedes it.
                     self.loaded[document.meta.id] = nil
-                    let processor = MeetingProcessor(document: document, services: Self.makeServices())
+                    let processor = MeetingProcessor(document: document, services: self.services)
                     self.track(processor, recovered: true)
                     Task { await processor.finish() }
                 }
@@ -302,7 +280,7 @@ final class MeetingController: ObservableObject {
         let document = MeetingStore.load(folder: item.folder)
             ?? MeetingDocument(folder: item.folder, meta: MeetingMeta(id: item.id, startedAt: item.startedAt),
                                transcript: MeetingTranscript())
-        let processor = MeetingProcessor(document: document, services: Self.makeServices())
+        let processor = MeetingProcessor(document: document, services: self.services)
         loaded[item.id] = processor
         return processor
     }
