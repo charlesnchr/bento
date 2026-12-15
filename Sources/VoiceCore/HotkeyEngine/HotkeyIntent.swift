@@ -25,6 +25,8 @@ public enum HotkeyIntent: Equatable, Sendable {
     case lockIn
     /// Hold released (or stop requested while locked) — finalize and transcribe.
     case finalize
+    /// A second short tap on the hands-free stop. Never starts a new recording.
+    case sendAfterInsert
     /// Esc — cancel the session (audio still saved per retention policy).
     case cancel
     /// Single short tap with no second tap — cancel quietly and show the
@@ -43,6 +45,8 @@ public enum HotkeyTuning {
     /// double-tap. Loosened after dogfood (0.35 → 0.5); the gesture is opt-in now —
     /// the timing-free hands-free path is Space-while-holding.
     public static let doubleTapWindow: TimeInterval = 0.50
+    /// Measured down to down. Sending needs a more deliberate pair than locking.
+    public static let sendWindow: TimeInterval = 0.30
     /// A non-hotkey keystroke within this window of session start aborts as accidental.
     public static let interruptionWindow: TimeInterval = 1.0
 }

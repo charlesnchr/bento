@@ -48,6 +48,26 @@ import Testing
         #expect(try JSONDecoder().decode(HotkeyKey.self, from: data) == .optionF17)
     }
 
+    @Test func optionF17PairAtStopDoesNotRestartOrSendOnRepeat() {
+        let engine = EventTapEngine(key: .optionF17)
+        var intents: [HotkeyIntent] = []
+        engine.onIntent = { intents.append($0) }
+        func edge(_ down: Bool, _ time: Double) {
+            let event = keyEvent(f17, down: down, flags: .maskAlternate)
+            #expect(engine.handleForTesting(type: down ? .keyDown : .keyUp, event: event, at: time) == nil)
+        }
+        edge(true, 0)
+        #expect(engine.handleForTesting(type: .keyDown, event: keyEvent(49, down: true), at: 0.1) == nil)
+        edge(false, 0.2)
+        edge(true, 2)
+        edge(true, 2.02)
+        edge(false, 2.06)
+        #expect(intents == [.begin, .lockIn, .finalize])
+        edge(true, 2.17)
+        edge(false, 2.23)
+        #expect(intents == [.begin, .lockIn, .finalize, .sendAfterInsert])
+    }
+
     @Test func optionF17DownAndUpDriveHoldWithoutRepeatedBegin() {
         let engine = EventTapEngine(key: .optionF17)
         var intents: [HotkeyIntent] = []

@@ -94,6 +94,7 @@ public final class EventTapEngine {
         // strand the session (reachable via any settings write re-applying
         // hotkey config mid-hold).
         if key != newKey {
+            processor.interruptStopGesture()
             key = newKey
             keyIsDown = false
             swallowOptionF17KeyUp = false
@@ -296,6 +297,11 @@ public final class EventTapEngine {
                 return Unmanaged.passUnretained(event)
             }
             lock.lock()
+            // Typing, Escape and the separate editing/assistant shortcuts
+            // break a pair even while the recording grammar is already idle.
+            if key != .optionF17 || keyCode != 64 || !event.flags.contains(.maskAlternate) {
+                processor.interruptStopGesture()
+            }
             if keyCode == 79, assistantToggleDown || assistantCallDown {
                 lock.unlock()
                 return nil
@@ -343,6 +349,7 @@ public final class EventTapEngine {
                 editingGesture = keyCode == 79
                 swallowOptionF17KeyUp = false
                 let fx = processor.handle(.hotkeyDown, at: now)
+                if editingGesture { processor.interruptStopGesture() }
                 lock.unlock()
                 apply(fx)
                 return nil
@@ -449,6 +456,7 @@ public final class EventTapEngine {
             return false
         }
         meetingToggleDown = true
+        processor.interruptStopGesture()
         lock.unlock()
         onMeetingToggle?()
         return true
