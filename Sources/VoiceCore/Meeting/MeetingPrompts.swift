@@ -258,9 +258,12 @@ public protocol MeetingTextGenerating: Sendable {
 public struct GeminiMeetingModels: MeetingBatchTranscribing, MeetingTextGenerating {
     private let client: GeminiClient
     private let config: @Sendable () -> GeminiConfig
+    private let vertex: VertexRuntimeConfig?
 
-    public init(client: GeminiClient, config: @escaping @Sendable () -> GeminiConfig = { SettingsStore().geminiConfig }) {
+    public init(client: GeminiClient, vertex: VertexRuntimeConfig? = nil,
+                config: @escaping @Sendable () -> GeminiConfig = { SettingsStore().geminiConfig }) {
         self.client = client
+        self.vertex = vertex
         self.config = config
     }
 
@@ -268,12 +271,12 @@ public struct GeminiMeetingModels: MeetingBatchTranscribing, MeetingTextGenerati
         let config = config()
         return try await client.transcribeInteraction(
             audio: flac, model: config.transcribeModel, endpoint: config.endpoint, mode: .verbatim,
-            customVocabulary: vocabulary, deadline: TimeoutPolicy.overallDeadline(audioDuration: durationSeconds)
+            customVocabulary: vocabulary, deadline: TimeoutPolicy.overallDeadline(audioDuration: durationSeconds),
+            vertex: vertex
         )
     }
 
-    /// The dictation cleanup call, so meetings use whichever model dictation is
-    /// configured (and the local helper permits) for text. Summaries ask for
+    /// Use the meeting route for cleanup and notes alike. Summaries ask for
     /// JSON in the prompt; `parseSummary` tolerates fences and stray prose.
     public func generate(prompt: String, json: Bool, deadline: TimeInterval) async throws -> String {
         let config = config()

@@ -304,9 +304,10 @@ public actor GeminiClient {
         endpoint: URL,
         mode: TranscriptionMode,
         customVocabulary: [String],
-        deadline: TimeInterval
+        deadline: TimeInterval,
+        vertex: VertexRuntimeConfig? = VertexRuntimeConfig.state().config
     ) async throws -> String {
-        if let vertex = VertexRuntimeConfig.state().config, vertex.isDirect, endpoint == vertex.bifrostBaseURL {
+        if let vertex, vertex.isDirect, endpoint == vertex.bifrostBaseURL {
             var audioConfig: [String: Any] = ["mode": mode.rawValue.uppercased()]
             if !customVocabulary.isEmpty { audioConfig["customVocabulary"] = customVocabulary }
             return try await generateContent(body: [

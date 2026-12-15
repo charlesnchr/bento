@@ -58,6 +58,24 @@ Restart Bento after creating the runtime file or switching between it and an
 API key: the transport is chosen at launch. Model lists and other fields are
 read on use.
 
+## Use Vertex only for meetings on a Mac
+
+Keep the Gemini key in Bento and leave `voice-runtime.json` absent. Follow the
+setup above with `~/.config/bento/meeting-runtime.json` as the direct helper
+configuration. For the install step, run
+
+```sh
+BENTO_VOICE_RUNTIME="$HOME/.config/bento/meeting-runtime.json" scripts/voice-helper.sh install
+defaults write com.charles.bento meetingVertexEnabled -bool true
+```
+
+Restart Bento. Settings → Meetings identifies the separate route. Both live
+channels, audio uploaded to fill gaps, retries, cleanup and summaries use the
+meeting helper. If the configuration is missing or invalid, Bento keeps the
+recording locally for retry and never uses the dictation key for it. To restore
+the shared route, run `defaults delete com.charles.bento meetingVertexEnabled`
+and restart Bento.
+
 ## Assistant
 
 The chat window runs `hermes-acp.py` with Hermes's own Python
