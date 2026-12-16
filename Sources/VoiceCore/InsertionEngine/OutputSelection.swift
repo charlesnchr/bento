@@ -15,7 +15,7 @@ public enum OutputSelection {
         }
     }
 
-    public static func capture(targetPID: pid_t?, diagnose: Bool = false) -> Snapshot? {
+    private static func focusedEditor(targetPID: pid_t?, diagnose: Bool) -> AXUIElement? {
         func report(_ status: String) {
             if diagnose { SelectionDiagnostics.record(status, targetPID: targetPID) }
         }
@@ -33,7 +33,14 @@ public enum OutputSelection {
             report("capture.focusUnavailable:\(focusError.rawValue)")
             return nil
         }
-        let element = editableRoot(unsafeDowncast(ref as AnyObject, to: AXUIElement.self))
+        return editableRoot(unsafeDowncast(ref as AnyObject, to: AXUIElement.self))
+    }
+
+    public static func capture(targetPID: pid_t?, diagnose: Bool = false) -> Snapshot? {
+        func report(_ status: String) {
+            if diagnose { SelectionDiagnostics.record(status, targetPID: targetPID) }
+        }
+        guard let element = focusedEditor(targetPID: targetPID, diagnose: diagnose) else { return nil }
         guard let value = value(element) else {
             report("capture.valueUnavailable")
             return nil
@@ -50,6 +57,31 @@ public enum OutputSelection {
         }
         report("capture.ready")
         return Snapshot(element: element, value: value, range: range)
+    }
+
+    static func confirmsDictation(_ text: String, targetPID: pid_t) -> Bool {
+        guard let element = focusedEditor(targetPID: targetPID, diagnose: false),
+              let value = value(element) else { return false }
+        let caret = range(element)
+        if caret == nil {
+            // Some web editors expose the selection as text but omit its offsets.
+            var selected: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(element, kAXSelectedTextAttribute as CFString, &selected) == .success,
+                  (selected as? String) == "" else { return false }
+        }
+        return matchesDictation(text, value: value, caret: caret)
+    }
+
+    static func matchesDictation(_ text: String, value: String, caret: CFRange?) -> Bool {
+        if let caret {
+            guard caret.length == 0 else { return false }
+            if recentOutputRange(text, value: value, selection: caret) != nil { return true }
+            guard caret.location == value.utf16.count else { return false }
+        }
+        // Rich text fields can rewrite spaces and paragraph breaks on paste.
+        // Accept that only for a whole draft, never a partial match.
+        let words = text.split(whereSeparator: \.isWhitespace)
+        return !words.isEmpty && value.split(whereSeparator: \.isWhitespace) == words
     }
 
     public static func selectedText(targetPID: pid_t?) -> String? {
