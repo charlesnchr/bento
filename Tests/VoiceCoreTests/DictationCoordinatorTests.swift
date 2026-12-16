@@ -177,6 +177,20 @@ import Testing
         }
     }
 
+    @Test func sendWaitsForSlowEditorAndPressesReturnOnce() async throws {
+        let target = FakeTarget()
+        target.ready = false
+        let c = await stopHandsFree(target: target)
+        c.handle(.sendAfterInsert)
+        await settle()
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(target.returns == 0)
+        target.ready = true
+        for _ in 0..<30 where target.valid { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(target.returns == 1)
+        #expect(!target.valid)
+    }
+
     @Test func sendRequiresSuccessfulInsertionInTheSameEditor() async {
         for outcome in [InsertionOutcome.frontmostChanged, .blockedSecureField, .fellBackToClipboard, .inserted] {
             let target = FakeTarget()

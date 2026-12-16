@@ -36,7 +36,13 @@ public enum AccessibilityWaker {
         Task.detached(priority: .utility) {
             let app = AXUIElementCreateApplication(pid)
             AXUIElementSetMessagingTimeout(app, 1.5)
-            AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+            if AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue) != .success {
+                // Chrome can reject the Electron switch. Request focus while the
+                // user is speaking and allow another warm-up next session.
+                var focus: CFTypeRef?
+                AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &focus)
+                _ = lock.withLock { woken.remove(pid) }
+            }
         }
     }
 }

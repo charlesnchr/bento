@@ -44,10 +44,11 @@ final class DictationSend {
             defer { target.stop() }
             // Cmd-V being posted is not a receipt. Some editors take a few
             // frames to expose the pasted words at the caret.
-            for _ in 0..<12 {
+            let deadline = ContinuousClock.now + .seconds(1)
+            while ContinuousClock.now < deadline {
                 guard !Task.isCancelled, target.valid else { return }
                 if target.hasTextAtCaret(text) {
-                    if !Task.isCancelled, target.valid { await target.pressReturn() }
+                    if !Task.isCancelled, target.valid, ContinuousClock.now < deadline { await target.pressReturn() }
                     return
                 }
                 try? await Task.sleep(nanoseconds: 30_000_000)
@@ -82,8 +83,7 @@ struct FocusedEditor: DictationSendTarget {
     func stop() { activity.stop() }
 
     func hasTextAtCaret(_ text: String) -> Bool {
-        guard let snapshot = OutputSelection.capture(targetPID: pid), snapshot.range.length == 0 else { return false }
-        return OutputSelection.recentOutputRange(text, value: snapshot.value, selection: snapshot.range) != nil
+        OutputSelection.confirmsDictation(text, targetPID: pid)
     }
 
     func pressReturn() async {

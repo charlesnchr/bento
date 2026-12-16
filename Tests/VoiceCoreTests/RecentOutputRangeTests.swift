@@ -25,6 +25,21 @@ import Testing
         OutputSelection.recentOutputRange(text, value: value, selection: CFRange(location: location, length: length))
     }
 
+    @Test func sendRecognisesAWholeWebDraftWithReformattedWhitespace() {
+        let draft = "hello\u{a0}world\n\nagain"
+        let end = CFRange(location: draft.utf16.count, length: 0)
+        #expect(OutputSelection.matchesDictation("hello world\nagain", value: draft, caret: end))
+        #expect(OutputSelection.matchesDictation("hello world\nagain", value: draft, caret: nil))
+        #expect(!OutputSelection.matchesDictation("again", value: draft, caret: nil))
+        #expect(!OutputSelection.matchesDictation("hello world", value: draft, caret: end))
+    }
+
+    @Test func sendRejectsSelectionAndMovedCaretEvenForAnExactDraft() {
+        #expect(!OutputSelection.matchesDictation("hello", value: "hello", caret: CFRange(location: 0, length: 5)))
+        #expect(!OutputSelection.matchesDictation("hello", value: "hello", caret: CFRange(location: 2, length: 0)))
+        #expect(!OutputSelection.matchesDictation("hello", value: "hello", caret: CFRange(location: 6, length: 0)))
+    }
+
     @Test func findsOutputEndingAtCaret() {
         let found = range("hello world", in: "Note: hello world", at: 17)
         #expect(found?.location == 6)
