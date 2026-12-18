@@ -4,6 +4,7 @@ import android.Manifest
 import android.appwidget.AppWidgetManager
 import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -17,6 +18,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -76,6 +79,7 @@ import androidx.navigation.NavController
 import com.charles.bento.BuildConfig
 import com.charles.bento.core.sync.SyncState
 import com.charles.bento.graph
+import com.charles.bento.settings.AppMic
 import com.charles.bento.settings.Pairing
 import com.charles.bento.ui.DictionaryRoute
 import com.charles.bento.ui.ModesRoute
@@ -86,7 +90,9 @@ import com.google.android.gms.common.moduleinstall.ModuleInstallRequest
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -310,7 +316,9 @@ private fun TriggersSection(context: Context, tick: Int) {
     val bubble by prefs.bubbleEnabled.flow.collectAsStateWithLifecycle()
     val rawPlacement by prefs.bubblePlacement.flow.collectAsStateWithLifecycle()
     val placement = if (!bubble) com.charles.bento.settings.Prefs.PLACEMENT_OFF else rawPlacement
-    val appMicDocking by prefs.appMicDocking.flow.collectAsStateWithLifecycle()
+    val appMic by prefs.appMic.flow.collectAsStateWithLifecycle()
+    val overrides by prefs.appMicOverrides.flow.collectAsStateWithLifecycle()
+
     val size by prefs.bubbleSize.flow.collectAsStateWithLifecycle()
     val autoStart by prefs.keyboardAutoStart.flow.collectAsStateWithLifecycle()
     val autoReturn by prefs.keyboardAutoReturn.flow.collectAsStateWithLifecycle()
@@ -341,10 +349,10 @@ private fun TriggersSection(context: Context, tick: Int) {
             prefs.keyboardAutoReturn.value = it
         }
         SettingsRow(
-            "On-screen mic",
+            "With keyboard",
             when {
                 !a11y -> "Turn on Bento dictation in Accessibility below"
-                placement == com.charles.bento.settings.Prefs.PLACEMENT_KEYBOARD_MIC -> "Docks Bento's mic over Gboard's mic (and in-app composer mics when enabled). Tap to talk, hold for push-to-talk"
+                placement == com.charles.bento.settings.Prefs.PLACEMENT_KEYBOARD_MIC -> "Tap Gboard’s mic to dictate with Bento or hold to talk"
                 placement == com.charles.bento.settings.Prefs.PLACEMENT_FLOATING -> "Draggable bubble beside the keyboard. Drag to the bottom edge to hide it in that app"
                 else -> "Hidden. Use the Bento keyboard or a held key"
             },
@@ -368,15 +376,28 @@ private fun TriggersSection(context: Context, tick: Int) {
                 ) { Text(label) }
             }
         }
-        if (placement == com.charles.bento.settings.Prefs.PLACEMENT_KEYBOARD_MIC && a11y) {
-            SwitchRow(
-                "Dock on app mic buttons",
-                appMicDocking,
-                "Also replace the mic inside chat composers (ChatGPT, Claude, T3 Code) when the keyboard is closed",
-                enabled = a11y,
-            ) { prefs.appMicDocking.value = it }
+        SettingsRow(
+            "Without keyboard",
+            "Auto docks on the app’s mic when available and floats otherwise. Drag to move. Long press either mic to change just that app.",
+            Icons.Rounded.Mic,
+        )
+        SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
+            AppMic.entries.forEachIndexed { i, mode ->
+                SegmentedButton(
+                    selected = mode == appMic,
+                    enabled = a11y,
+                    onClick = { prefs.appMic.value = mode },
+                    shape = SegmentedButtonDefaults.itemShape(i, AppMic.entries.size),
+                ) { Text(when (mode) {
+                    AppMic.AUTO -> "Auto"
+                    AppMic.DOCK -> "Dock"
+                    else -> mode.label
+                }) }
+            }
         }
-        if (placement == com.charles.bento.settings.Prefs.PLACEMENT_FLOATING && a11y) {
+        AppMicSettings(context, appMic, overrides)
+        if (a11y && (placement == com.charles.bento.settings.Prefs.PLACEMENT_FLOATING ||
+                appMic == AppMic.AUTO || appMic == AppMic.FLOAT || overrides.values.any { it == AppMic.FLOAT || it == AppMic.AUTO })) {
             SliderRow("Bubble size", size.toFloat(), 40f..72f, "$size dp") { prefs.bubbleSize.value = it.toInt() }
         }
         SwitchRow("Hold ${keyName(holdKey)} to talk", hold, "Over a text field; a short press still changes the volume",
@@ -397,6 +418,65 @@ private fun TriggersSection(context: Context, tick: Int) {
         }
         SwitchRow("Haptics", haptics) { prefs.haptics.value = it }
         SwitchRow("Sounds", sounds) { prefs.sounds.value = it }
+    }
+}
+
+@Composable
+private fun AppMicSettings(context: Context, default: AppMic, overrides: Map<String, AppMic>) {
+    var picking by remember { mutableStateOf(false) }
+    var editing by remember { mutableStateOf<Pair<String, String>?>(null) }
+    val pm = context.packageManager
+    fun label(pkg: String) = when (pkg) {
+        "com.google.android.apps.bard" -> "Gemini"
+        "com.google.android.googlequicksearchbox" -> "Google (also hosts Gemini)"
+        else -> runCatching { pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString() }.getOrDefault(pkg)
+    }
+
+    SettingsRow("Choose an app", "Override the setting for when the keyboard is closed", onClick = { picking = true })
+    overrides.toSortedMap().forEach { (pkg, mode) ->
+        val name = remember(pkg) { label(pkg) }
+        SettingsRow(name, mode.label, onClick = { editing = pkg to name })
+    }
+    if (picking) {
+        var apps by remember { mutableStateOf<List<Pair<String, String>>?>(null) }
+        LaunchedEffect(Unit) {
+            apps = withContext(Dispatchers.IO) {
+                val launch = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                pm.queryIntentActivities(launch, 0).map { it.activityInfo.packageName }.distinct()
+                    .filter { it != context.packageName }.map { it to label(it) }.sortedBy { it.second.lowercase() }
+            }
+        }
+        AlertDialog(
+            onDismissRequest = { picking = false },
+            title = { Text("Choose an app") },
+            text = {
+                if (apps == null) LinearProgressIndicator()
+                else LazyColumn {
+                    items(apps.orEmpty()) { app ->
+                        SettingsRow(app.second, iconColumn = false, onClick = { picking = false; editing = app })
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { picking = false }) { Text("Cancel") } },
+        )
+    }
+    editing?.let { (pkg, name) ->
+        AlertDialog(
+            onDismissRequest = { editing = null },
+            title = { Text(name) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    (listOf(null) + AppMic.entries).forEach { choice ->
+                        SettingsRow(choice?.label ?: "Use default (${default.label})", iconColumn = false,
+                            onClick = {
+                                context.graph.prefs.setMicFor(pkg, choice)
+                                editing = null
+                            })
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { editing = null }) { Text("Cancel") } },
+        )
     }
 }
 

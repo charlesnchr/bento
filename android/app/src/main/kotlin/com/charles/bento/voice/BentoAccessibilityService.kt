@@ -12,6 +12,7 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import com.charles.bento.graph
+import com.charles.bento.settings.AppMic
 import com.charles.bento.settings.Prefs
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
@@ -25,11 +26,10 @@ import kotlinx.coroutines.launch
 
 /**
  * System-wide dictation without switching keyboards (like Wispr Flow and Whisperian on
- * Android): a mic bubble appears while the keyboard is up over a text field, holding
+ * Android): a mic appears over a keyboard or beside an editable field, holding
  * Volume Down talks into that field, and the text is inserted where the cursor is.
  *
- * Reads only the focused field (its text, hint and type) and which app it belongs to,
- * for insertion and the cleanup model's context; nothing is stored.
+ * Uses the selected editor for insertion and the cleanup model's context.
  */
 class BentoAccessibilityService : AccessibilityService() {
     private val scope = MainScope()
@@ -75,14 +75,20 @@ class BentoAccessibilityService : AccessibilityService() {
         overlay = DictationOverlay(this, g.prefs, g.dictation, onHide = { hiddenIn = _field.value?.pkg; refreshSoon(0) })
         g.wake.accessibilityChanged()
         scope.launch {
-            g.prefs.appMicDocking.flow.collect { refreshSoon(0) }
+            combine(g.prefs.appMic.flow, g.prefs.appMicOverrides.flow, g.prefs.bubbleEnabled.flow,
+                g.prefs.bubblePlacement.flow, g.prefs.bubbleSize.flow) { _, _, _, _, _ -> Unit }
+                .collect { refreshSoon(0) }
         }
         scope.launch {
             combine(_field, g.prefs.bubbleEnabled.flow, g.prefs.bubblePlacement.flow, g.dictation.state) { f, enabled, placement, state ->
-                val mode = if (!enabled) Prefs.PLACEMENT_OFF else placement
+                val mode = when {
+                    f?.isAppComposer == true -> if (f.keyboardMic == null) Prefs.PLACEMENT_FLOATING else Prefs.PLACEMENT_KEYBOARD_MIC
+                    !enabled -> Prefs.PLACEMENT_OFF
+                    else -> placement
+                }
                 val showFor = when {
                     mode == Prefs.PLACEMENT_OFF -> null
-                    mode == Prefs.PLACEMENT_FLOATING && f?.pkg == hiddenIn -> null
+                    mode == Prefs.PLACEMENT_FLOATING && f?.isAppComposer != true && f?.pkg == hiddenIn -> null
                     mode == Prefs.PLACEMENT_KEYBOARD_MIC && f?.keyboardMic == null -> null
                     else -> f
                 }
@@ -223,16 +229,14 @@ class BentoAccessibilityService : AccessibilityService() {
     }
 
     private fun wantAppComposerMic(): Boolean =
-        graph.prefs.bubbleEnabled.value &&
-            graph.prefs.bubblePlacement.value == Prefs.PLACEMENT_KEYBOARD_MIC &&
-            graph.prefs.appMicDocking.value
+        graph.prefs.appMic.value != AppMic.OFF || graph.prefs.appMicOverrides.value.values.any { it != AppMic.OFF }
 
     private fun currentField(): FocusedField? {
-        if (usingBentoKeyboard()) return null // the Bento keyboard has its own mic
         val imeAndBounds = imeWindowAndBounds()
         if (imeAndBounds == null) {
             return if (wantAppComposerMic()) currentAppComposerField() else null
         }
+        if (usingBentoKeyboard()) return null // the Bento keyboard has its own mic
         val focus = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
         val node = focus?.takeIf { it.isEditable } ?: focus?.let(::focusedEditableIn)
             ?: lastEditable?.takeIf { it.refresh() && it.isFocused && it.isEditable }
@@ -261,20 +265,21 @@ class BentoAccessibilityService : AccessibilityService() {
         return FocusedField(node, pkg, appLabel(pkg), node.hintText?.toString(), node.isMultiLine.not(), keyboard.top, screen, keyboard.bottom, inspection.mic, fieldBounds)
     }
 
-    /** Finds a visible bottom chat/prompt composer and its inline dictation mic when no keyboard is open. */
+    /** Finds a visible editor in the active app while the keyboard is closed. */
     private fun currentAppComposerField(): FocusedField? {
         val appWin = windows.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_APPLICATION && it.isActive }
             ?: return null
         val rootPkg = runCatching { appWin.root?.packageName?.toString() }.getOrNull() ?: return null
         if (rootPkg == packageName || rootPkg in COMPOSER_EXCLUDED_PACKAGES) return null
+        val mode = graph.prefs.micFor(rootPkg)
+        if (mode == AppMic.OFF) return null
         val winBounds = Rect().also(appWin::getBoundsInScreen)
         if (winBounds.isEmpty) return null
         val density = resources.displayMetrics.density
-        val match = AppComposerFinder.findInWindow(appWin, winBounds, density) ?: return null
-        val pkg = match.field.packageName?.toString() ?: rootPkg
-        if (pkg == packageName || pkg in COMPOSER_EXCLUDED_PACKAGES) return null
+        val match = AppComposerFinder.findInWindow(appWin, winBounds, density, mode) ?: return null
+        if (match.field.packageName?.toString()?.let { it != rootPkg } == true) return null
+        val pkg = rootPkg
         if (hiddenIn != null && hiddenIn != pkg) hiddenIn = null
-        trace("app composer mic in $pkg field=${match.fieldBounds} mic=${match.mic}")
         return FocusedField(
             node = match.field,
             pkg = pkg,
@@ -328,7 +333,11 @@ class BentoAccessibilityService : AccessibilityService() {
 
     /** Starts a dictation into the focused field (bubble tap, held key). */
     fun dictateIntoField(handsFree: Boolean): Boolean {
-        val f = _field.value ?: currentField() ?: return false
+        val shown = _field.value
+        val f = if (shown?.isAppComposer == true) {
+            // A tap may race an app switch or focus change during the event debounce.
+            currentField()?.takeIf { it.pkg == shown.pkg && it.node == shown.node } ?: return false
+        } else shown ?: currentField() ?: return false
         dictatedPkg = f.pkg
         dictatedWithKeyboard = f.keyboardTop != null
         val inserter = TextInserter(this, f.node)

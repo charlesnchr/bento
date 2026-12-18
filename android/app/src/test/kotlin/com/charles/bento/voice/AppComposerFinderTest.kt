@@ -1,6 +1,8 @@
 package com.charles.bento.voice
 
 import android.text.InputType
+import com.charles.bento.settings.AppMic
+import com.charles.bento.settings.Prefs
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
@@ -30,6 +32,37 @@ class AppComposerFinderTest {
         visible, clickable, editable, password, inputType, enabled,
     )
 
+    private fun find(nodes: List<AppComposerFinder.AppNode>, mode: AppMic = AppMic.AUTO) =
+        AppComposerFinder.findComposerMatch(nodes, 0, 0, 1080, 2354, d, mode)
+
+    @Test fun migratesKeyboardChoicesOnce() {
+        assertEquals(AppMic.AUTO, AppMic.initial(true, Prefs.PLACEMENT_KEYBOARD_MIC, true))
+        assertEquals(AppMic.OFF, AppMic.initial(true, Prefs.PLACEMENT_KEYBOARD_MIC, false))
+        assertEquals(AppMic.FLOAT, AppMic.initial(true, Prefs.PLACEMENT_FLOATING, true))
+        assertEquals(AppMic.OFF, AppMic.initial(false, Prefs.PLACEMENT_KEYBOARD_MIC, true))
+        assertEquals(AppMic.OFF, AppMic.initial(true, Prefs.PLACEMENT_OFF, true))
+    }
+
+    @Test fun floatsOnASingleEditorWithoutAMicOrKeyboard() {
+        val editor = node(0, 40, 200, 1040, 2000, editable = true)
+        assertEquals(AppComposerFinder.MatchIndex(0, null), find(listOf(editor)))
+        assertNull(find(listOf(editor), AppMic.DOCK))
+        assertNull(find(listOf(editor), AppMic.OFF))
+        assertNull(find(listOf(editor.copy(visible = false))))
+        assertNull(find(listOf(editor.copy(enabled = false))))
+        assertNull(find(listOf(editor.copy(password = true))))
+        assertNull(find(listOf(editor.copy(inputType = InputType.TYPE_CLASS_NUMBER))))
+        assertNull(find(listOf(editor.copy(top = 2400, bottom = 2500))))
+    }
+
+    @Test fun onlyFloatsOnAnUnambiguousField() {
+        val first = node(0, 40, 200, 1040, 300, editable = true)
+        val second = node(1, 40, 500, 1040, 600, editable = true)
+        assertNull(find(listOf(first, second)))
+        assertEquals(AppComposerFinder.MatchIndex(1, null), find(listOf(first, second.copy(focused = true))))
+        assertNull(find(listOf(first, second.copy(focused = true, password = true))))
+    }
+
     @Test fun findsT3CodeComposerMic() {
         val nodes = listOf(
             node(0, 40, 2130, 1040, 2260, clickable = false), // composer pill container
@@ -41,6 +74,9 @@ class AppComposerFinderTest {
         )
         val hit = AppComposerFinder.findComposerMatch(nodes, 0, 0, 1080, 2354, d)
         assertEquals(AppComposerFinder.MatchIndex(fieldIndex = 2, micIndex = 4), hit)
+        assertEquals(hit, find(nodes))
+        assertEquals(AppComposerFinder.MatchIndex(2, null), find(nodes, AppMic.FLOAT))
+        assertNull(find(nodes, AppMic.OFF))
     }
 
     @Test fun findsChatGptDictateMicAndSkipsVoiceModeButton() {

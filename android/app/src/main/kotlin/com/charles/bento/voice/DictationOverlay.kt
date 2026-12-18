@@ -23,6 +23,9 @@ import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -69,6 +72,7 @@ import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.charles.bento.settings.AppMic
 import com.charles.bento.settings.Prefs
 import com.charles.bento.ui.ComposeWindowOwner
 import com.charles.bento.ui.LiveTranscript
@@ -96,6 +100,8 @@ class DictationOverlay(
     private val density: Float get() = context.resources.displayMetrics.density
     private var bubble: Window? = null
     private var bubbleDocked = false
+    private var menu: Window? = null
+    private var draggingBubble = false
     private var pill: Window? = null
     private var field: BentoAccessibilityService.FocusedField? = null
     private var lastBubbleFor: BentoAccessibilityService.FocusedField? = null
@@ -111,6 +117,9 @@ class DictationOverlay(
         state: DictationState,
         placement: String = Prefs.PLACEMENT_FLOATING,
     ) {
+        if (showBubbleFor?.pkg != field?.pkg || showBubbleFor?.isAppComposer != true || state !is DictationState.Idle) {
+            hideMenu()
+        }
         field = current
         lastBubbleFor = showBubbleFor
         lastPlacement = placement
@@ -126,6 +135,8 @@ class DictationOverlay(
         placement: String,
     ) {
         val busy = state is DictationState.Listening || state is DictationState.Processing
+        // Keep the touch target attached until a push-to-talk gesture receives its up event.
+        if (holdingMic && state is DictationState.Listening) return
         if (showBubbleFor == null || busy) {
             hideBubble()
             return
@@ -161,6 +172,7 @@ class DictationOverlay(
     }
 
     fun destroy() {
+        hideMenu()
         lastBubbleFor = null
         hideBubble()
         hidePill()
@@ -196,15 +208,81 @@ class DictationOverlay(
 
     // MARK: Bubble
 
+    private fun hideMenu() {
+        remove(menu)
+        menu = null
+    }
+
+    private var holdingMic = false
+
+    private fun startHold() {
+        if (field?.isAppComposer == true) {
+            configureApp()
+        } else {
+            holdingMic = dictation.startFromBubble(handsFree = false)
+            if (holdingMic) hapticStart()
+        }
+    }
+
+    private fun endHold() {
+        if (holdingMic) {
+            holdingMic = false
+            dictation.stop()
+        }
+    }
+
+    private fun configureApp() {
+        val f = field?.takeIf { it.isAppComposer } ?: return
+        hideMenu()
+        if (prefs.haptics.value) bubble?.view?.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        val params = baseParams(Gravity.CENTER).apply {
+            width = minOf(px(300), f.screen.width())
+        }
+        menu = window(params) {
+            Surface(shape = RoundedCornerShape(22.dp), tonalElevation = 8.dp) {
+                Column(Modifier.verticalScroll(rememberScrollState()).padding(16.dp)) {
+                    Text(f.appLabel ?: f.pkg, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text("When the keyboard is closed", style = MaterialTheme.typography.bodySmall)
+                    val selected = prefs.appMicOverrides.value[f.pkg]
+                    (listOf(null) + AppMic.entries).forEach { mode ->
+                        TextButton(
+                            onClick = {
+                                prefs.setMicFor(f.pkg, mode)
+                                hideMenu()
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            if (selected == mode) Icon(Icons.Rounded.Check, "Selected")
+                            Text(mode?.label ?: "Use default (${prefs.appMic.value.label})")
+                        }
+                    }
+                    TextButton(onClick = ::hideMenu, modifier = Modifier.align(Alignment.End)) { Text("Cancel") }
+                }
+            }
+        }
+    }
+
     private fun bubblePosition(f: BentoAccessibilityService.FocusedField, size: Int): Pair<Int, Int> {
+        val left = f.screen.left
+        val top = f.screen.top
         val w = f.screen.width().takeIf { it > 0 } ?: context.resources.displayMetrics.widthPixels
         val h = f.screen.height().takeIf { it > 0 } ?: context.resources.displayMetrics.heightPixels
-        val maxY = (f.keyboardTop ?: (h - px(320))) - size - px(10)
+        val minY = top + px(24)
+        val maxY = ((f.keyboardTop ?: (top + h - px(32))) - size - px(10)).coerceAtLeast(minY)
+        val maxX = (left + w - size).coerceAtLeast(left)
+        if (f.isAppComposer) {
+            val saved = prefs.getString("voice.position.${f.pkg}")?.split(',')
+            val fx = saved?.getOrNull(0)?.toFloatOrNull()
+            val fy = saved?.getOrNull(1)?.toFloatOrNull()
+            val x = fx?.let { left + (it * w).roundToInt() } ?: (maxX - px(10))
+            val y = fy?.let { top + (it * h).roundToInt() } ?: (top + (h * 0.62f).roundToInt())
+            return x.coerceIn(left, maxX) to y.coerceIn(minY, maxY)
+        }
         val fx = prefs.bubbleX.value
         val fy = prefs.bubbleY.value
-        val x = if (fx < 0) w - size - px(10) else (fx * w).roundToInt().coerceIn(0, w - size)
-        val y = if (fy < 0) maxY else (fy * h).roundToInt().coerceIn(px(24), maxY)
-        return x to y
+        val x = if (fx < 0) maxX - px(10) else (fx * w).roundToInt()
+        val y = if (fy < 0) maxY else (fy * h).roundToInt()
+        return x.coerceIn(left, maxX) to y.coerceIn(minY, maxY)
     }
 
     private fun showDockedMic(mic: Rect, isAppComposer: Boolean = false) {
@@ -236,8 +314,8 @@ class DictationOverlay(
         bubble = window(params) {
             DockedMic(
                 onTap = { dictation.startFromBubble(handsFree = true) },
-                onHoldStart = { if (dictation.startFromBubble(handsFree = false)) hapticStart() },
-                onHoldEnd = { dictation.stop() },
+                onHoldStart = ::startHold,
+                onHoldEnd = ::endHold,
             )
         }
         bubbleDocked = true
@@ -245,7 +323,8 @@ class DictationOverlay(
 
     private fun showBubble(f: BentoAccessibilityService.FocusedField) {
         if (bubble != null && bubbleDocked) hideBubble()
-        val size = px(prefs.bubbleSize.value)
+        if (draggingBubble) return
+        val size = px(prefs.bubbleSize.value + 12) // includes the shadow padding
         val (x, y) = bubblePosition(f, size)
         bubble?.let { b ->
             if (b.params.x != x || b.params.y != y) {
@@ -254,21 +333,36 @@ class DictationOverlay(
             }
             return
         }
-        val params = baseParams(Gravity.TOP or Gravity.START).apply { this.x = x; this.y = y }
+        val params = baseParams(Gravity.TOP or Gravity.START).apply {
+            this.x = x
+            this.y = y
+            fitInsetsTypes = 0
+        }
         var b: Window? = null
         b = window(params) {
             Bubble(
                 sizeDp = prefs.bubbleSize.value,
                 onTap = { dictation.startFromBubble(handsFree = true) },
-                onHoldStart = { if (dictation.startFromBubble(handsFree = false)) hapticStart() },
-                onHoldEnd = { dictation.stop() },
+                onHoldStart = ::startHold,
+                onHoldEnd = ::endHold,
                 onDrag = { dx, dy ->
                     val bw = b ?: return@Bubble
+                    draggingBubble = true
                     bw.params.x += dx.roundToInt(); bw.params.y += dy.roundToInt()
                     runCatching { wm.updateViewLayout(bw.view, bw.params) }
                 },
                 onDragEnd = {
                     val bw = b ?: return@Bubble
+                    draggingBubble = false
+                    val current = field ?: return@Bubble
+                    if (current.isAppComposer) {
+                        val r = current.screen
+                        val fx = (bw.params.x - r.left) / r.width().toFloat()
+                        val fy = (bw.params.y - r.top) / r.height().toFloat()
+                        prefs.putString("voice.position.${current.pkg}", "${fx.coerceIn(0f, 1f)},${fy.coerceIn(0f, 1f)}")
+                        showBubble(current)
+                        return@Bubble
+                    }
                     val screenW = context.resources.displayMetrics.widthPixels.toFloat()
                     val screenH = context.resources.displayMetrics.heightPixels.toFloat()
                     if (bw.params.y > screenH - px(90)) {
@@ -290,6 +384,7 @@ class DictationOverlay(
     }
 
     private fun hideBubble() {
+        draggingBubble = false
         remove(bubble)
         bubble = null
         bubbleDocked = false
@@ -498,19 +593,13 @@ private fun DockedMic(
                 awaitEachGesture {
                     val down = awaitFirstDown()
                     pressed = true
-                    val up = try {
-                        withTimeout(350) { waitForUpOrCancellation() }
+                    try {
+                        if (withTimeout(350) { waitForUpOrCancellation() } != null) onTap()
                     } catch (_: androidx.compose.ui.input.pointer.PointerEventTimeoutCancellationException) {
-                        null
-                    }
-                    if (up == null) {
                         onHoldStart()
-                        waitForUpOrCancellation()
+                        try { waitForUpOrCancellation() } finally { onHoldEnd() }
+                    } finally {
                         pressed = false
-                        onHoldEnd()
-                    } else {
-                        pressed = false
-                        onTap()
                     }
                     down.consume()
                 }
@@ -561,16 +650,21 @@ private fun Bubble(
                     pressed = true
                     var dragging = false
                     var holding = false
-                    val downAt = down.uptimeMillis
+                    val deadline = down.uptimeMillis + viewConfiguration.longPressTimeoutMillis
+                    var elapsed = down.uptimeMillis
                     while (true) {
-                        val event = awaitPointerEvent()
-                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                        if (!dragging && !holding && change.uptimeMillis - downAt > 350) {
+                        val event = if (dragging || holding) awaitPointerEvent() else {
+                            withTimeoutOrNull((deadline - elapsed).coerceAtLeast(1L)) { awaitPointerEvent() }
+                        }
+                        if (event == null) {
                             holding = true
                             onHoldStart()
+                            continue
                         }
-                        val delta = change.positionChange()
-                        if (!holding && (dragging || abs(delta.x) + abs(delta.y) > viewConfiguration.touchSlop / 2)) {
+                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                        elapsed = change.uptimeMillis
+                        val delta = if (dragging) change.positionChange() else change.position - down.position
+                        if (!holding && (dragging || delta.getDistance() > viewConfiguration.touchSlop)) {
                             dragging = true
                             onDrag(delta.x, delta.y)
                             change.consume()
