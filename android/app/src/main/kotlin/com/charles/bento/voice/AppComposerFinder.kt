@@ -3,6 +3,7 @@ package com.charles.bento.voice
 import android.graphics.Rect
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
+import com.charles.bento.settings.AppMic
 import kotlin.math.abs
 
 /**
@@ -33,6 +34,7 @@ object AppComposerFinder {
         val password: Boolean,
         val inputType: Int,
         val enabled: Boolean,
+        val focused: Boolean = false,
     ) {
         val width: Int get() = right - left
         val height: Int get() = bottom - top
@@ -40,16 +42,16 @@ object AppComposerFinder {
         val centerY: Int get() = (top + bottom) / 2
     }
 
-    data class MatchIndex(val fieldIndex: Int, val micIndex: Int)
+    data class MatchIndex(val fieldIndex: Int, val micIndex: Int?)
 
     data class ComposerMatch(
         val field: AccessibilityNodeInfo,
         val fieldBounds: Rect,
-        val mic: Rect,
+        val mic: Rect?,
     )
 
-    /** Walks [appWindow] once and returns a composer text field + inline dictation mic if present. */
-    fun findInWindow(appWindow: AccessibilityWindowInfo, winBounds: Rect, density: Float): ComposerMatch? {
+    /** Walks [appWindow] once and selects a text field and optional mic in the same snapshot. */
+    fun findInWindow(appWindow: AccessibilityWindowInfo, winBounds: Rect, density: Float, mode: AppMic): ComposerMatch? {
         val root = runCatching { appWindow.root }.getOrNull() ?: return null
         val refs = ArrayList<AccessibilityNodeInfo>(128)
         val nodes = ArrayList<AppNode>(128)
@@ -71,7 +73,7 @@ object AppComposerFinder {
                         bottom = bounds.bottom,
                         viewId = n.viewIdResourceName,
                         desc = n.contentDescription?.toString(),
-                        text = n.text?.toString(),
+                        text = if (n.isEditable || mode == AppMic.FLOAT) null else n.text?.toString(),
                         hint = n.hintText?.toString(),
                         className = n.className?.toString(),
                         visible = n.isVisibleToUser,
@@ -80,35 +82,22 @@ object AppComposerFinder {
                         password = n.isPassword,
                         inputType = n.inputType,
                         enabled = n.isEnabled,
+                        focused = n.isFocused,
                     ),
                 )
             }
             for (i in 0 until n.childCount) n.getChild(i)?.let(queue::addLast)
         }
-        val hit = findComposerMatch(nodes, winBounds.left, winBounds.top, winBounds.right, winBounds.bottom, density)
-        if (hit == null) {
-            // Diagnostic trace (metadata only, never user text) to catch apps whose composer mic uses an unexpected label.
-            val sampleField = nodes.firstOrNull { it.visible && it.enabled && it.editable && !it.password }
-            if (sampleField != null) {
-                val rowSlack = (36f * density).toInt()
-                val siblings = nodes.filter {
-                    it.visible && !it.editable && it.index != sampleField.index &&
-                        it.centerY in (sampleField.top - rowSlack)..(sampleField.bottom + rowSlack) &&
-                        it.width in (16f * density).toInt()..(80f * density).toInt()
-                }.take(8).joinToString(" | ") {
-                    "id=${it.viewId?.substringAfter(":id/", it.viewId)} desc=${it.desc} clk=${it.clickable} [${it.left},${it.top}-${it.right},${it.bottom}]"
-                }
-                android.util.Log.d("BentoA11y", "composer without mic match: field=[${sampleField.left},${sampleField.top}-${sampleField.right},${sampleField.bottom}] siblings={$siblings}")
-            }
-            return null
-        }
+        val hit = findComposerMatch(nodes, winBounds.left, winBounds.top, winBounds.right, winBounds.bottom, density, mode)
+            ?: return null
+        if (seen >= MAX_NODES && queue.isNotEmpty() && hit.micIndex == null && !nodes[hit.fieldIndex].focused) return null
         val fieldNode = refs[hit.fieldIndex]
         val fieldBox = nodes[hit.fieldIndex]
-        val micBox = nodes[hit.micIndex]
+        val micBox = hit.micIndex?.let(nodes::get)
         return ComposerMatch(
             field = fieldNode,
             fieldBounds = Rect(fieldBox.left, fieldBox.top, fieldBox.right, fieldBox.bottom),
-            mic = Rect(micBox.left, micBox.top, micBox.right, micBox.bottom),
+            mic = micBox?.let { Rect(it.left, it.top, it.right, it.bottom) },
         )
     }
 
@@ -120,7 +109,9 @@ object AppComposerFinder {
         winRight: Int,
         winBottom: Int,
         density: Float,
+        mode: AppMic = AppMic.DOCK,
     ): MatchIndex? {
+        if (mode == AppMic.OFF) return null
         val winW = winRight - winLeft
         val winH = winBottom - winTop
         if (winW <= 0 || winH <= 0 || density <= 0f) return null
@@ -133,14 +124,26 @@ object AppComposerFinder {
         val rowSlackY = (30f * density).toInt()
         val edgeSlack = (6f * density).toInt()
 
-        val fields = nodes.filter { n ->
-            n.visible && n.enabled && n.editable && !n.password &&
-                isDictatableInputType(n.inputType) &&
-                n.width >= minFieldW && n.height in minFieldH..maxFieldH &&
+        // A focused editor wins, including when its type rules out dictation.
+        // Without focus or an associated mic, never guess between fields.
+        val editors = nodes.filter { n ->
+            n.visible && n.editable && n.width > 0 && n.height > 0 &&
+                n.right > winLeft && n.left < winRight && n.bottom > winTop && n.top < winBottom
+        }
+        val focused = editors.firstOrNull { it.focused }
+        val candidates = if (focused == null) editors else listOf(focused)
+        val eligible = candidates.filter { it.enabled && !it.password && isDictatableInputType(it.inputType) }
+        val floating = if (mode != AppMic.DOCK && candidates.size == 1) {
+            eligible.singleOrNull()?.let { MatchIndex(it.index, null) }
+        } else null
+        if (mode == AppMic.FLOAT) return floating
+
+        val fields = eligible.filter { n ->
+            n.width >= minFieldW && n.height in minFieldH..maxFieldH &&
                 n.left >= winLeft - edgeSlack && n.right <= winRight + edgeSlack &&
                 n.top >= winTop - edgeSlack && n.bottom <= winBottom + edgeSlack
         }
-        if (fields.isEmpty()) return null
+        if (fields.isEmpty()) return floating
 
         val mics = nodes.filter { n ->
             n.visible && n.enabled && !n.editable &&
@@ -150,9 +153,10 @@ object AppComposerFinder {
                 !isExcluded(n.viewId, n.desc, n.text) &&
                 (descMatches(n.desc) || descMatches(n.text) || idMatches(n.viewId))
         }
-        if (mics.isEmpty()) return null
+        if (mics.isEmpty()) return floating
 
         var best: MatchIndex? = null
+        var bestY = Int.MIN_VALUE
         var bestScore = Int.MIN_VALUE
         val bottomBandTop = winTop + (winH * 0.55f).toInt()
 
@@ -183,13 +187,14 @@ object AppComposerFinder {
                 score -= dyDp * 2
 
                 if (best == null || score > bestScore ||
-                    (score == bestScore && mic.centerY > nodes[best.micIndex].centerY)) {
+                    (score == bestScore && mic.centerY > bestY)) {
                     best = MatchIndex(field.index, mic.index)
                     bestScore = score
+                    bestY = mic.centerY
                 }
             }
         }
-        return best
+        return best ?: floating
     }
 
     private val EXCLUDED_PHRASES = listOf(

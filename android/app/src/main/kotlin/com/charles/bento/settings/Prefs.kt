@@ -57,10 +57,31 @@ class Prefs(context: Context) {
     val language = string("voice.language", "")
     val activeMode = string("voice.mode", "")
     val bubbleEnabled = bool("voice.bubble", true)
-    /** Where the accessibility mic sits: "keyboard_mic" (docked over Gboard's mic), "floating" (draggable bubble), or "off". */
+    /** With the keyboard open: "keyboard_mic" (docked over Gboard's mic), "floating" (draggable bubble), or "off". */
     val bubblePlacement = string("voice.bubblePlacement", PLACEMENT_KEYBOARD_MIC)
-    /** Also dock Bento's mic over in-app composer mic buttons (ChatGPT, Claude, T3 Code, etc.) when no keyboard is open. */
-    val appMicDocking = bool("voice.appMicDocking", true)
+    // Snapshot the old combined setting once. Subsequent keyboard changes must leave app mics alone.
+    private val initialMic = AppMic.initial(bubbleEnabled.value, bubblePlacement.value, sp.getBoolean("voice.appMicDocking", true))
+    val appMic = Pref("voice.appMic", initialMic, {
+        val saved = sp.getString("voice.appMic", null)
+        AppMic.entries.firstOrNull { it.name == saved } ?: initialMic
+    }) { e, mode -> e.putString("voice.appMic", mode.name) }.also {
+        prefs[it.key] = it
+        if (!sp.contains(it.key)) it.value = initialMic
+    }
+    val appMicOverrides = Pref("voice.appMicOverrides", AppMic.initialOverrides, {
+        sp.getStringSet("voice.appMicOverrides", null)?.mapNotNull { entry ->
+            AppMic.entries.firstOrNull { it.name == entry.substringAfter('=') }?.let { entry.substringBefore('=') to it }
+        }?.toMap() ?: AppMic.initialOverrides
+    }) { e, rules -> e.putStringSet("voice.appMicOverrides", rules.map { "${it.key}=${it.value.name}" }.toSet()) }
+        .also { prefs[it.key] = it }
+
+    fun micFor(pkg: String) = appMicOverrides.value[pkg] ?: appMic.value
+
+    fun setMicFor(pkg: String, mode: AppMic?) {
+        val rules = appMicOverrides.value
+        appMicOverrides.value = if (mode == null) rules - pkg else rules + (pkg to mode)
+    }
+
     val bubbleSize = int("voice.bubbleSize", 52) // dp
     val bubbleX = float("voice.bubbleX", -1f) // fraction of screen width; -1 = default corner
     val bubbleY = float("voice.bubbleY", -1f)
