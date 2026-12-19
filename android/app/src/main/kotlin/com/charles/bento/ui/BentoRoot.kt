@@ -6,33 +6,25 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.consumeWindowInsets
-import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.StickyNote2
+import androidx.compose.material.icons.automirrored.rounded.StickyNote2
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.AutoStories
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Mic
-import androidx.compose.material.icons.automirrored.outlined.StickyNote2
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.AutoStories
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Mic
-import androidx.compose.material.icons.automirrored.rounded.StickyNote2
-import androidx.compose.material3.Icon
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.compose.NavHost
@@ -40,11 +32,12 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
 import com.charles.bento.MainActivity
-import com.charles.bento.graph
 import com.charles.bento.core.assistant.HermesLink
+import com.charles.bento.graph
 import com.charles.bento.settings.Pairing
 import com.charles.bento.ui.settings.HermesLinkDialog
 import com.charles.bento.ui.settings.PairingDialog
+import com.charles.bento.ui.settings.SettingsPage
 import com.charles.bento.ui.settings.SettingsScreen
 import com.charles.bento.ui.settings.UpdatePrompt
 import com.charles.bento.ui.settings.WelcomeSheet
@@ -55,7 +48,7 @@ import kotlinx.serialization.Serializable
 @Serializable data object HomeRoute
 @Serializable data class NoteRoute(val id: String)
 @Serializable data class ReaderRoute(val id: String)
-@Serializable data object SettingsRoute
+@Serializable data class SettingsRoute(val page: SettingsPage? = null)
 @Serializable data object TrashRoute
 @Serializable data class MeetingRoute(val id: String)
 @Serializable data object DictionaryRoute
@@ -63,8 +56,8 @@ import kotlinx.serialization.Serializable
 
 enum class Tab(val label: String, val icon: ImageVector, val selectedIcon: ImageVector) {
     Notes("Notes", Icons.AutoMirrored.Outlined.StickyNote2, Icons.AutoMirrored.Rounded.StickyNote2),
-    Todo("Todo", Icons.Outlined.CheckCircle, Icons.Rounded.CheckCircle),
-    Read("Read", Icons.Outlined.AutoStories, Icons.Rounded.AutoStories),
+    Todo("Tasks", Icons.Outlined.CheckCircle, Icons.Rounded.CheckCircle),
+    Read("Library", Icons.Outlined.AutoStories, Icons.Rounded.AutoStories),
     Voice("Voice", Icons.Outlined.Mic, Icons.Rounded.Mic),
     Assistant("Hermes", Icons.Outlined.AutoAwesome, Icons.Rounded.AutoAwesome),
 }
@@ -133,41 +126,38 @@ fun BentoRoot(activity: MainActivity, pendingIntent: MutableStateFlow<Intent?>) 
                     else -> graph.meetings.start()
                 }
             }
-            MainActivity.ACTION_OPEN_UPDATES -> { graph.updater.offerAgain(); nav.navigate(SettingsRoute) }
+            MainActivity.ACTION_OPEN_UPDATES -> { graph.updater.offerAgain(); nav.navigate(SettingsRoute(SettingsPage.Updates)) }
         }
     }
 
     NavHost(nav, startDestination = HomeRoute, enterTransition = { fadeIn() }, exitTransition = { fadeOut() }) {
         composable<HomeRoute> {
-            Scaffold(
-                bottomBar = {
-                    NavigationBar {
-                        Tab.entries.forEach { t ->
-                            NavigationBarItem(
-                                selected = tab == t,
-                                onClick = { tab = t },
-                                icon = { Icon(if (tab == t) t.selectedIcon else t.icon, contentDescription = null) },
-                                label = { Text(t.label) },
-                            )
-                        }
+            val tabs = rememberSaveableStateHolder()
+            BentoFrame(tab, onTab = { tab = it }, onSettings = { nav.navigate(SettingsRoute()) }) { modifier ->
+                tabs.SaveableStateProvider(tab.name) {
+                    when (tab) {
+                        Tab.Notes -> Screens.notes(modifier, nav)
+                        Tab.Todo -> Screens.todo(modifier, nav, homeAction)
+                        Tab.Read -> Screens.reading(modifier, nav, homeAction)
+                        Tab.Voice -> Screens.voice(modifier, nav)
+                        Tab.Assistant -> Screens.assistant(modifier, nav, homeAction)
                     }
-                },
-            ) { padding ->
-                // each tab draws its own top bar (with the status bar inset); this only reserves the navigation bar
-                val m = Modifier.padding(bottom = padding.calculateBottomPadding())
-                when (tab) {
-                    Tab.Notes -> Screens.notes(m, nav)
-                    Tab.Todo -> Screens.todo(m, nav, homeAction)
-                    Tab.Read -> Screens.reading(m, nav, homeAction)
-                    Tab.Voice -> Screens.voice(m, nav)
-                    // the chat's composer rises with the keyboard, which covers the navigation bar
-                    Tab.Assistant -> Screens.assistant(m.consumeWindowInsets(PaddingValues(bottom = padding.calculateBottomPadding())), nav, homeAction)
                 }
             }
         }
         composable<NoteRoute> { Screens.noteEditor(it.toRoute<NoteRoute>().id, nav) }
         composable<ReaderRoute> { Screens.reader(it.toRoute<ReaderRoute>().id, nav) }
-        composable<SettingsRoute> { SettingsScreen(nav) }
+        composable<SettingsRoute> { entry ->
+            BentoFrame(null, onTab = {
+                tab = it
+                nav.popBackStack(HomeRoute, inclusive = false)
+            }, onSettings = {
+                // Re-selecting Settings on the rail returns to the full directory, even from a shortcut.
+                nav.navigate(SettingsRoute()) { popUpTo<SettingsRoute> { inclusive = true } }
+            }) { modifier ->
+                SettingsScreen(modifier, nav, entry.toRoute<SettingsRoute>().page)
+            }
+        }
         composable<TrashRoute> { Screens.trash(nav) }
         composable<MeetingRoute> { Screens.meeting(it.toRoute<MeetingRoute>().id, nav) }
         composable<DictionaryRoute> { Screens.dictionary(nav) }
@@ -190,7 +180,7 @@ fun BentoRoot(activity: MainActivity, pendingIntent: MutableStateFlow<Intent?>) 
 
 object Routes {
     const val NEW = "new"
-    /** A task to open in the Todo tab (from a widget or notification). */
+    /** A task to open in the Tasks tab (from a widget or notification). */
     val openTask = MutableStateFlow<String?>(null)
 
     /** bento://note/<id>, bento://settings */
@@ -200,7 +190,7 @@ object Routes {
         return when (uri.host) {
             "note" -> uri.lastPathSegment?.let(::NoteRoute)
             "read" -> uri.lastPathSegment?.let(::ReaderRoute)
-            "settings" -> SettingsRoute
+            "settings" -> SettingsRoute()
             else -> null
         }
     }

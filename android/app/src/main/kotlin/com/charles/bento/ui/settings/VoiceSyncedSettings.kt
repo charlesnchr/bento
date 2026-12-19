@@ -56,7 +56,7 @@ fun VoiceSyncedSettings() {
     val settings = remember(docs) { VoiceSyncModule.settings(docs) }
     val scope = rememberCoroutineScope()
     var editing by remember { mutableStateOf(false) }
-    SwitchRow("Clean up the text", settings.cleanupEnabled, "Punctuation, filler words, your dictionary and instructions (synced with your Macs)") { on ->
+    SwitchRow("Clean up the text", settings.cleanupEnabled, "Fix punctuation and remove filler words. This setting syncs with your Mac.") { on ->
         scope.launch { graph.voiceSync.perform { setCleanupEnabled(on) } }
     }
     SettingsRow(
@@ -193,11 +193,11 @@ fun ModesScreen(nav: NavController) {
                      modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
             }
             item {
-                SettingsRow("Default", "Your custom instructions only", onClick = { graph.prefs.activeMode.value = "" }, iconColumn = false,
+                SettingsRow("Default", "Your custom instructions only", onClick = { graph.prefs.activeMode.value = "" },
                             trailing = { if (active.isEmpty()) Text("Active", color = MaterialTheme.colorScheme.primary) })
             }
             items(modes, key = { it.id }) { m ->
-                SettingsRow(m.name, m.prompt.lines().firstOrNull()?.take(80), onClick = { editing = m }, iconColumn = false, trailing = {
+                SettingsRow(m.name, m.prompt.lines().firstOrNull()?.take(80), onClick = { editing = m }, trailing = {
                     if (active == m.id) Text("Active", color = MaterialTheme.colorScheme.primary)
                     else TextButton(onClick = { graph.prefs.activeMode.value = m.id }) { Text("Use") }
                 })
