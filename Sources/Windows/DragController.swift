@@ -31,7 +31,7 @@ final class DragController: NSObject {
     struct Config: Equatable {
         var move: CGEventFlags = []
         var resize: CGEventFlags = []
-        var focus = false
+        var focus = true
         var snap = true
         /// Move/resize by just holding the modifiers and moving the pointer.
         var hover = true
@@ -485,21 +485,8 @@ final class DragController: NSObject {
         s.startFrame = frame
         s.begun = true
         let appEl = AXWindow.appElement(window.pid)
-        // Even AXRaise alone changes the stack. A background drag should
-        // only write geometry, including for Bento's own windows.
         if config.focus && AXWindow.focused() != window {
-            if window.pid == getpid() {
-                NSApp.activate(ignoringOtherApps: true)
-                NSApp.windows.first { $0.windowNumber == Int(s.wid) }?.makeKeyAndOrderFront(nil)
-            } else {
-                // Activation can restore the app's previous key window.
-                if NSWorkspace.shared.frontmostApplication?.processIdentifier != window.pid {
-                    AXUIElementSetAttributeValue(appEl, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
-                }
-                AXUIElementSetAttributeValue(window.element, kAXMainAttribute as CFString, kCFBooleanTrue)
-                AXUIElementSetAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, window.element)
-                window.raise()
-            }
+            focusDraggedWindow(window, id: s.wid, app: appEl)
         }
         if (appEl.ax("AXEnhancedUserInterface") as Bool?) == true {
             // Apps with this on animate every frame change; off for the drag.
@@ -519,6 +506,40 @@ final class DragController: NSObject {
             if config.snap { snapper.beginExternalMove(window: window, initialFrame: s.startFrame) }
         }
         startDisplayLink()
+    }
+
+    /// Select the exact window before activation. Setting AXFrontmost first
+    /// can raise the app's previous key window and its siblings as well.
+    private func focusDraggedWindow(_ window: AXWindow, id: CGWindowID, app: AXUIElement) {
+        if window.pid == getpid() {
+            guard let own = NSApp.windows.first(where: { $0.windowNumber == Int(id) }) else { return }
+            own.makeKeyAndOrderFront(nil)
+        } else {
+            AXUIElementSetAttributeValue(window.element, kAXMainAttribute as CFString, kCFBooleanTrue)
+            window.raise()
+        }
+        if NSWorkspace.shared.frontmostApplication?.processIdentifier != window.pid {
+            Self.activateFrontWindow(of: window.pid)
+        }
+        if window.pid != getpid() {
+            AXUIElementSetAttributeValue(app, kAXFocusedWindowAttribute as CFString, window.element)
+        }
+    }
+
+    /// Process Manager exposes a front-window-only activation flag. Its
+    /// deprecated entry points are unavailable to Swift at compile time.
+    /// On systems without them, request ordinary single-window activation.
+    private static func activateFrontWindow(of pid: pid_t) {
+        typealias Lookup = @convention(c) (pid_t, UnsafeMutablePointer<ProcessSerialNumber>) -> OSStatus
+        typealias Activate = @convention(c) (UnsafePointer<ProcessSerialNumber>, OptionBits) -> OSStatus
+        let handle = UnsafeMutableRawPointer(bitPattern: -2) // RTLD_DEFAULT
+        var psn = ProcessSerialNumber()
+        let flags = OptionBits(kSetFrontProcessFrontWindowOnly | kSetFrontProcessCausedByUser)
+        if let lookup = dlsym(handle, "GetProcessForPID"),
+           let activate = dlsym(handle, "SetFrontProcessWithOptions"),
+           unsafeBitCast(lookup, to: Lookup.self)(pid, &psn) == noErr,
+           unsafeBitCast(activate, to: Activate.self)(&psn, flags) == noErr { return }
+        NSRunningApplication(processIdentifier: pid)?.activate(options: [])
     }
 
     private func startDisplayLink() {

@@ -750,9 +750,9 @@ private let mbp = ScreenRect(frame: R(0, 0, 1512, 982), visible: R(0, 33, 1512, 
 
 // MARK: - QA pass: modifier-drag gestures
 
-@Test func modifierDragsPreserveFocusByDefault() {
-    #expect(!WindowsSettings().dragFocusesWindow)
-    #expect(!DragController.Config().focus)
+@Test func modifierDragsFocusTheTargetByDefault() {
+    #expect(WindowsSettings().dragFocusesWindow)
+    #expect(DragController.Config().focus)
 }
 
 @Test func dragCanResolveABackgroundWindowWithoutAnAXHit() {

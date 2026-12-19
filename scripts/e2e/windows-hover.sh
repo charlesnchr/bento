@@ -34,11 +34,13 @@ swiftc -O scripts/e2e/bentoctl.swift -o $CTL || exit 1
 
 scripts/e2e/session start $WHO || exit 1
 APP=""
+MARKER=""
 cleanup() {
   $CTL modifiers none >/dev/null 2>&1
+  [ -n "$MARKER" ] && kill "$MARKER" 2>/dev/null
   [ -n "$APP" ] && kill "$APP" 2>/dev/null
-  osascript -e "tell application \"TextEdit\" to close (every document whose name is \"$T.txt\") saving no" >/dev/null 2>&1
-  osascript -e "tell application \"TextEdit\" to close (every document whose name is \"$OTHER.txt\") saving no" >/dev/null 2>&1
+  $CTL close-document $B "$DOC" 2>/dev/null
+  $CTL close-document $B "/tmp/$OTHER.txt" 2>/dev/null
   rm -f "$DOC" "/tmp/$OTHER.txt"
   scripts/e2e/session end $WHO
 }
@@ -46,7 +48,7 @@ trap cleanup EXIT
 
 rm -rf "$HOME_DIR"; mkdir -p "$HOME_DIR/config"
 # Hover on and classic resize (the defaults), snapping off so frames are exact.
-echo '{"windows":{"snapping":false,"dragHover":true,"importedFromRectangle":true}}' > "$HOME_DIR/config/config.json"
+echo '{"windows":{"snapping":false,"dragHover":true,"dragFocusesWindow":false,"importedFromRectangle":true}}' > "$HOME_DIR/config/config.json"
 BENTO_HOME=$HOME_DIR BENTO_DEV=1 .build/debug/Bento > /tmp/bento-e2e-hover.log 2>&1 &
 APP=$!
 printf 'hover qa\n' > "$DOC"
@@ -193,7 +195,7 @@ for state in focused sibling background; do
   done
 done
 
-# 8. Explicitly enabling focus still raises the exact document under the pointer.
+# 8. Within the active app, focus the exact document under the pointer.
 active
 python3 - "$HOME_DIR/config/config.json" <<'PYTHON'
 import json, sys
@@ -210,6 +212,48 @@ $CTL --expect $B hover 400 450 500 500 cmd+opt || exit 1
 sleep 0.3; $CTL modifiers none; sleep 0.5
 expect "focus enabled: move the targeted document" "400 300 600 400"
 $CTL focused $B $T && ok "focus enabled: focus the targeted document" || bad "focus enabled: wrong document"
+
+# 9. A third app covers part of the sibling. Only the dragged document
+# should come above it, even when activating TextEdit from the background.
+active
+$CTL setframe $B $T 300 250 600 400
+$CTL front $B $OTHER >/dev/null
+$CTL focused $B $OTHER || exit 1
+target=$($CTL windows TextEdit | awk '$2==0 && $3==300 && $4==250 {print $1; exit}')
+sibling=$($CTL windows TextEdit | awk '$2==0 && $3==500 && $4==250 {print $1; exit}')
+[ -n "$target" ] && [ -n "$sibling" ] || exit 1
+$CTL marker &
+MARKER=$!
+sleep 1
+stackIDs() { $CTL windows TextEdit "$MARKER" | awk '$2 == 0 {print $1}'; }
+marker=$($CTL windows "" "$MARKER" | awk '$2==0 {print $1; exit}')
+[ -n "$marker" ] && [ "$(stackIDs | head -1)" = "$marker" ] || exit 1
+[ "$($CTL frontmost)" != "$B" ] || exit 1
+checkTarget() {
+  local got
+  got=$(stackIDs | awk -v t="$target" -v m="$marker" -v s="$sibling" '$1==t || $1==m || $1==s' | paste -sd, -)
+  if $CTL focused $B $T && [ "$got" = "$target,$marker,$sibling" ]; then
+    ok "$1: only dragged document comes forward"
+  else
+    bad "$1: wrong focus or stack ($got), want $target,$marker,$sibling"
+  fi
+}
+for action in move resize; do
+  active
+  mods=cmd+opt
+  [ "$action" = resize ] && mods=cmd+opt+shift
+  $CTL modifiers "$mods"
+  $CTL --expect $B hover 425 450 475 475 "$mods" || exit 1
+  sleep 0.3
+  checkTarget "during $action"
+  $CTL modifiers none; sleep 0.5
+  checkTarget "after $action"
+  if [ "$action" = move ]; then
+    expect "focus enabled: move background document" "350 275 600 400"
+  else
+    expect "focus enabled: resize focused document" "350 275 650 425"
+  fi
+done
 
 echo
 echo "windows hover e2e: $pass passed, ${#fails[@]} failed"

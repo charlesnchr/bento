@@ -12,7 +12,9 @@
 //   bentoctl modifiers <mods|none>        post a modifier change (flagsChanged), e.g. cmd+opt+shift
 //   bentoctl hover x1 y1 x2 y2 <mods>     pointer moves without a button, modifiers held
 //   bentoctl screens                      print screens' AX frames and visible frames
-//   bentoctl windows <owner>              print on-screen CG windows of an owner: id layer x y w h title
+//   bentoctl windows <owner> [extraPID]   print on-screen CG windows in order: id layer x y w h title
+//   bentoctl close-document <bundleid> <path>   press the close button on the specified document
+//   bentoctl marker                       show a normal window for window-order tests until terminated
 //   add --expect <bundleid> (or --expect-pid <pid>) to key/drag/click/down to refuse input unless it goes to that app.
 //   All input commands refuse to run while /tmp/bento-user-active exists (user came back).
 import AppKit
@@ -269,9 +271,33 @@ case "screens":
         let f = s.frame, v = s.visibleFrame
         print("frame", Int(f.minX), Int(h - f.maxY), Int(f.width), Int(f.height), "visible", Int(v.minX), Int(h - v.maxY), Int(v.width), Int(v.height))
     }
+case "close-document":
+    let (app, _) = axApp(args2[1])
+    let file = URL(fileURLWithPath: args2[2]).resolvingSymlinksInPath()
+    for w in windows(app) {
+        var doc: CFTypeRef?, button: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(w, kAXDocumentAttribute as CFString, &doc) == .success,
+              let path = doc as? String, URL(string: path)?.resolvingSymlinksInPath() == file,
+              AXUIElementCopyAttributeValue(w, kAXCloseButtonAttribute as CFString, &button) == .success,
+              let button else { continue }
+        AXUIElementPerformAction(button as! AXUIElement, kAXPressAction as CFString)
+    }
+case "marker":
+    let app = NSApplication.shared
+    app.setActivationPolicy(.regular)
+    let marker = NSWindow(contentRect: CGRect(x: 650, y: CGDisplayBounds(CGMainDisplayID()).height - 500,
+                                             width: 300, height: 180),
+                          styleMask: [.titled], backing: .buffered, defer: false)
+    marker.title = "Window order test"
+    marker.makeKeyAndOrderFront(nil)
+    app.activate(ignoringOtherApps: true)
+    app.run()
 case "windows":
+    let extraPID = args2.count > 2 ? Int(args2[2]) : nil
     let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as! [[String: Any]]
-    for w in list where (w[kCGWindowOwnerName as String] as? String) == args2[1] {
+    for w in list {
+        let extra = extraPID != nil && w[kCGWindowOwnerPID as String] as? Int == extraPID
+        guard extra || (w[kCGWindowOwnerName as String] as? String) == args2[1] else { continue }
         let b = w[kCGWindowBounds as String] as! [String: Any]
         print(w[kCGWindowNumber as String]!, w[kCGWindowLayer as String]!, b["X"]!, b["Y"]!, b["Width"]!, b["Height"]!, w[kCGWindowName as String] ?? "")
     }
