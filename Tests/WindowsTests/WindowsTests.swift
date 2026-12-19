@@ -750,6 +750,17 @@ private let mbp = ScreenRect(frame: R(0, 0, 1512, 982), visible: R(0, 33, 1512, 
 
 // MARK: - QA pass: modifier-drag gestures
 
+@Test func dragUsesTheWindowNumberUnderThePointerOnlyForTheHitApp() {
+    let p = CGPoint(x: 510, y: 350)
+    var info = WindowList.Info(id: 42, pid: 123, frame: someWindow, layer: 0)
+    #expect(DragController.pointerTarget(info, pid: 123, at: p) == 42)
+    #expect(DragController.pointerTarget(info, pid: 456, at: p) == nil)
+    #expect(DragController.pointerTarget(info, pid: 123, at: .zero) == nil)
+    #expect(DragController.pointerTarget(nil, pid: 123, at: p) == nil)
+    info.layer = 3
+    #expect(DragController.pointerTarget(info, pid: 123, at: p) == nil)
+}
+
 @Test func pressWithoutTravelIsAClick() {
     var g = DragGesture(start: CGPoint(x: 100, y: 100))
     let jitter = g.drag(to: CGPoint(x: 101, y: 101)) // below the threshold

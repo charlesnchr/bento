@@ -10,6 +10,7 @@ cd "$ROOT"
 WHO=windows-hover
 B=com.apple.TextEdit
 T=windows-hover-qa
+OTHER=windows-sibling-qa
 DOC=/tmp/$T.txt
 HOME_DIR=/tmp/bento-e2e-hover
 CTL=/tmp/bentoctl
@@ -37,7 +38,8 @@ cleanup() {
   $CTL modifiers none >/dev/null 2>&1
   [ -n "$APP" ] && kill "$APP" 2>/dev/null
   osascript -e "tell application \"TextEdit\" to close (every document whose name is \"$T.txt\") saving no" >/dev/null 2>&1
-  rm -f "$DOC"
+  osascript -e "tell application \"TextEdit\" to close (every document whose name is \"$OTHER.txt\") saving no" >/dev/null 2>&1
+  rm -f "$DOC" "/tmp/$OTHER.txt"
   scripts/e2e/session end $WHO
 }
 trap cleanup EXIT
@@ -134,7 +136,38 @@ $CTL --expect $B hover 650 450 750 550 ""
 sleep 0.4
 expect "after releasing the modifiers the window stays" "350 250 600 400"
 
+# 7. Drag the exposed part of a window behind another document in the same app.
+reset; active
+printf 'sibling qa\n' > "/tmp/$OTHER.txt"
+open -a TextEdit "/tmp/$OTHER.txt"
+sleep 1
+$CTL setframe $B $OTHER 500 250 600 400
+for state in active background; do
+  active
+  $CTL setframe $B $T 300 250 600 400
+  $CTL front $B $OTHER >/dev/null
+  $CTL focused $B $OTHER || exit 1
+  before=$($CTL frame $B $OTHER) || exit 1
+  if [ "$state" = background ]; then
+    [ "$($CTL front com.apple.finder)" = com.apple.finder ] || exit 1
+  fi
+  active
+  $CTL modifiers cmd+opt
+  $CTL --expect $B hover 400 450 500 500 cmd+opt || exit 1
+  sleep 0.3
+  $CTL focused $B $T && ok "$state: focus during hover" || bad "$state: focus during hover"
+  $CTL modifiers none; sleep 0.5
+  expect "$state: move the document under the pointer" "400 300 600 400"
+  if [ "$($CTL frame $B $OTHER)" = "$before" ] && $CTL focused $B $T; then
+    ok "$state: sibling stays put and dragged document keeps focus"
+  else
+    bad "$state: sibling moved or focus changed after release"
+  fi
+done
+
 echo
 echo "windows hover e2e: $pass passed, ${#fails[@]} failed"
-for f in "${fails[@]}"; do echo "FAIL $f"; done
-[ ${#fails[@]} -eq 0 ]
+if [ ${#fails[@]} -gt 0 ]; then
+  for f in "${fails[@]}"; do echo "FAIL $f"; done
+  exit 1
+fi

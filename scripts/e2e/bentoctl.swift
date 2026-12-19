@@ -3,6 +3,7 @@
 //   bentoctl key "ctrl+opt+left"          post a key combo (arrow/F-keys get fn flags like real keyboards)
 //   bentoctl front <bundleid> [title]     make app (and a window whose title contains <title>) frontmost
 //   bentoctl frontmost                    print frontmost app bundle id
+//   bentoctl focused <bundleid> <title>   succeed only if this window has keyboard focus
 //   bentoctl frame <bundleid> <title>     print AX frame "x y w h" of the window whose title contains <title>
 //   bentoctl setframe <bundleid> <title> x y w h
 //   bentoctl drag x1 y1 x2 y2 [mods]      mouse drag (mods like cmd+opt held during the drag)
@@ -168,6 +169,13 @@ case "front":
     print(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "?")
 case "frontmost":
     print(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "?")
+case "focused":
+    let (el, app) = axApp(args2[1])
+    let target = findWindow(args2[1], args2[2])
+    var focused: CFTypeRef?
+    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier,
+          AXUIElementCopyAttributeValue(el, kAXFocusedWindowAttribute as CFString, &focused) == .success,
+          let focused, CFEqual(focused, target) else { fail("expected focus on \(args2[2])") }
 case "frame":
     let r = frame(findWindow(args2[1], args2[2]))
     print(Int(r.minX), Int(r.minY), Int(r.width), Int(r.height))
