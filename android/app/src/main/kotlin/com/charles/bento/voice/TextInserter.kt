@@ -35,6 +35,15 @@ class TextInserter(
     private var insertedAt = 0
     private val pkg = node.packageName?.toString()
     private val windowId = node.windowId
+    internal val isT3Composer = isT3Composer(node)
+
+    // A sidebar control can already own input focus when the user chooses the mic.
+    private val initialControl = if (isT3Composer && !node.isFocused) {
+        node.window?.root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf {
+            it.windowId == windowId && it.packageName?.toString() == pkg &&
+                it.isVisibleToUser && !it.isEditable && !it.isPassword
+        }
+    } else null
 
     internal data class Snapshot(val text: String, val selStart: Int, val selEnd: Int) {
         companion object {
@@ -54,9 +63,13 @@ class TextInserter(
     }
 
     /** True when it went in. */
-    suspend fun insert(dictated: String): Boolean {
+    internal suspend fun insert(dictated: String, guard: SubmitGuard? = null): Boolean {
         if (dictated.isEmpty()) return true
-        if (!refreshDestination()) return false
+        if (!refreshDestination() || guard?.check(draft()) != null) return false
+        // T3 can restore a saved draft when the editor receives input focus.
+        // Don't retry the old edit or paste over a different draft or selection.
+        val original = if (isT3Composer) draft() else null
+        fun stillCurrent() = refreshDestination() && (original == null || draft() == original)
         // the selection is read before asking the field anything, which may move the cursor
         val start0 = node.textSelectionStart
         val end0 = node.textSelectionEnd
@@ -77,14 +90,14 @@ class TextInserter(
         // or ACTION_PASTE until the field receives input focus; focus once and retry.
         if (!node.isFocused && focusField()) {
             delay(90)
-            if (!refreshDestination()) return false
+            if (!stillCurrent()) return false
             if (node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_SET_TEXT } &&
                 trySetText(text, updated, caret)
             ) {
                 return true
             }
         }
-        if (!refreshDestination()) return false
+        if (!stillCurrent()) return false
         val pasted = paste(insertion)
         if (pasted) delay(150) // allow asynchronous editors to confirm the insertion
         log("paste ${if (pasted) "worked" else "failed"}; set text ${if (canSet) "offered" else "not offered"}")
@@ -154,54 +167,85 @@ class TextInserter(
     private fun refreshDestination(): Boolean =
         if (split != null || pkg == T3_CODE) activeEditorRoot() != null else node.refresh()
 
-    private val isT3Composer get() = pkg == T3_CODE &&
-        (node.isMultiLine || node.inputType and InputType.TYPE_TEXT_FLAG_MULTI_LINE != 0)
+    /** The user explicitly chose this editor. Avoid replacing a selection or a draft
+     * that changed while Android moved focus. */
+    internal suspend fun insertRecovered(words: String): Boolean {
+        if (!node.refresh() || !canRecoverInto(node) || node.window?.isActive != true) return false
+        val beforeFocus = draft()
+        if (!node.isFocused && node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)) delay(90)
+        return insert(words, SubmitGuard(beforeFocus))
+    }
 
-    private fun activeEditorRoot(): AccessibilityNodeInfo? {
-        if (!node.refresh() || node.windowId != windowId || node.packageName?.toString() != pkg ||
-            !node.isVisibleToUser || !node.isEditable || !node.isEnabled || node.isPassword ||
-            !isDictatableInputType(node.inputType)
-        ) return null
-        val root = node.window?.takeIf { it.isActive }?.root ?: return null
+    private sealed interface Editor {
+        class Ready(val root: AccessibilityNodeInfo) : Editor
+        data object Missing : Editor
+        data object Changed : Editor
+    }
+
+    private fun activeEditorRoot() = (checkEditor() as? Editor.Ready)?.root
+
+    private fun checkEditor(): Editor {
+        if (!node.refresh() || !node.isVisibleToUser) return Editor.Missing
+        if (node.windowId != windowId || node.packageName?.toString() != pkg || (isT3Composer && !isT3Composer(node)) ||
+            !node.isEditable || !node.isEnabled || node.isPassword || !isDictatableInputType(node.inputType)
+        ) return Editor.Changed
+        val root = node.window?.takeIf { it.isActive }?.root ?: return Editor.Missing
         if (split != null) {
             val peer = split.other
-            if (!peer.refresh() || !peer.isVisibleToUser || !peer.isEditable || peer.windowId != windowId ||
-                peer.packageName?.toString() != pkg || peer == node
-            ) return null
+            if (!peer.refresh() || !peer.isVisibleToUser) return Editor.Missing
+            if (!peer.isEditable || peer.windowId != windowId || peer.packageName?.toString() != pkg || peer == node) {
+                return Editor.Changed
+            }
             val here = Rect().also(node::getBoundsInScreen)
             val there = Rect().also(peer::getBoundsInScreen)
-            if (here.isEmpty || there.isEmpty) return null
+            if (here.isEmpty || there.isEmpty) return Editor.Missing
             val inOrder = if (split.side == ComposerPane.LEFT) here.right < there.left else there.right < here.left
-            if (!inOrder) return null
+            if (!inOrder) return Editor.Changed
         }
-        val focus = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return root
-        if (focus == node) return root
-        // After a sidebar switch T3 can leave input focus on a hidden, non-editable view.
-        // Keep using the original visible composer, never the view holding focus.
-        if (!isT3Composer || !focus.refresh() || focus.isPassword) return null
-        return root.takeIf {
-            isHiddenT3Control(focus.packageName?.toString(), focus.windowId == windowId,
-                focus.isVisibleToUser, focus.isEditable)
-        }
+        val focus = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        if (focus == null || focus == node) return Editor.Ready(root)
+        if (!isT3Composer || focus.isPassword || focus.isEditable || focus.windowId != windowId ||
+            focus.packageName?.toString() != pkg
+        ) return Editor.Changed
+        if (!focus.refresh()) return Editor.Missing
+        val unchanged = canKeepT3Focus(focus.packageName?.toString(), focus.windowId == windowId,
+            focus.isVisibleToUser, focus.isEditable || focus.isPassword, focus == initialControl)
+        return if (unchanged) Editor.Ready(root) else Editor.Changed
     }
 
     internal enum class SubmitBlock { FIELD_UNAVAILABLE, DRAFT_CHANGED }
-
-    /** A tap authorises this draft and selection only. Final transcription may take seconds. */
-    internal fun submitGuard(): () -> SubmitBlock? {
-        fun snapshot(): Snapshot? {
-            activeEditorRoot() ?: return null
-            return Snapshot.draft(node.text, node.isShowingHintText, node.textSelectionStart, node.textSelectionEnd)
+    internal class SubmitGuard(val original: Snapshot?) {
+        fun check(current: Snapshot?): SubmitBlock? = when {
+            original == null || current == null -> SubmitBlock.FIELD_UNAVAILABLE
+            current != original -> SubmitBlock.DRAFT_CHANGED
+            else -> null
         }
-        val original = snapshot()
-        return {
-            val current = snapshot()
-            when {
-                original == null || current == null -> SubmitBlock.FIELD_UNAVAILABLE
-                current != original -> SubmitBlock.DRAFT_CHANGED
-                else -> null
+    }
+
+    private fun draft() = Snapshot.draft(node.text, node.isShowingHintText, node.textSelectionStart, node.textSelectionEnd)
+
+    /** Never take a later draft as the one the user authorised at the tap. */
+    internal fun submitGuard(): SubmitGuard = SubmitGuard(when (checkEditor()) {
+        is Editor.Ready -> draft()
+        Editor.Missing -> if (isT3Composer) draft() else null
+        Editor.Changed -> null
+    })
+
+    /** T3 can briefly lose the editor during layout. Retry only reads of the exact same
+     * nodes. A different editor, a pane swap or an edited draft still stops submission. */
+    internal suspend fun checkBeforeDelivery(guard: SubmitGuard?): SubmitBlock? {
+        if (guard == null && !isT3Composer) return null
+        if (guard != null && guard.original == null) return SubmitBlock.FIELD_UNAVAILABLE
+        var editor = checkEditor()
+        if (isT3Composer && editor == Editor.Missing) {
+            for (pause in listOf(60L, 120L, 180L, 240L)) {
+                delay(pause)
+                editor = checkEditor()
+                if (editor != Editor.Missing) break
             }
         }
+        if (editor !is Editor.Ready) return SubmitBlock.FIELD_UNAVAILABLE
+        return guard?.check(draft())
     }
 
     suspend fun submitAction(afterAccept: Boolean = false): SubmitAction? {
@@ -351,8 +395,16 @@ class TextInserter(
     companion object {
         private val WHATSAPP = setOf("com.whatsapp", "com.whatsapp.w4b")
         internal const val T3_CODE = "com.t3tools.t3code"
-        internal fun isHiddenT3Control(pkg: String?, sameWindow: Boolean, visible: Boolean, editable: Boolean) =
-            pkg == T3_CODE && sameWindow && !visible && !editable
+        private fun isT3Composer(node: AccessibilityNodeInfo) = node.packageName?.toString() == T3_CODE &&
+            (node.isMultiLine || node.inputType and InputType.TYPE_TEXT_FLAG_MULTI_LINE != 0)
+
+        internal fun canRecoverInto(node: AccessibilityNodeInfo) =
+            isT3Composer(node) && node.isEnabled && node.isVisibleToUser && node.isEditable &&
+                !node.isPassword && isDictatableInputType(node.inputType) && node.textSelectionStart == node.textSelectionEnd
+
+        internal fun canKeepT3Focus(
+            pkg: String?, sameWindow: Boolean, visible: Boolean, editable: Boolean, sameControl: Boolean,
+        ) = pkg == T3_CODE && sameWindow && !editable && (!visible || sameControl)
 
         // Keep destructive actions (Restart) and menu choices out of the overlay.
         internal val T3_ACTIONS = listOf(SubmitKind.SEND, SubmitKind.QUEUE, SubmitKind.STEER)

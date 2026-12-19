@@ -81,6 +81,12 @@ class BentoAccessibilityService : AccessibilityService() {
         fun forTarget(inserter: TextInserter): FocusedField? =
             (if (keyboardTop != null) this else select(inserter.split?.side))?.takeIf { inserter.targets(it.node) }
 
+        /** A new editor is eligible for an explicit Insert tap only, never automatic submission. */
+        fun recoveryField(side: ComposerPane?): FocusedField? {
+            val field = if (rightPane == null) this else select(side ?: focusedPane()) ?: return null
+            return field.takeIf { TextInserter.canRecoverInto(it.node) }
+        }
+
         fun focusedPane(): ComposerPane? {
             val right = rightPane ?: return null
             if (node.isFocused == right.node.isFocused) return null
@@ -376,12 +382,29 @@ class BentoAccessibilityService : AccessibilityService() {
             if (other.isFocused) f.node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
             TextInserter.Split(it, other)
         }
+        return graph.dictation.start(fieldTarget(f, split), handsFree)
+    }
+
+    internal fun insertHere(failure: DictationState.Failed, shown: FocusedField) {
+        val dictation = graph.dictation
+        if (dictation.state.value !== failure || failure.pendingInsert == null) return
+        val live = currentField() ?: return
+        val f = live.recoveryField(dictation.fieldInserter?.split?.side) ?: return
+        if (f.node != shown.node || f.node.windowId != shown.node.windowId) return
+        val split = live.rightPane?.let { right ->
+            if (f === right) TextInserter.Split(ComposerPane.RIGHT, live.node)
+            else TextInserter.Split(ComposerPane.LEFT, right.node)
+        }
+        dictation.insertHere(failure, fieldTarget(f, split))
+    }
+
+    private fun fieldTarget(f: FocusedField, split: TextInserter.Split?): DictationTarget.Field {
         dictatedPkg = f.pkg
         dictatedWithKeyboard = f.keyboardTop != null
         val inserter = TextInserter(this, f.node, split)
         val ctx = FieldContext(appPackage = f.pkg, appLabel = f.appLabel, hint = f.hint,
                                textBefore = inserter.textBeforeCursor(), singleLine = f.singleLine)
-        return graph.dictation.start(DictationTarget.Field(inserter, ctx), handsFree)
+        return DictationTarget.Field(inserter, ctx)
     }
 
     // MARK: Hold-to-talk on a hardware key

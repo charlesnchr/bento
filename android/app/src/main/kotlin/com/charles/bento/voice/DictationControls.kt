@@ -15,6 +15,7 @@ import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.automirrored.rounded.Shortcut
 import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material3.CircularProgressIndicator
@@ -75,13 +76,14 @@ internal data class ControlLayout(
     val x: Int, val y: Int, val width: Int, val height: Int, val vertical: Boolean, val actions: List<MicAction>,
 )
 
-internal enum class MicAction { FINISH, FINISH_AND_SUBMIT, CANCEL, WAIT, DICTATE, SUBMIT, EDIT, UNDO, DISMISS }
+internal enum class MicAction { FINISH, FINISH_AND_SUBMIT, CANCEL, WAIT, INSERT, DICTATE, SUBMIT, EDIT, UNDO, DISMISS }
 
 private val listeningActions = listOf(MicAction.FINISH, MicAction.FINISH_AND_SUBMIT, MicAction.CANCEL)
 
 internal fun micActions(state: DictationState): List<MicAction> = when (state) {
     is DictationState.Listening -> listeningActions
     is DictationState.Processing -> listOf(MicAction.WAIT)
+    is DictationState.Failed -> if (state.pendingInsert != null) listOf(MicAction.INSERT, MicAction.DISMISS) else emptyList()
     is DictationState.Done -> buildList {
         add(MicAction.DICTATE)
         if (state.submit != null) add(MicAction.SUBMIT)
@@ -132,6 +134,7 @@ internal fun DictationControls(state: DictationState, layout: ControlLayout, onA
             when (action) {
                 MicAction.FINISH -> StopButton((state as DictationState.Listening).level, tap)
                 MicAction.FINISH_AND_SUBMIT -> ActionButton(Icons.AutoMirrored.Rounded.Send, "Accept and submit", tap)
+                MicAction.INSERT -> ActionButton(Icons.Rounded.ContentPaste, "Insert into highlighted field", tap)
                 MicAction.CANCEL -> IconButton(tap) { Icon(Icons.Rounded.Close, "Cancel") }
                 MicAction.WAIT -> Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)

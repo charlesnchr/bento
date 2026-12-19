@@ -119,6 +119,7 @@ class DictationOverlay(
     private var lastBubbleFor: BentoAccessibilityService.FocusedField? = null
     private var lastPlacement: String = Prefs.PLACEMENT_FLOATING
     private var pillState by mutableStateOf<DictationState>(DictationState.Idle)
+    private var recoveryField by mutableStateOf<BentoAccessibilityService.FocusedField?>(null)
 
     private inner class Window(val view: ComposeView, val params: WindowManager.LayoutParams, val owner: ComposeWindowOwner)
 
@@ -132,9 +133,15 @@ class DictationOverlay(
         if (showBubbleFor?.pkg != field?.pkg || showBubbleFor?.isAppComposer != true || state !is DictationState.Idle) {
             hideMenu()
         }
-        val inserter = dictation.fieldInserter.takeUnless { state is DictationState.Idle || state is DictationState.Failed }
+        val recovering = state is DictationState.Failed && state.pendingInsert != null
+        val inserter = dictation.fieldInserter.takeUnless { state is DictationState.Idle || state is DictationState.Failed && !recovering }
         val side = inserter?.split?.side
-        val selected = if (side == null) current else current?.forTarget(inserter)
+        recoveryField = if (recovering) current?.recoveryField(side) else null
+        val selected = when {
+            recovering -> recoveryField
+            side != null -> current?.forTarget(inserter)
+            else -> current
+        }
         if (inserter == null) {
             anchor = null
         } else if (anchor == null && bubble != null) {
@@ -144,8 +151,8 @@ class DictationOverlay(
         lastBubbleFor = showBubbleFor
         lastPlacement = placement
         pillState = state
-        syncOutline(if (side != null) selected?.fieldBounds else null)
-        syncControls(state)
+        syncOutline(if (side != null || recovering) selected?.fieldBounds else null)
+        if (recovering && recoveryField == null) hideControls() else syncControls(state)
         val showResultAtMic = state is DictationState.Done && controls != null
         if (state !is DictationState.Idle && dictation.intoOtherApp && !showResultAtMic) {
             showPill(selected, state)
@@ -512,6 +519,7 @@ class DictationOverlay(
         }
         controls = window(params) {
             val current = pillState
+            val candidate = recoveryField
             val position = controlLayout ?: return@window
             if (current is DictationState.Done) DismissResult(current) {
                 if (dictation.state.value === current) dictation.dismiss()
@@ -525,6 +533,10 @@ class DictationOverlay(
                         MicAction.CANCEL -> dictation.cancel()
                         else -> Unit
                     }
+                } else if (current is DictationState.Failed && live === current) {
+                    if (action == MicAction.INSERT && candidate != null) {
+                        BentoAccessibilityService.instance?.insertHere(current, candidate)
+                    } else if (action == MicAction.DISMISS) dictation.dismiss()
                 } else if (current is DictationState.Done && live === current) {
                     when (action) {
                         MicAction.DICTATE -> dictation.startFromBubble(handsFree = true, pane = dictation.fieldInserter?.split?.side)
@@ -565,7 +577,7 @@ class DictationOverlay(
             layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
         }
         applyPillLayout(params, estimatedHeight = px(76))
-        val p = window(params) { Pill(pillState, dictation, anchored = controlLayout != null) }
+        val p = window(params) { Pill(pillState, dictation, anchored = controlLayout != null, recoveryField = recoveryField) }
         pill = p
         // its height changes with the state (listening, done with Undo and Edit): place it again
         p.view.addOnLayoutChangeListener { v, _, top, _, bottom, _, oldTop, _, oldBottom ->
@@ -873,11 +885,17 @@ private fun Bubble(
 }
 
 @Composable
-private fun Pill(state: DictationState, dictation: DictationController, anchored: Boolean) {
+private fun Pill(
+    state: DictationState, dictation: DictationController, anchored: Boolean,
+    recoveryField: BentoAccessibilityService.FocusedField?,
+) {
     val levels = remember { mutableStateListOf<Float>().apply { repeat(36) { add(0f) } } }
     LaunchedEffect(state) {
         (state as? DictationState.Listening)?.let { levels.removeAt(0); levels.add(it.level) }
-        if (state is DictationState.Failed) { delay(7_000); dictation.dismiss() }
+        if (state is DictationState.Failed) {
+            delay(if (state.pendingInsert != null) 15_000L else 7_000L)
+            if (dictation.state.value === state) dictation.dismiss()
+        }
     }
     (state as? DictationState.Done)?.let { done ->
         DismissResult(done) { if (dictation.state.value === done) dictation.dismiss() }
@@ -959,9 +977,17 @@ private fun Pill(state: DictationState, dictation: DictationController, anchored
                     IconButton(onClick = { dictation.dismiss() }, modifier = Modifier.size(40.dp)) { Icon(Icons.Rounded.Close, "Dismiss") }
                 }
                 is DictationState.Failed -> Row(Modifier.padding(horizontal = 14.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Rounded.ErrorOutline, null, tint = MaterialTheme.colorScheme.error)
-                    Spacer(Modifier.width(10.dp))
-                    Text(s.message, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                    if (s.pendingInsert != null) {
+                        Text(if (recoveryField != null) "Copied to clipboard" else "Copied. Tap a T3 message field.",
+                            style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                        if (recoveryField != null) TextButton(onClick = {
+                            BentoAccessibilityService.instance?.insertHere(s, recoveryField)
+                        }) { Text("Insert here") }
+                    } else {
+                        Icon(Icons.Rounded.ErrorOutline, null, tint = MaterialTheme.colorScheme.error)
+                        Spacer(Modifier.width(10.dp))
+                        Text(s.message, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                    }
                     if (s.canRetry) IconButton(onClick = { dictation.retry() }) { Icon(Icons.Rounded.Refresh, "Retry") }
                     IconButton(onClick = { dictation.dismiss() }) { Icon(Icons.Rounded.Close, "Dismiss") }
                 }
