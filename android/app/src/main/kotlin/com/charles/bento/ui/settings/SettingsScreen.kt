@@ -286,6 +286,7 @@ private fun DictationSection(context: Context, nav: NavController) {
         SwitchRow("Match the app's tone", tone, "Cleanup writes like the app you're in (chat, email, notes), using the field and the text before the cursor as context") {
             prefs.toneMatching.value = it
         }
+        DictationArchiveSettings()
         VoiceSyncedSettings()
         SettingsRow("Cleanup model", CLEANUP_MODELS.firstOrNull { it.first == model }?.second ?: model, onClick = { pickModel = true })
         SettingsRow("Dictionary", "Names and terms, synced with your Macs", onClick = { nav.navigate(DictionaryRoute) })

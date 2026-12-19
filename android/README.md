@@ -4,6 +4,10 @@ The phone side of Bento: Notes and Todo, synced live with your Macs through the 
 `bento-sync` server, home-screen widgets for both, and dictation and meeting notes through
 your own Gemini API key. Kotlin and Jetpack Compose (Glance for the widgets), Android 12+.
 
+Bento keeps dictation audio for 30 days by default. Settings → Dictation can
+[archive existing and future recordings](../docs/DICTATION_ARCHIVE.md) with their transcripts
+on your own server using your existing sync credentials. Uploads are opt-in per device.
+
 ## Layout
 
 ```

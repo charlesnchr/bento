@@ -82,8 +82,8 @@ class DictationEngine internal constructor(
     private val eventFlow = MutableSharedFlow<VoiceEvent>(extraBufferCapacity = 8, onBufferOverflow = BufferOverflow.DROP_OLDEST)
     val events: SharedFlow<VoiceEvent> = eventFlow.asSharedFlow()
 
-    /** Days to keep recordings once transcribed. 0 = forever, negative = never keep. The Mac's default is 7. */
-    @Volatile var audioRetentionDays: Int = 7
+    /** Days to keep recordings once transcribed. 0 = forever, negative = never keep. Matches the Mac default. */
+    @Volatile var audioRetentionDays: Int = 30
 
     private val lock = Any()
     private var active: DictationSession? = null
@@ -221,8 +221,8 @@ class DictationEngine internal constructor(
     }
 
     /** Applies the retention setting to recordings on disk. */
-    fun purgeExpiredAudio(now: Instant = clock()): Int =
-        RetentionPolicy.purgeExpiredAudio(history.recordingsRoot, audioRetentionDays, now)
+    fun purgeExpiredAudio(now: Instant = clock(), archiveServer: String? = null): Int =
+        RetentionPolicy.purgeExpiredAudio(history.recordingsRoot, audioRetentionDays, now, archiveServer)
 
     /** Deletes all History and recordings, sparing the session in progress, and forgets edit chains. */
     fun deleteAllHistory() {

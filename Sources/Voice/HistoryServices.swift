@@ -43,6 +43,7 @@ final class HistoryServices {
     func start() {
         // Retention shouldn't depend on relaunches (audit L11): purge every 6h.
         retentionTimer = Timer.scheduledTimer(withTimeInterval: 6 * 3600, repeats: true) { _ in
+            Task { @MainActor in DictationArchiveController.shared.sync() }
             Task.detached(priority: .utility) {
                 RetentionPolicy().purgeExpiredAudio()
             }
@@ -61,7 +62,11 @@ final class HistoryServices {
                 self?.onEditInserted?(instruction, revision)
             }
             // "Never keep audio": purge the moment a transcript exists (audit #2).
-            if SettingsStore().audioRetentionDays < 0, meta.rawTranscript != nil || meta.status == .silent {
+            if ![.recording, .recorded, .transcribing].contains(meta.status) {
+                DictationArchiveController.shared.sync()
+            }
+            if DictationArchive.destination == nil, SettingsStore().audioRetentionDays < 0,
+               meta.rawTranscript != nil || meta.status == .silent {
                 for audio in [FileLayout.audioCAF(in: folder), FileLayout.audioFLAC(in: folder)] {
                     try? FileManager.default.removeItem(at: audio)
                 }
@@ -100,6 +105,7 @@ final class HistoryServices {
         Task {
             await scanner.scanAndRecover()
             queue.start()
+            Task { @MainActor in DictationArchiveController.shared.sync() }
             Task.detached(priority: .utility) {
                 RetentionPolicy().purgeExpiredAudio()
             }

@@ -28,6 +28,10 @@ impl Server {
 
     async fn start_in(dir: PathBuf) -> Self {
         let storage = Storage::open(&dir).unwrap();
+        Self::with_storage(dir, storage).await
+    }
+
+    async fn with_storage(dir: PathBuf, storage: Storage) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
@@ -359,4 +363,29 @@ async fn gc_staging_removes_only_expired_partials() {
     assert!(storage.folder_state("20261205-120000-11111111").unwrap().is_none());
 
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn dictation_archive_isolated_and_verified() {
+    let dir = std::env::temp_dir().join(format!("dictations-it-{}", std::process::id()));
+    let server = Server::with_storage(dir.clone(), Storage::open_dictations(&dir).unwrap()).await;
+    let addr = server.addr;
+    let url = "/v1/dictations/android-session/files/audio.wav";
+    let hash = sha256_hex(b"voice");
+    let headers = [("X-Content-SHA256", hash.as_str())];
+    assert_eq!(http(addr, "PUT", url, None, &headers, b"voice").await.0, 401);
+    assert_eq!(http(addr, "GET", "/v1/meetings", Some(TOKEN), &[], b"").await.0, 404);
+    let bad = url.replace("audio.wav", "notes.md");
+    assert_eq!(http(addr, "PUT", &bad, Some(TOKEN), &headers, b"voice").await.0, 400);
+    let chunks = format!("{url}/chunks?offset=0&total=5&sha256={hash}");
+    assert_eq!(http(addr, "PUT", &chunks, Some(TOKEN), &[], b"wrong").await.0, 409);
+    assert!(!dir.join("android-session/audio.wav").exists());
+    assert_eq!(http(addr, "PUT", &chunks, Some(TOKEN), &[], b"voice").await.1["complete"], true);
+    let meta = url.replace("audio.wav", "meta.json");
+    assert_eq!(http(addr, "PUT", &meta, Some(TOKEN), &headers, b"voice").await.0, 200);
+    let (_, state) = http(addr, "GET", "/v1/dictations/android-session", Some(TOKEN), &[], b"").await;
+    for name in ["audio.wav", "meta.json"] {
+        assert_eq!(state["files"][name]["sha256"], hash);
+    }
+    std::fs::remove_dir_all(server.stop().await).unwrap();
 }

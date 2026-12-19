@@ -14,6 +14,7 @@ ENV:
   BENTO_MEETINGS_TOKEN       bearer token (or BENTO_MEETINGS_TOKEN_FILE=<path>, or
                              $CREDENTIALS_DIRECTORY/token)
   BENTO_MEETINGS_DIR         directory where meeting folders land (default ./meetings)
+  BENTO_DICTATIONS_ONLY     set to 1 for a separate dictation archive instance
   BENTO_MEETINGS_ADDR        listen address (default 127.0.0.1:8785)
 ";
 
@@ -70,11 +71,20 @@ fn load_token() -> Result<String, String> {
     Ok(token)
 }
 
+fn open_storage(dir: &std::path::Path) -> Result<Storage, String> {
+    let storage = if std::env::var("BENTO_DICTATIONS_ONLY").as_deref() == Ok("1") {
+        Storage::open_dictations(dir)
+    } else {
+        Storage::open(dir)
+    };
+    storage.map_err(|e| format!("opening {}: {e}", dir.display()))
+}
+
 fn serve() -> Result<(), String> {
     let token = load_token()?;
     let dir = meetings_dir();
     let addr = std::env::var("BENTO_MEETINGS_ADDR").unwrap_or_else(|_| "127.0.0.1:8785".into());
-    let storage = Storage::open(&dir).map_err(|e| format!("opening {}: {e}", dir.display()))?;
+    let storage = open_storage(&dir)?;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(8)
@@ -115,7 +125,7 @@ fn gc_staging(args: &[String]) -> Result<(), String> {
         _ => return Err("usage: bento-meetings gc-staging [--days N]".into()),
     };
     let dir = meetings_dir();
-    let storage = Storage::open(&dir).map_err(|e| format!("opening {}: {e}", dir.display()))?;
+    let storage = open_storage(&dir)?;
     let cutoff = now_ms() - days * 86_400_000;
     let (n, bytes) = storage.gc_staging(cutoff).map_err(|e| e.to_string())?;
     println!("removed {n} abandoned staging file(s), {bytes} bytes");

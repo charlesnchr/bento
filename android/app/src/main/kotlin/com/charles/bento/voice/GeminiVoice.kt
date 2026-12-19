@@ -44,6 +44,7 @@ class GeminiVoice(
 ) : VoicePipeline {
     val root = File(context.filesDir, "voice")
     val engine = DictationEngine(root)
+    val uploads = DictationUploads(context, engine, prefs, secrets, scope)
 
     private val _history = MutableStateFlow<List<HistoryRow>>(emptyList())
     val history: StateFlow<List<HistoryRow>> = _history.asStateFlow()
@@ -67,6 +68,7 @@ class GeminiVoice(
 
     /** At launch and when the network returns: finish recordings a crash or an outage left behind. */
     fun recover() {
+        uploads.automatic()
         val key = secrets.geminiKey ?: return
         // launch and the first network callback arrive together: one pass at a time
         if (!recovering.compareAndSet(false, true)) return
@@ -75,7 +77,8 @@ class GeminiVoice(
                 val cfg = baseConfig(key, VoiceRequest(FieldContext(), null, VoiceRequest.Purpose.Dictation))
                 runCatching { engine.recoverInterrupted(cfg) }
                 runCatching { engine.drainRetryQueue(cfg) }
-                runCatching { engine.purgeExpiredAudio() }
+                uploads.automatic()
+                runCatching { uploads.purge() }
             } finally {
                 recovering.set(false)
             }
@@ -97,6 +100,7 @@ class GeminiVoice(
 
             override suspend fun finish(): String {
                 val outcome = s.stop()
+                uploads.automatic()
                 partials.cancel()
                 return when (outcome) {
                     is DictationOutcome.Transcribed -> outcome.result.text
@@ -126,6 +130,7 @@ class GeminiVoice(
             val outcome = withContext(Dispatchers.IO) {
                 runCatching { engine.retry(id, baseConfig(key, VoiceRequest(FieldContext(), null, VoiceRequest.Purpose.Dictation))) }
             }
+            uploads.automatic()
             val text = engine.history.record(id)?.displayText
             when {
                 outcome.isFailure -> Toast.makeText(context, outcome.exceptionOrNull()?.message ?: "Retry failed", Toast.LENGTH_LONG).show()

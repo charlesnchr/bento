@@ -20,7 +20,11 @@ import Foundation
 public struct RetentionPolicy: Sendable {
     public var audioRetentionDays: Int
 
-    public init(audioRetentionDays: Int = SettingsStore().audioRetentionDays) {
+    private let archiveServer: String?
+
+    public init(audioRetentionDays: Int = SettingsStore().audioRetentionDays,
+                archiveServer: String? = DictationArchive.destination) {
+        self.archiveServer = archiveServer
         self.audioRetentionDays = audioRetentionDays
     }
 
@@ -44,6 +48,9 @@ public struct RetentionPolicy: Sendable {
                   meta.startedAt < cutoff,
                   meta.rawTranscript != nil || meta.status == .silent
             else { continue }
+            if let archiveServer, !DictationArchive.confirmed(folder, server: archiveServer, verify: true) {
+                continue
+            }
             for audio in [FileLayout.audioCAF(in: folder), FileLayout.audioFLAC(in: folder)] {
                 if FileManager.default.fileExists(atPath: audio.path) {
                     try? FileManager.default.removeItem(at: audio)

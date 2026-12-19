@@ -44,7 +44,7 @@ public enum PhonePairing {
 
     private struct SyncSection: Codable { var sync = SyncServerSettings() }
 
-    static func configuredServer() -> SyncServerSettings? {
+    public static func configuredServer() -> SyncServerSettings? {
         serverSettings(notes: ConfigStore.shared.section("notes", default: SyncSection()).sync,
                        todo: ConfigStore.shared.section("todo", default: SyncSection()).sync)
     }
