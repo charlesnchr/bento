@@ -273,7 +273,7 @@ class DictationController(
         return all.firstOrNull { it.first == id }?.second ?: "Default"
     }
 
-    private suspend fun deliver(transcript: String, submitGuard: (() -> TextInserter.SubmitBlock?)?) {
+    private suspend fun deliver(transcript: String, submitGuard: TextInserter.SubmitGuard?) {
         val t = target ?: return
         // An explicit voice edit can ask for different casing. Leave both the instruction and its result alone.
         val text = if (editing) transcript else style.format(transcript)
@@ -287,13 +287,15 @@ class DictationController(
             currentCoroutineContext().ensureActive()
             result.getOrElse { fail(it.message ?: "Couldn't rewrite it"); return }
         } else text
-        submitGuard?.invoke()?.let { reason ->
+        (t as? DictationTarget.Field)?.inserter?.checkBeforeDelivery(submitGuard)?.let { reason ->
             copyToClipboard(output)
             val message = when (reason) {
                 TextInserter.SubmitBlock.FIELD_UNAVAILABLE -> "Original field unavailable."
                 TextInserter.SubmitBlock.DRAFT_CHANGED -> "Draft or selection changed."
             }
-            _state.value = DictationState.Failed("$message Copied to clipboard without submitting.", canRetry = false)
+            val recoverable = reason == TextInserter.SubmitBlock.FIELD_UNAVAILABLE && previous == null && t.inserter.isT3Composer
+            _state.value = DictationState.Failed("$message Copied to clipboard without submitting.", canRetry = false,
+                pendingInsert = output.takeIf { recoverable })
             return
         }
         if (previous != null) {
@@ -310,10 +312,11 @@ class DictationController(
         }
         when (t) {
             is DictationTarget.Field -> {
-                if (!t.inserter.insert(text)) {
+                if (!t.inserter.insert(text, submitGuard)) {
                     // the field is gone or refuses text: keep it on the clipboard
                     copyToClipboard(text)
-                    _state.value = DictationState.Failed("Couldn't type into this field; copied to the clipboard instead", canRetry = false)
+                    _state.value = DictationState.Failed("Couldn't type into this field. Copied to the clipboard instead.",
+                        canRetry = false, pendingInsert = text.takeIf { t.inserter.isT3Composer })
                     return
                 }
                 lastInserted = text
@@ -342,6 +345,24 @@ class DictationController(
             }
         }
         if (prefs.sounds.value) sounds.play(Earcons.SUCCESS)
+    }
+
+    /** A deliberate new insertion. Never repeat transcription, formatting or a previous Send. */
+    internal fun insertHere(failure: DictationState.Failed, field: DictationTarget.Field) {
+        val words = failure.pendingInsert ?: return
+        if (_state.value !== failure || !field.inserter.isT3Composer) return
+        target = field
+        _state.value = DictationState.Processing("Inserting…")
+        job = scope.launch {
+            if (!field.inserter.insertRecovered(words)) {
+                _state.value = DictationState.Failed("Couldn't insert here. Your words are on the clipboard.", canRetry = false)
+                return@launch
+            }
+            lastInserted = words
+            lastTarget = field
+            lastRequest = VoiceRequest(field.context, null, VoiceRequest.Purpose.Dictation)
+            _state.value = fieldDone(words, field.inserter, submit = false)
+        }
     }
 
     private suspend fun fieldDone(text: String, inserter: TextInserter, submit: Boolean): DictationState {

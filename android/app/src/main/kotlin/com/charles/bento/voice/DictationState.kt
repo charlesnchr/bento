@@ -80,5 +80,7 @@ sealed interface DictationState {
         val canRetry: Boolean,
         /** The live transcript shown before transcription failed, so the words aren't simply gone. */
         val heard: String? = null,
+        /** Already formatted. Only a fresh tap may put it into another T3 composer. */
+        val pendingInsert: String? = null,
     ) : DictationState
 }

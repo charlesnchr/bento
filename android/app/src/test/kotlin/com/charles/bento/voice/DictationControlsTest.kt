@@ -12,16 +12,35 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class DictationControlsTest {
-    @Test fun onlyHiddenControlsInTheSameT3WindowCanKeepFocusDuringDictation() {
+    @Test fun t3SidebarCanKeepFocusButCannotTakeItDuringDictation() {
         fun allowed(pkg: String = TextInserter.T3_CODE, sameWindow: Boolean = true,
-                    visible: Boolean = false, editable: Boolean = false) =
-            TextInserter.isHiddenT3Control(pkg, sameWindow, visible, editable)
+                    visible: Boolean = false, editable: Boolean = false, sameControl: Boolean = false) =
+            TextInserter.canKeepT3Focus(pkg, sameWindow, visible, editable, sameControl)
 
         assertTrue(allowed())
+        assertTrue(allowed(visible = true, sameControl = true))
+        assertFalse(allowed(visible = true, sameControl = true, editable = true))
+        assertFalse(allowed(visible = true, sameControl = true, sameWindow = false))
         assertFalse(allowed(visible = true))
         assertFalse(allowed(editable = true))
         assertFalse(allowed(sameWindow = false))
         assertFalse(allowed(pkg = "another.app"))
+    }
+
+    @Test fun restoredEditorMustStillMatchTheDraftAtTheTap() {
+        val draft = TextInserter.Snapshot("hello", 5, 5)
+        val guard = TextInserter.SubmitGuard(draft)
+        assertNull(guard.check(draft.copy()))
+        assertEquals(TextInserter.SubmitBlock.FIELD_UNAVAILABLE, guard.check(null))
+        assertEquals(TextInserter.SubmitBlock.FIELD_UNAVAILABLE, TextInserter.SubmitGuard(null).check(draft))
+        assertEquals(TextInserter.SubmitBlock.DRAFT_CHANGED, guard.check(draft.copy(text = "other")))
+        assertEquals(TextInserter.SubmitBlock.DRAFT_CHANGED, guard.check(draft.copy(selStart = 1)))
+    }
+
+    @Test fun recoveringWordsOnlyOffersAnExplicitInsertionOrDismissal() {
+        val failed = DictationState.Failed("Copied", canRetry = false, pendingInsert = "the final transcript")
+        assertEquals(listOf(MicAction.INSERT, MicAction.DISMISS), micActions(failed))
+        assertTrue(micActions(failed.copy(pendingInsert = null)).isEmpty())
     }
 
     @Test fun suggestionChangesAreNotDraftEditsButTypedSuggestionsAre() {
