@@ -239,6 +239,24 @@ Vertex go through a small local helper you run yourself: see `helper/README.md`.
 Gemini Live always uses dictation's Google connection, the key or the helper,
 never both; Azure GPT-Live is the alternative either way.
 
+### Qwen live dictation on macOS
+
+For English dictation with Qwen Audio 3.1 ASR Flash Message, keep Gemini
+Transcribe as the upload fallback and turn on Live transcription under
+Settings → Dictation → Advanced. Create `~/.config/bento/qwen-live.json`
+with your Singapore workspace ID and the path to an existing environment file.
+
+```json
+{"workspace":"llm-example","envFile":"~/.config/dashscope.env"}
+```
+
+Bento reads `DASHSCOPE_API_KEY` from its environment or a literal assignment
+in that file. It never executes the file. Enable **Use Qwen for live English
+dictation** in Settings → Dictation. The switch sends microphone audio and
+dictionary terms to Alibaba Cloud in Singapore. Gemini handles uploads if
+streaming fails and still handles editing, meetings and the assistant.
+Turn the switch off to return to Gemini streaming.
+
 ## Configuration
 
 Everything lives in `~/.config/bento/config.json`, one section per module plus

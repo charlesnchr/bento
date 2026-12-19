@@ -90,6 +90,14 @@ final class DictationController {
             )
             return nil
         }
+        if !assistant, let config = settings.qwenLiveConfiguration {
+            guard let session = config.session(vocabulary: DictionaryStore().sanitizedVocabulary()) else {
+                Log.transcription.info("Qwen key unavailable, using the Gemini upload")
+                return nil
+            }
+            return LiveTranscriber(session: session, modelID: QwenLive.model,
+                                   replacementRules: { DictionaryStore().replacementRules() })
+        }
         guard let key = vertex?.bifrostKey ?? APIKeyStore.loadAPIKey(), !key.isEmpty else { return nil }
         let model = vertex?.isDirect == true ? "gemini-3.5-transcribe-live-preview" : "gemini-transcribe-live-1"
         let dictionary = DictionaryStore()
@@ -295,7 +303,8 @@ final class DictationController {
     private var readyStatus: String {
         let settings = SettingsStore()
         let engine = settings.transcriptionEngine
-        let prefix = vertexState.config?.isDirect == true ? "Vertex"
+        let prefix = settings.qwenLiveConfiguration != nil ? "Qwen Live"
+            : vertexState.config?.isDirect == true ? "Vertex"
             : vertexState.isRequested ? "Vertex verbatim"
             : engine.isLocal ? "\(engine.displayName) on this Mac" : "Ready"
         let verb = settings.singleTapHandsFreeEnabled ? "tap" : "hold"
@@ -418,7 +427,7 @@ final class DictationController {
             // removed falls back to Parakeet. Either way the line must follow.
             // engine.start() is reentrant; hud.show() is idempotent.
             if engineActive { refreshStatus() } else { activateEngine() }
-        case "transcriptionBackend", "dualTranscription", "gptTranscription":
+        case "transcriptionBackend", "dualTranscription", "gptTranscription", "qwenLiveEnabled", "liveTranscription":
             refreshStatus()
         default:
             break

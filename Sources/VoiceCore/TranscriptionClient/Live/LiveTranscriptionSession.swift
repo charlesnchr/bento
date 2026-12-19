@@ -20,8 +20,13 @@ import Foundation
 public protocol LiveTransport: AnyObject, Sendable {
     func connect() async throws
     func send(_ data: Data) async throws
+    func sendText(_ text: String) async throws
     func receive() async throws -> Data
     func close()
+}
+
+public extension LiveTransport {
+    func sendText(_ text: String) async throws { try await send(Data(text.utf8)) }
 }
 
 /// How a live session ended. Only `.completed` may replace the real transcript,
@@ -58,6 +63,8 @@ public actor LiveTranscriptionSession {
 
     private let transport: LiveTransport
     private let setup: LiveSetup
+    private var qwen: QwenLiveProtocol?
+    private var finishing = false
     public let ring: PCMRing
 
     private let commands: AsyncStream<Command>
@@ -94,6 +101,7 @@ public actor LiveTranscriptionSession {
     public init(transport: LiveTransport, setup: LiveSetup, ring: PCMRing = PCMRing()) {
         self.transport = transport
         self.setup = setup
+        self.qwen = setup.model == QwenLive.model ? QwenLiveProtocol() : nil
         self.ring = ring
         // Control items must never be dropped, so this stream is unbounded — it
         // carries at most a handful of wakeups, not audio. The audio is in the
@@ -112,7 +120,11 @@ public actor LiveTranscriptionSession {
     /// credential is refused — the caller falls back to the batch path.
     public func start(setupTimeout: TimeInterval = 5.0) async throws {
         try await transport.connect()
-        try await transport.send(LiveProtocol.setupFrame(setup))
+        if let qwen {
+            try await transport.sendText(qwen.command(start: true, vocabulary: setup.customVocabulary))
+        } else {
+            try await transport.send(LiveProtocol.setupFrame(setup))
+        }
 
         // Wait for setupComplete before streaming. Audio arriving meanwhile is
         // already accumulating in the ring, so nothing is lost by waiting.
@@ -128,7 +140,7 @@ public actor LiveTranscriptionSession {
             let remaining = deadline.timeIntervalSinceNow
             guard remaining > 0 else { break }
             let frame = try await Self.receive(from: transport, within: remaining)
-            guard let event = LiveProtocol.decode(frame) else { continue }
+            guard let event = decode(frame) else { continue }
             switch event {
             case .setupComplete:
                 didSetup = true
@@ -139,9 +151,9 @@ public actor LiveTranscriptionSession {
             }
             break
         }
-        guard didSetup else { throw LiveError.setupTimedOut }
+        guard didSetup, !closed else { throw LiveError.setupTimedOut }
 
-        try await transport.send(LiveProtocol.activityStartFrame())
+        if qwen == nil { try await transport.send(LiveProtocol.activityStartFrame()) }
         startPumps()
     }
 
@@ -161,6 +173,11 @@ public actor LiveTranscriptionSession {
         }
     }
 
+    private func decode(_ frame: Data) -> LiveEvent? {
+        if qwen != nil { return qwen?.decode(frame) }
+        return LiveProtocol.decode(frame)
+    }
+
     private func startPumps() {
         receiveLoop = Task { [weak self] in await self?.runReceiveLoop() }
         sendLoop = Task { [weak self] in await self?.runSendLoop() }
@@ -173,7 +190,7 @@ public actor LiveTranscriptionSession {
             // activityEnd behind the audio it must not overtake.
             for chunk in ring.drain() {
                 do {
-                    try await transport.send(LiveProtocol.audioFrame(chunk))
+                    try await transport.send(qwen == nil ? LiveProtocol.audioFrame(chunk) : chunk)
                     ring.markAccepted(chunk.count)
                 } catch {
                     recordFailure("send failed: \(error)")
@@ -182,7 +199,12 @@ public actor LiveTranscriptionSession {
             }
             if case .endActivity = command {
                 do {
-                    try await transport.send(LiveProtocol.activityEndFrame())
+                    if let qwen {
+                        finishing = true
+                        try await transport.sendText(qwen.command(start: false))
+                    } else {
+                        try await transport.send(LiveProtocol.activityEndFrame())
+                    }
                 } catch {
                     recordFailure("activityEnd failed: \(error)")
                 }
@@ -196,12 +218,17 @@ public actor LiveTranscriptionSession {
         while !closed {
             do {
                 let frame = try await transport.receive()
-                guard let event = LiveProtocol.decode(frame) else { continue }
+                guard let event = decode(frame) else { continue }
                 switch event {
                 case .partial(let text):
                     latestPartial = text
                     partialSink.yield(text)
                 case .final(let text):
+                    if qwen != nil {
+                        guard finishing else { recordFailure("Qwen task ended early"); return }
+                        finals = [text]
+                        return
+                    }
                     finals.append(text)
                     latestPartial = ""
                 case .activityStarted:
@@ -237,7 +264,14 @@ public actor LiveTranscriptionSession {
     /// keeps arriving through the tail drain and the trailing-capture window —
     /// key-up is not the end of speech.
     public func finish(deadline: TimeInterval = 6.0) async -> LiveOutcome {
-        guard didSetup else { return .unusable("setup never completed") }
+        // A brief utterance can end while the Singapore connection is opening.
+        if qwen != nil, !didSetup {
+            let until = Date().addingTimeInterval(min(2, deadline))
+            while !didSetup, !closed, !Task.isCancelled, Date() < until {
+                try? await Task.sleep(nanoseconds: 20_000_000)
+            }
+        }
+        guard didSetup, !closed else { return .unusable("setup never completed") }
         if let failure { close(); return .unusable(failure) }
         // Nothing has asked for a turn end yet, so this one is the server's own:
         // everything said after it was ignored.

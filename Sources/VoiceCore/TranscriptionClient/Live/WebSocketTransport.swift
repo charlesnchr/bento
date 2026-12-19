@@ -16,7 +16,7 @@ import Foundation
 
 /// The real socket.
 ///
-/// The credential goes in the `x-goog-api-key` HEADER, never `?key=`. Every
+/// The Gemini credential goes in the `x-goog-api-key` HEADER, never `?key=`. Every
 /// published example for this endpoint uses the query form, and it does work —
 /// but a TLS-terminating proxy logs the request line, query string included, so
 /// `?key=` writes the user's long-lived API key into whatever keeps those logs.
@@ -32,12 +32,14 @@ public final class WebSocketTransport: LiveTransport, @unchecked Sendable {
     private let apiKey: @Sendable () -> String
     private let session: URLSession
     private let endpointURL: URL
+    private let bearer: Bool
     private var task: URLSessionWebSocketTask?
     private let lock = NSLock()
 
     /// `requestTimeout` also bounds a quiet socket; a voice call outlives the dictation default.
     public init(apiKey: @escaping @Sendable () -> String, endpoint: URL = URL(string: WebSocketTransport.endpoint)!,
-                requestTimeout: TimeInterval = 30) {
+                requestTimeout: TimeInterval = 30, bearer: Bool = false) {
+        self.bearer = bearer
         self.apiKey = apiKey
         self.endpointURL = endpoint
         let config = URLSessionConfiguration.ephemeral
@@ -52,16 +54,23 @@ public final class WebSocketTransport: LiveTransport, @unchecked Sendable {
 
     public func connect() async throws {
         var request = URLRequest(url: endpointURL)
-        request.setValue(apiKey(), forHTTPHeaderField: "x-goog-api-key")
+        if bearer {
+            request.setValue("Bearer " + apiKey(), forHTTPHeaderField: "Authorization")
+        } else {
+            request.setValue(apiKey(), forHTTPHeaderField: "x-goog-api-key")
+        }
         let task = session.webSocketTask(with: request)
         lock.lock(); self.task = task; lock.unlock()
         task.resume()
     }
 
-    public func send(_ data: Data) async throws {
+    public func send(_ data: Data) async throws { try await sendFrame(.data(data)) }
+    public func sendText(_ text: String) async throws { try await sendFrame(.string(text)) }
+
+    private func sendFrame(_ frame: URLSessionWebSocketTask.Message) async throws {
         lock.lock(); let task = self.task; lock.unlock()
         guard let task else { throw LiveError.setupTimedOut }
-        try await task.send(.data(data))
+        try await task.send(frame)
     }
 
     public func receive() async throws -> Data {
