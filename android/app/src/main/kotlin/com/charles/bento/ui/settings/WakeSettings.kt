@@ -43,10 +43,8 @@ fun WakeSection(context: Context, tick: Int) {
     val notifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
 
     SettingsSection(
-        "Wake word",
-        footer = "Say “Pennyworth” and a voice call with Hermes starts in a new chat, hearing what you say after the word. " +
-            "It hangs up after 15 seconds of quiet. The model runs on the phone and nothing leaves it until you say the word; " +
-            "in a quiet room it doesn't run at all. Android shows the microphone in use while Bento listens.",
+        "Hands free",
+        footer = "Bento listens on this device. Saying “Pennyworth” starts a new Hermes call and shares what follows. The call ends after 15 seconds of silence.",
     ) {
         val status = when (val s = state) {
             WakeState.Off -> "Off"

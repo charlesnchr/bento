@@ -1,8 +1,18 @@
 # Bento for Android
 
-The phone side of Bento: Notes and Todo, synced live with your Macs through the same
-`bento-sync` server, home-screen widgets for both, and dictation and meeting notes through
-your own Gemini API key. Kotlin and Jetpack Compose (Glance for the widgets), Android 12+.
+Bento for phones and tablets syncs notes and tasks with your Macs through the same
+`bento-sync` server. It includes home screen widgets, dictation and meeting notes.
+The app uses Kotlin and Jetpack Compose (Glance for the widgets) and runs on Android 12+.
+
+## Finding your way around
+
+Switch between Notes, Tasks, Library, Voice and Hermes at the bottom of the screen.
+On wider screens the tabs move to the left, with Settings pinned at the bottom.
+On a phone, tap the gear at the top of any main tab.
+
+Try searching Settings for “Gboard”, “lowercase” or “WhatsApp”.
+Wide tablets show each page beside the settings list. You can also open **Mic button**
+and **Output style** directly from Voice. Back takes you to where you started.
 
 Bento keeps dictation audio for 30 days by default. Settings → Dictation can
 [archive existing and future recordings](../docs/DICTATION_ARCHIVE.md) with their transcripts
@@ -93,12 +103,13 @@ installs only through Android's advanced install flow or `adb`.
 
 1. Install the APK from the latest `android-v*` release (allow installs from your browser
    or file manager once).
-2. On the Mac: Bento Settings → Notes → **Pair Android Phone…**, then in Bento on the phone
-   **Scan pairing code** (Voice tab or Settings). The code carries the server, the sync
-   token and, if you tick it, the Gemini API key.
-3. Voice tab → follow the checklist: microphone, **Accessibility → Bento dictation** (for
-   the bubble and the held Volume Down), and **Allow background activity** (ColorOS
-   otherwise stops live sync and the accessibility service). Android 13+ greys out the
+2. On the Mac, open **Bento Settings → Notes → Pair Android Phone…**. On Android, open
+   **Settings → Sync & pairing → Scan pairing code**. The code carries the server, the
+   sync token and, if you tick it, the Gemini API key.
+3. Open **Voice → Finish setup**. Allow microphone access and turn on **Accessibility →
+   Bento dictation** for the floating mic and hold to talk. On ColorOS, allow background
+   activity to keep sync and dictation running.
+   Android 13+ greys out the
    accessibility switch for an APK opened from a browser or file manager ("restricted
    settings"; signing doesn't matter). Tap the greyed entry once and close the notice ("App
    was denied access" on 15+, "Restricted setting" before), then App info → ⋮ → **Allow
@@ -144,7 +155,7 @@ long-press the mic to change that app’s style.
 
 ## Hermes
 
-The Assistant tab talks to Hermes's API server (the gateway's `api_server` platform), the
+The Hermes tab talks to Hermes's API server (the gateway's `api_server` platform), the
 same one Open WebUI-style clients use: a Hermes conversation is a session, a message to it is
 `POST /api/sessions/{id}/chat/stream`, and stopping one closes the stream (Hermes interrupts the
 agent) and calls `POST /v1/runs/{run}/stop`. Serve it only on your tailnet: bind

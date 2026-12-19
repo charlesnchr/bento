@@ -7,6 +7,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -27,46 +28,43 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Chat
+import androidx.compose.material.icons.automirrored.rounded.HelpOutline
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.ArrowDropDown
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.CallEnd
-import androidx.compose.material.icons.rounded.Block
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Error
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.Pause
-import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Warning
-import androidx.compose.material.icons.automirrored.rounded.Chat
-import androidx.compose.material.icons.automirrored.rounded.HelpOutline
-import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.ArrowDropDown
-import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.Memory
-import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
@@ -79,7 +77,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -114,16 +111,20 @@ import com.charles.bento.assistant.CallUi
 import com.charles.bento.assistant.TaskUi
 import com.charles.bento.core.assistant.ChatMessage
 import com.charles.bento.core.assistant.HermesChoice
-import com.charles.bento.core.assistant.live.TaskLabel
 import com.charles.bento.core.assistant.HermesSession
+import com.charles.bento.core.assistant.live.TaskLabel
 import com.charles.bento.graph
+import com.charles.bento.ui.BentoHeader
+import com.charles.bento.ui.EmptyPage
 import com.charles.bento.ui.HomeAction
 import com.charles.bento.ui.SettingsRoute
+import com.charles.bento.ui.readableWidth
+import com.charles.bento.ui.settings.SettingsPage
 import com.charles.bento.ui.theme.SansCode
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableStateFlow
 import java.text.DateFormat
 import java.util.Date
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 
 /**
  * The assistant's conversation, typed or spoken: a main thread where Gemini answers what it can and
@@ -167,25 +168,16 @@ fun AssistantScreen(modifier: Modifier, nav: NavController, homeAction: MutableS
     val sheetTasks = state.call?.tasks.orEmpty() + state.tasks.filter { !it.detached || it.active }
     val detachedDuringCall = if (state.call != null) state.tasks.filter { it.detached && it.active } else emptyList()
     Column(modifier.fillMaxSize().imePadding()) {
-        TopAppBar(
-            title = {
-                Column {
-                    Text(state.title ?: "Hermes", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    if (state.title != null) Text("Hermes", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-            },
-            actions = {
-                if (configured) {
-                    IconButton(onClick = { assistant.refreshHistory(); showHistory = true }) { Icon(Icons.Rounded.History, "Conversations") }
-                    IconButton(onClick = { assistant.newChat() }, enabled = !state.busy && state.call == null) { Icon(Icons.Rounded.Add, "New chat") }
-                }
-                IconButton(onClick = { nav.navigate(SettingsRoute) }) { Icon(Icons.Rounded.Settings, "Settings") }
-            },
-        )
+        BentoHeader(state.title ?: "Hermes", nav, if (state.title != null) "Hermes" else null) {
+            if (configured) {
+                IconButton(onClick = { assistant.refreshHistory(); showHistory = true }) { Icon(Icons.Rounded.History, "Conversations") }
+                IconButton(onClick = { assistant.newChat() }, enabled = !state.busy && state.call == null) { Icon(Icons.Rounded.Add, "New chat") }
+            }
+        }
         if (state.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
         Box(Modifier.weight(1f)) {
             when {
-                !configured -> SetupCard { nav.navigate(SettingsRoute) }
+                !configured -> SetupCard { nav.navigate(SettingsRoute(SettingsPage.Hermes)) }
                 state.messages.isEmpty() && state.caption == null && !state.loading -> EmptyChat()
                 // A task's session opens in the chat once the call is over; during it, the task's sheet shows it.
                 else -> Messages(state.sessionId, state.messages, state.caption, state.working || state.thinking,
@@ -228,29 +220,15 @@ fun AssistantScreen(modifier: Modifier, nav: NavController, homeAction: MutableS
 
 @Composable
 private fun SetupCard(onSetup: () -> Unit) {
-    Column(Modifier.fillMaxSize().padding(32.dp), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
-        Icon(Icons.Rounded.AutoAwesome, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(48.dp))
-        Spacer(Modifier.size(16.dp))
-        Text("Talk to Hermes", style = MaterialTheme.typography.headlineSmall)
-        Spacer(Modifier.size(8.dp))
-        Text(
-            "Chat with your Hermes agent or call it by voice, over your tailnet. Add its API server and key in Settings, " +
-                "or scan the code Hermes's machine shows.",
-            style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        Spacer(Modifier.size(20.dp))
+    EmptyPage(Icons.Rounded.AutoAwesome, "Talk to Hermes",
+        "Scan your Hermes code or enter your private server and key to start a chat or voice call.") {
         Button(onClick = onSetup) { Text("Set up Hermes") }
     }
 }
 
 @Composable
 private fun EmptyChat() {
-    Column(Modifier.fillMaxSize().padding(32.dp), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
-        Icon(Icons.Rounded.AutoAwesome, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(40.dp))
-        Spacer(Modifier.size(12.dp))
-        Text("Ask anything, typed or by voice. Hermes takes on the work while you carry on.", style = MaterialTheme.typography.bodyLarge,
-             color = MaterialTheme.colorScheme.onSurfaceVariant)
-    }
+    EmptyPage(Icons.Rounded.AutoAwesome, "How can I help?", "Type a message or start a voice call.")
 }
 
 // The saved position goes in and out through functions, not as the Prefs.Pref: the Compose compiler reads a $stable
@@ -300,7 +278,7 @@ private fun Messages(
         returned = false
         if (atEnd && list.layoutInfo.totalItemsCount > 0) list.animateScrollToItem(list.layoutInfo.totalItemsCount - 1)
     }
-    LazyColumn(Modifier.fillMaxSize().testTag("assistant-messages"), state = list, contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+    LazyColumn(Modifier.fillMaxSize().readableWidth().testTag("assistant-messages"), state = list, contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
                verticalArrangement = Arrangement.spacedBy(10.dp)) {
         items(messages, key = { it.id }) { m ->
             when (m.role) {
@@ -472,7 +450,7 @@ private fun ErrorBar(message: String, onDismiss: () -> Unit) {
 private fun Composer(working: Boolean, stoppable: Boolean, onSend: (String) -> Unit, onStop: () -> Unit, onCall: () -> Unit) {
     var text by rememberSaveable { mutableStateOf("") }
     Surface(color = MaterialTheme.colorScheme.surface) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.Bottom) {
+        Row(Modifier.readableWidth().padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.Bottom) {
             TextField(
                 text, { text = it },
                 placeholder = { Text("Message Hermes") },
@@ -510,7 +488,7 @@ private fun ModelPicker(assistant: AssistantController) {
     var effortMenu by remember { mutableStateOf(false) }
     val options = models.options
     Surface(color = MaterialTheme.colorScheme.surface) {
-        Row(Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.readableWidth().padding(start = 8.dp, end = 8.dp, top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.weight(1f, fill = false)) {
                 TextButton(onClick = { assistant.loadModels(); modelMenu = true }, modifier = Modifier.testTag("assistant-model")) {
                     Icon(Icons.Rounded.Memory, null, Modifier.size(16.dp))

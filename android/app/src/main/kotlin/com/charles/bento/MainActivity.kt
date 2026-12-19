@@ -24,7 +24,8 @@ class MainActivity : ComponentActivity() {
         installSplashScreen()
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        pendingIntent.value = intent
+        // Navigation restores its own stack. Replaying a shortcut here would open it again on rotation.
+        if (savedInstanceState == null) pendingIntent.value = intent
         setContent {
             val theme by graph.prefs.theme.flow.collectAsStateWithLifecycle()
             BentoTheme(theme) { BentoRoot(this, pendingIntent) }

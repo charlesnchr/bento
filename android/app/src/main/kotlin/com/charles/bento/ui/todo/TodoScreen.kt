@@ -1,34 +1,24 @@
 package com.charles.bento.ui.todo
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.DoneAll
 import androidx.compose.material.icons.rounded.Event
-import androidx.compose.material.icons.rounded.ExpandMore
-import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.WbSunny
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -39,10 +29,6 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.SwipeToDismissBox
 import androidx.compose.material3.SwipeToDismissBoxValue
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextField
-import androidx.compose.material3.TextFieldDefaults
-import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -59,7 +45,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavController
@@ -75,9 +60,15 @@ import com.charles.bento.core.todo.isCompleted
 import com.charles.bento.core.todo.name
 import com.charles.bento.core.todo.project
 import com.charles.bento.graph
+import com.charles.bento.ui.BentoHeader
+import com.charles.bento.ui.CreateButton
+import com.charles.bento.ui.EmptyPage
+import com.charles.bento.ui.FilterOption
+import com.charles.bento.ui.FilterStrip
 import com.charles.bento.ui.HomeAction
 import com.charles.bento.ui.Routes
-import com.charles.bento.ui.SettingsRoute
+import com.charles.bento.ui.SearchHeader
+import com.charles.bento.ui.readableWidth
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
@@ -123,7 +114,6 @@ fun TodoScreen(modifier: Modifier, nav: NavController, homeAction: MutableStateF
     var picker by rememberSaveable { mutableStateOf(false) }
     var detail by rememberSaveable { mutableStateOf<String?>(null) }
     var schedule by remember { mutableStateOf<String?>(null) }
-    var menu by remember { mutableStateOf(false) }
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val haptics = LocalHapticFeedback.current
@@ -160,47 +150,31 @@ fun TodoScreen(modifier: Modifier, nav: NavController, homeAction: MutableStateF
         snackbarHost = { SnackbarHost(snackbar) },
         topBar = {
             if (searching) {
-                TopAppBar(title = {
-                    TextField(
-                        query, { query = it }, placeholder = { Text("Search tasks") }, singleLine = true,
-                        colors = TextFieldDefaults.colors(focusedContainerColor = Color.Transparent, unfocusedContainerColor = Color.Transparent,
-                                                          focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }, actions = { IconButton(onClick = { searching = false; query = "" }) { Icon(Icons.Rounded.Check, "Done") } })
+                SearchHeader(query, "Search tasks", { query = it }) { searching = false; query = "" }
             } else {
-                TopAppBar(
-                    title = {
-                        Row(Modifier.clickable { picker = true }.padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Text(store.title(view), fontWeight = FontWeight.SemiBold)
-                            Icon(Icons.Rounded.ExpandMore, "Choose a list")
-                        }
-                    },
-                    actions = {
+                Column {
+                    BentoHeader("Tasks", nav, if (showCompleted) "Including completed" else null) {
                         IconButton(onClick = { searching = true }) { Icon(Icons.Rounded.Search, "Search") }
-                        Box {
-                            IconButton(onClick = { menu = true }) { Icon(Icons.Rounded.MoreVert, "More") }
-                            DropdownMenu(menu, onDismissRequest = { menu = false }) {
-                                DropdownMenuItem(text = { Text(if (showCompleted) "Hide completed" else "Show completed") },
-                                                 onClick = { showCompleted = !showCompleted; menu = false })
-                                DropdownMenuItem(text = { Text("Settings") }, leadingIcon = { Icon(Icons.Rounded.Settings, null) },
-                                                 onClick = { menu = false; nav.navigate(SettingsRoute) })
-                            }
+                        androidx.compose.material3.IconToggleButton(checked = showCompleted, onCheckedChange = { showCompleted = it }) {
+                            Icon(Icons.Rounded.DoneAll, if (showCompleted) "Hide completed" else "Show completed")
                         }
-                    },
-                )
+                    }
+                    val custom = view is TodoListView.Project || view is TodoListView.Label
+                    FilterStrip {
+                        FilterOption(if (custom) store.title(view) else "Lists", custom, icon = Icons.Rounded.FolderOpen) { picker = true }
+                        listOf(TodoListView.Today, TodoListView.Inbox, TodoListView.Upcoming).forEach { option ->
+                            FilterOption(store.title(option), view == option) { graph.prefs.todoView.value = option.encode() }
+                        }
+                    }
+                }
             }
         },
-        floatingActionButton = {
-            FloatingActionButton(onClick = { quickAdd = true }, containerColor = MaterialTheme.colorScheme.primary) {
-                Icon(Icons.Rounded.Add, "Add task")
-            }
-        },
+        floatingActionButton = { CreateButton("Add task") { quickAdd = true } },
     ) { padding ->
         if (rows.isEmpty()) {
             EmptyState(view, Modifier.padding(padding))
         } else {
-            LazyColumn(Modifier.fillMaxSize().padding(padding), contentPadding = PaddingValues(bottom = 96.dp)) {
+            LazyColumn(Modifier.fillMaxSize().padding(padding).readableWidth(), contentPadding = PaddingValues(bottom = 96.dp)) {
                 items(rows, key = { it.id }) { row ->
                     when (row) {
                         is TodoRow.Header -> GroupHeader(row.title, row.subtitle, overdue = row.headerId == "overdue")
@@ -271,23 +245,19 @@ private fun SwipeableTask(onComplete: () -> Unit, onSchedule: () -> Unit, conten
 
 @Composable
 private fun EmptyState(view: TodoListView, modifier: Modifier) {
-    Column(modifier.fillMaxSize().padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
-        Box(Modifier.size(72.dp).background(MaterialTheme.colorScheme.secondaryContainer, RoundedCornerShape(36.dp)), contentAlignment = Alignment.Center) {
-            Icon(if (view is TodoListView.Today) Icons.Rounded.WbSunny else Icons.Rounded.Check, null, tint = MaterialTheme.colorScheme.onSecondaryContainer)
-        }
-        Spacer(Modifier.size(16.dp))
-        Text(
-            when (view) {
-                TodoListView.Today -> "Nothing due today."
-                TodoListView.Inbox -> "Your inbox is empty."
-                is TodoListView.Search -> if (view.query.isBlank()) "Type to search." else "No tasks match “${view.query}”."
-                else -> "No tasks here."
-            },
-            style = MaterialTheme.typography.titleMedium,
-        )
-        Spacer(Modifier.size(6.dp))
-        Text("Tap + to add one: “Call mum tomorrow 5pm p1 #Family”", style = MaterialTheme.typography.bodyMedium,
-             color = MaterialTheme.colorScheme.onSurfaceVariant)
+    val title = when (view) {
+        TodoListView.Today -> "Nothing due today"
+        TodoListView.Inbox -> "Your inbox is empty"
+        is TodoListView.Search -> if (view.query.isBlank()) "Search tasks" else "No matching tasks"
+        else -> "No tasks here"
     }
+    EmptyPage(
+        when (view) {
+            TodoListView.Today -> Icons.Rounded.WbSunny
+            is TodoListView.Search -> Icons.Rounded.Search
+            else -> Icons.Rounded.Check
+        }, title,
+        if (view is TodoListView.Search) "Try a task name, project or label." else "Add a task with a date, like “Call Mum tomorrow at 5pm”.",
+        modifier,
+    )
 }
-
