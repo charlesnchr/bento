@@ -46,9 +46,9 @@ class DictationControlsTest {
         assertFalse(TextInserter.isPlaceholder("Message", -1, emptyList(), "com.example"))
     }
 
-    @Test fun noSubmissionDuringRecordingOrBeforeAnEditorConfirmsTheText() {
+    @Test fun separateFinishAndSubmitChoiceOnlyWhileListening() {
         val listening = DictationState.Listening(0f, "Hello", null, true, 10L)
-        assertEquals(listOf(MicAction.FINISH, MicAction.CANCEL), micActions(listening))
+        assertEquals(listOf(MicAction.FINISH, MicAction.FINISH_AND_SUBMIT, MicAction.CANCEL), micActions(listening))
         assertEquals(micActions(listening), micActions(listening.copy(editing = true)))
         assertEquals(listOf(MicAction.WAIT), micActions(DictationState.Processing("Hello")))
         val done = DictationState.Done("Hello", undo = {}, canEdit = true)
@@ -56,6 +56,31 @@ class DictationControlsTest {
         val confirmed = done.copy(submit = SubmitAction(SubmitKind.ENTER) { error("rendering must not submit") })
         assertEquals(listOf(MicAction.DICTATE, MicAction.SUBMIT, MicAction.EDIT, MicAction.UNDO, MicAction.DISMISS), micActions(confirmed))
         assertTrue(micActions(DictationState.Failed("Error", true)).isEmpty())
+    }
+
+    @Test fun tickKeepsTheDraftForReviewAndPlaneSubmitsOnce() {
+        var taps = 0
+        val send = SubmitAction.offer { SubmitAction(SubmitKind.SEND) { taps++; true } }
+        val done = DictationState.Done("Hello", undo = {}, canEdit = true, submit = send)
+        assertEquals(done, done.afterInsertion(submitNow = false) { error("unexpected failure") })
+        assertEquals(0, taps)
+        assertEquals(DictationState.Idle, done.afterInsertion(submitNow = true) { error("unexpected failure") })
+        assertEquals(1, taps)
+        assertFalse(assertNotNull(send).perform())
+        assertEquals(1, taps)
+    }
+
+    @Test fun missingOrFailedSubmissionLeavesEditAndUndoWithoutRetrying() {
+        var attempts = 0
+        var failures = 0
+        val done = DictationState.Done("Hello", undo = {}, canEdit = true)
+        val refused = SubmitAction(SubmitKind.ENTER) { attempts++; false }
+        for (action in listOf(null, refused)) {
+            val result = done.copy(submit = action).afterInsertion(submitNow = true) { failures++ }
+            assertEquals(done, result)
+        }
+        assertEquals(1, attempts)
+        assertEquals(2, failures)
     }
 
     @Test fun submitRechecksTheEditorAndNeverChangesActionOrFiresTwice() {
@@ -105,23 +130,34 @@ class DictationControlsTest {
         assertFalse(TextInserter.isT3ButtonPosition(360, -44, 400, 88, 2f))
     }
 
-    @Test fun floatingControlsGrowUpOrDownAlongTheSameEdge() {
+    private val listening = micActions(DictationState.Listening(0f, "", null, true, 1L))
+    private val result = listOf(MicAction.DICTATE, MicAction.SUBMIT, MicAction.EDIT, MicAction.UNDO, MicAction.DISMISS)
+
+    @Test fun floatingPlaneSitsImmediatelyBelowTheTickOnEitherEdge() {
         val tablet = MicAnchor(1158, 640, 0, 24, 1200, 780, docked = false)
-        assertEquals(ControlLayout(1130, 564, 56, 104, vertical = true, reverse = true), tablet.layout(2, 48, 4))
-        assertEquals(ControlLayout(1130, 420, 56, 248, vertical = true, reverse = true), tablet.layout(5, 48, 4))
-        val left = tablet.copy(x = 42, y = 80)
-        assertEquals(ControlLayout(14, 52, 56, 248, vertical = true, reverse = false), left.layout(5, 48, 4))
+        val order = listOf(MicAction.CANCEL, MicAction.FINISH, MicAction.FINISH_AND_SUBMIT)
+        for (x in listOf(42, 1158)) for (y in listOf(100, 400, 640, 704)) {
+            assertEquals(ControlLayout(x - 28, y - 76, 56, 152, true, order),
+                tablet.copy(x = x, y = y).layout(listening, 48, 4))
+        }
+        assertEquals(ControlLayout(1130, 420, 56, 248, true, result.reversed()), tablet.layout(result, 48, 4))
     }
 
-    @Test fun theFirstButtonStaysUnderTheFingerAcrossStages() {
+    @Test fun nearTheKeyboardOrTopEdgeControlsGrowIntoFreeSpace() {
+        val low = MicAnchor(358, 490, 0, 24, 390, 525, docked = false)
+        assertEquals(ControlLayout(330, 366, 56, 152, true, listening.reversed()), low.layout(listening, 48, 4))
+        assertEquals(ControlLayout(330, 32, 56, 152, true, listening), low.copy(y = 60).layout(listening, 48, 4))
+    }
+
+    @Test fun primaryButtonStaysUnderTheFingerAcrossStages() {
         for (docked in listOf(true, false)) {
             for (x in listOf(38, 360, 680)) for (y in listOf(64, 450, 784)) {
                 val anchor = MicAnchor(x, y, 0, 24, 720, 840, docked)
-                for (count in 1..5) {
-                    val bar = assertNotNull(anchor.layout(count, 48, 4))
-                    val first = if (bar.reverse) count - 1 else 0
-                    assertEquals(x, bar.x + 28 + if (bar.vertical) 0 else 48 * first)
-                    assertEquals(y, bar.y + 28 + if (bar.vertical) 48 * first else 0)
+                for (actions in listOf(listening, listOf(MicAction.WAIT), result.take(3), result.take(4), result)) {
+                    val bar = assertNotNull(anchor.layout(actions, 48, 4))
+                    val primary = bar.actions.indexOf(actions.first())
+                    assertEquals(x, bar.x + 28 + if (bar.vertical) 0 else 48 * primary)
+                    assertEquals(y, bar.y + 28 + if (bar.vertical) 48 * primary else 0)
                     assertTrue(bar.x >= 0 && bar.y >= 24 && bar.x + bar.width <= 720 && bar.y + bar.height <= 840)
                 }
             }
@@ -130,9 +166,10 @@ class DictationControlsTest {
 
     @Test fun dockedAndLandscapeControlsOpenInwardsAndStayInTheirPane() {
         val dock = MicAnchor(358, 525, 0, 24, 390, 850, docked = true)
-        assertEquals(ControlLayout(138, 497, 248, 56, vertical = false, reverse = true), dock.layout(5, 48, 4))
+        assertEquals(ControlLayout(234, 497, 152, 56, false, listening.reversed()), dock.layout(listening, 48, 4))
+        assertEquals(ControlLayout(138, 497, 248, 56, false, result.reversed()), dock.layout(result, 48, 4))
         val pane = MicAnchor(720, 100, 700, 30, 1100, 220, docked = false)
-        assertEquals(ControlLayout(700, 72, 248, 56, vertical = false, reverse = false), pane.layout(5, 48, 4))
-        assertNull(pane.copy(right = 850).layout(5, 48, 4))
+        assertEquals(ControlLayout(700, 72, 248, 56, false, result), pane.layout(result, 48, 4))
+        assertNull(pane.copy(right = 850).layout(result, 48, 4))
     }
 }

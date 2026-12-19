@@ -436,7 +436,7 @@ class DictationOverlay(
         }
         // Meter and partial updates only redraw the buttons. The window changes once per stage.
         if (controls != null && state is DictationState.Listening && pillStage == state::class) return
-        val layout = a.layout(micActions(state).size, px(48), px(4)) ?: return hideControls()
+        val layout = a.layout(micActions(state), px(48), px(4)) ?: return hideControls()
         if (layout == controlLayout) return
         // Growing upwards or leftwards moves the window origin. Android otherwise slides the
         // resized window from its old origin, briefly pulling the button away from the finger.
@@ -468,6 +468,7 @@ class DictationOverlay(
                 if (live is DictationState.Listening && current is DictationState.Listening && live.startedAt == current.startedAt) {
                     when (action) {
                         MicAction.FINISH -> dictation.stop()
+                        MicAction.FINISH_AND_SUBMIT -> dictation.stopAndSubmit()
                         MicAction.CANCEL -> dictation.cancel()
                         else -> Unit
                     }

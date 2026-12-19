@@ -10,6 +10,7 @@ import android.os.PersistableBundle
 import android.text.InputType
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction
+import kotlinx.coroutines.delay
 
 /**
  * Puts dictated text into a text field of another app through its accessibility node,
@@ -59,7 +60,7 @@ class TextInserter(private val context: Context, private val node: Accessibility
         // Unfocused in-app composers (React Native, some Compose/WebViews) may ignore ACTION_SET_TEXT
         // or ACTION_PASTE until the field receives input focus; focus once and retry.
         if (!node.isFocused && focusField()) {
-            kotlinx.coroutines.delay(90)
+            delay(90)
             node.refresh()
             if (node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_SET_TEXT } &&
                 trySetText(text, updated, caret)
@@ -68,7 +69,7 @@ class TextInserter(private val context: Context, private val node: Accessibility
             }
         }
         val pasted = paste(insertion)
-        if (pasted) kotlinx.coroutines.delay(150) // allow asynchronous editors to confirm the insertion
+        if (pasted) delay(150) // allow asynchronous editors to confirm the insertion
         log("paste ${if (pasted) "worked" else "failed"}; set text ${if (canSet) "offered" else "not offered"}")
         return pasted
     }
@@ -78,7 +79,7 @@ class TextInserter(private val context: Context, private val node: Accessibility
         val ok = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
         if (!ok) return false
         // Compose and some views apply it on the next frame: look again before deciding
-        kotlinx.coroutines.delay(150)
+        delay(150)
         setSelection(caret, caret)
         return verify(beforeText, updated)
     }
@@ -127,38 +128,60 @@ class TextInserter(private val context: Context, private val node: Accessibility
         val args = Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, updated) }
         if (!node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) return false
         expected = updated
-        kotlinx.coroutines.delay(150)
+        delay(150)
         val end = insertedAt + replacement.length
         setSelection(end, end)
         return node.refresh() && node.text?.toString() == updated
     }
 
-    suspend fun submitAction(): SubmitAction? {
-        val action = offerSubmit()
-        if (action != null || pkg != T3_CODE) return action
-        // T3 animates its toolbar for 220 ms. Text can be readable before Send is enabled.
-        // Give it one more look before showing the controls. Never retry a tap.
-        kotlinx.coroutines.delay(150)
-        return offerSubmit()
+    private fun activeEditorRoot(): AccessibilityNodeInfo? {
+        if (!node.refresh() || node.windowId != windowId || node.packageName?.toString() != pkg ||
+            !node.isVisibleToUser || !node.isEditable || !node.isEnabled || node.isPassword ||
+            !isDictatableInputType(node.inputType)
+        ) return null
+        val root = node.window?.takeIf { it.isActive }?.root ?: return null
+        val focus = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        return root.takeIf { focus == null || focus == node }
+    }
+
+    /** A tap authorises this draft and selection only. Final transcription may take seconds. */
+    internal fun submitGuard(): () -> Boolean {
+        fun snapshot(): Snapshot? {
+            activeEditorRoot() ?: return null
+            return Snapshot(node.text?.toString().orEmpty(), node.textSelectionStart, node.textSelectionEnd)
+        }
+        val original = snapshot()
+        return { original != null && snapshot() == original }
+    }
+
+    suspend fun submitAction(afterAccept: Boolean = false): SubmitAction? {
+        // Text can appear before Send is enabled (T3 animates its toolbar for 220 ms).
+        // Retry discovery only. A click is never retried.
+        val retries = when {
+            afterAccept -> 3
+            pkg == T3_CODE -> 1
+            else -> 0
+        }
+        repeat(retries) {
+            offerSubmit(afterAccept)?.let { return it }
+            delay(150)
+        }
+        return offerSubmit(afterAccept)
     }
 
     /** Only offer an action the original editor exposes after reading back the complete draft. */
-    private fun offerSubmit(): SubmitAction? {
+    private fun offerSubmit(afterAccept: Boolean): SubmitAction? {
         val draft = expected ?: return null
         return SubmitAction.offer {
-            if (!node.refresh() || node.windowId != windowId || node.packageName?.toString() != pkg ||
-                !node.isVisibleToUser || !node.isEditable || !node.isEnabled || node.isPassword || node.isShowingHintText ||
-                !isDictatableInputType(node.inputType) || node.text?.toString() != draft || draft.isBlank() || expected != draft
-            ) return@offer null
-            val root = node.window?.takeIf { it.isActive }?.root ?: return@offer null
-            val focus = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-            if (focus != null && focus != node) return@offer null
+            val root = activeEditorRoot() ?: return@offer null
+            if (node.isShowingHintText || node.text?.toString() != draft || draft.isBlank() || expected != draft) return@offer null
             if (pkg == T3_CODE && (node.isMultiLine || node.inputType and InputType.TYPE_TEXT_FLAG_MULTI_LINE != 0)) {
                 return@offer t3Submit(root)
             }
             val send = whatsAppSend(root)
             when {
                 send != null -> SubmitAction(SubmitKind.SEND) { send.performAction(AccessibilityNodeInfo.ACTION_CLICK) }
+                afterAccept && isWhatsAppEntry -> null // Enter would add a newline while Send is loading
                 node.isFocused && node.actionList.any { it.id == AccessibilityAction.ACTION_IME_ENTER.id } ->
                     SubmitAction(SubmitKind.ENTER) { node.performAction(AccessibilityAction.ACTION_IME_ENTER.id) }
                 else -> null
@@ -193,8 +216,10 @@ class TextInserter(private val context: Context, private val node: Accessibility
 
     // WhatsApp's multiline editor normally treats Enter as a newline. Only its own conversation
     // composer has this pair of IDs.
+    private val isWhatsAppEntry get() = pkg in WHATSAPP && node.viewIdResourceName == "$pkg:id/entry"
+
     private fun whatsAppSend(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
-        if (pkg !in WHATSAPP || node.viewIdResourceName != "$pkg:id/entry") return null
+        if (!isWhatsAppEntry) return null
         if (root.findAccessibilityNodeInfosByViewId("$pkg:id/entry").singleOrNull { it.isVisibleToUser } != node) return null
         return root.findAccessibilityNodeInfosByViewId("$pkg:id/send").singleOrNull {
             it.windowId == windowId && it.packageName?.toString() == pkg && it.isVisibleToUser && it.isEnabled && it.isClickable
