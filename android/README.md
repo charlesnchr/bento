@@ -107,14 +107,20 @@ installs only through Android's advanced install flow or `adb`.
 
 ## Dictating into another app
 
-Tap the floating or docked mic to start. Tap the tick in the same spot to finish, or × to
-cancel. Once the text appears, tap the mic to add more, the pencil to edit by voice, or the
-curved arrow to undo. The controls close after eight seconds or when you tap ×.
+Tap the floating or docked mic to start. Tap the tick to insert and review, the paper plane
+to **accept and submit** in one tap, or × to cancel. The tick stays over the mic. The plane
+sits below it when there’s room, or beside it when docked.
+
+After the tick, tap the mic to add more, the pencil to edit by voice, the curved arrow to
+undo or the app’s submit action to send. The controls close after eight seconds or when
+you tap ×.
 
 Enter uses the focused field’s keyboard action. In WhatsApp, Bento can tap the chat’s Send
 button. In T3 Code, software Enter adds a line, so Bento uses the composer’s Send, Queue
-or Steer button when it recognises the English label. Each requires a separate tap and
-an unchanged draft and action. If the button is missing, use the app’s own controls.
+or Steer button when it recognises the English label. Bento checks the complete draft in
+the original field before submitting. If the field changes while transcription finishes,
+the paper plane copies the result to the clipboard instead. If Bento can’t confirm the
+insertion or find a submit action, check the draft and use the app’s own controls.
 
 Under Settings → Output style, choose a default or pick an app. Lowercase keeps punctuation.
 Casual also drops a single final full stop. Both run locally on new dictation with the bubble,

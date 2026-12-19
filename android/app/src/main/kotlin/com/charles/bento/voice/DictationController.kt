@@ -14,6 +14,8 @@ import com.charles.bento.settings.DictationStyle
 import com.charles.bento.settings.Prefs
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -183,7 +185,11 @@ class DictationController(
         _state.update { st -> if (st is DictationState.Listening) st.copy(partial = text) else st }
     }
 
-    fun stop() {
+    fun stop() = finish(submit = false)
+
+    fun stopAndSubmit() = finish(submit = true)
+
+    private fun finish(submit: Boolean) {
         val st = _state.value as? DictationState.Listening ?: return
         if (capture == null) {
             // let go before the microphone opened (a quick tap of the key): nothing was recorded
@@ -194,12 +200,15 @@ class DictationController(
         }
         if (prefs.sounds.value) sounds.play(Earcons.STOP)
         _state.value = DictationState.Processing(st.partial, editing)
+        // Only this tap can submit. A retry, a held key or the next recording starts fresh.
+        val submitGuard = if (submit) (target as? DictationTarget.Field)?.inserter?.submitGuard() else null
         val s = session
         session = null
         job = scope.launch {
             // the microphone stays open a moment for a word still being spoken; the session
             // says when it has enough (feed returns false), and finish waits for that
             val text = runCatching { s?.finish() ?: "" }
+            currentCoroutineContext().ensureActive()
             log("finished: ${text.exceptionOrNull()?.message ?: "${text.getOrNull()?.length} chars"}")
             releaseMic()
             VoiceService.exit(context, VoiceService.KIND_DICTATION)
@@ -208,7 +217,7 @@ class DictationController(
                 return@launch
             }
             text.onFailure { fail(it.message ?: "Transcription failed", canRetry = true, heard = st.partial.trim().ifEmpty { null }) }
-                .onSuccess { deliver(it.trim()) }
+                .onSuccess { deliver(it.trim(), submitGuard) }
         }
     }
 
@@ -262,7 +271,7 @@ class DictationController(
         return all.firstOrNull { it.first == id }?.second ?: "Default"
     }
 
-    private suspend fun deliver(transcript: String) {
+    private suspend fun deliver(transcript: String, submitGuard: (() -> Boolean)?) {
         val t = target ?: return
         // An explicit voice edit can ask for different casing. Leave both the instruction and its result alone.
         val text = if (editing) transcript else style.format(transcript)
@@ -270,19 +279,27 @@ class DictationController(
             _state.value = DictationState.Failed("Didn't catch anything", canRetry = true)
             return
         }
-        if (editing) {
-            val previous = lastInserted ?: return
-            val rewritten = runCatching { pipeline().edit(text, previous, lastRequest ?: VoiceRequest(t.context, null, VoiceRequest.Purpose.Dictation)) }
-                .getOrElse { fail(it.message ?: "Couldn't rewrite it", canRetry = false); return }
+        val previous = if (editing) lastInserted ?: return else null
+        val output = if (previous != null) {
+            val result = runCatching { pipeline().edit(text, previous, lastRequest ?: VoiceRequest(t.context, null, VoiceRequest.Purpose.Dictation)) }
+            currentCoroutineContext().ensureActive()
+            result.getOrElse { fail(it.message ?: "Couldn't rewrite it"); return }
+        } else text
+        if (submitGuard != null && !submitGuard()) {
+            copyToClipboard(output)
+            _state.value = DictationState.Failed("Text field changed. Copied to clipboard without submitting.", canRetry = false)
+            return
+        }
+        if (previous != null) {
             val ok = when (t) {
-                is DictationTarget.Field -> t.inserter.replaceLast(previous, rewritten)
-                is DictationTarget.Keyboard -> t.replaceLast(previous, rewritten)
+                is DictationTarget.Field -> t.inserter.replaceLast(previous, output)
+                is DictationTarget.Keyboard -> t.replaceLast(previous, output)
                 else -> false
             }
             editing = false
             if (!ok) { fail("Couldn't change the text in this field"); return }
-            lastInserted = rewritten
-            _state.value = if (t is DictationTarget.Field) fieldDone(rewritten, t.inserter) else DictationState.Idle
+            lastInserted = output
+            _state.value = if (t is DictationTarget.Field) fieldDone(output, t.inserter, submitGuard != null) else DictationState.Idle
             return
         }
         when (t) {
@@ -295,7 +312,7 @@ class DictationController(
                 }
                 lastInserted = text
                 lastTarget = t
-                _state.value = fieldDone(text, t.inserter)
+                _state.value = fieldDone(text, t.inserter, submitGuard != null)
             }
             is DictationTarget.Keyboard -> { t.commit(text); lastInserted = text; lastTarget = t; _state.value = DictationState.Idle }
             is DictationTarget.Editor -> {
@@ -321,17 +338,23 @@ class DictationController(
         if (prefs.sounds.value) sounds.play(Earcons.SUCCESS)
     }
 
-    private suspend fun fieldDone(text: String, inserter: TextInserter) =
-        DictationState.Done(text, undo = { inserter.undo() }, canEdit = true, submit = inserter.submitAction())
+    private suspend fun fieldDone(text: String, inserter: TextInserter, submit: Boolean): DictationState {
+        val action = inserter.submitAction(afterAccept = submit)
+        currentCoroutineContext().ensureActive()
+        val done = DictationState.Done(text, undo = { inserter.undo() }, canEdit = true, submit = action)
+        return done.afterInsertion(submit, ::submitFailed)
+    }
 
-    /** Only a separate tap after insertion can submit. Consume it before dispatching the action. */
+    /** A separate tap after reviewing the insertion. Consume it before dispatching the action. */
     fun submit(done: DictationState.Done) {
         val action = done.submit ?: return
         if (_state.value !== done) return
         dismiss()
-        if (!action.perform()) {
-            android.widget.Toast.makeText(context, "Couldn’t submit. Check the text field.", android.widget.Toast.LENGTH_SHORT).show()
-        }
+        if (!action.perform()) submitFailed()
+    }
+
+    private fun submitFailed() {
+        android.widget.Toast.makeText(context, "Couldn’t submit. Check the text field.", android.widget.Toast.LENGTH_SHORT).show()
     }
 
     private companion object {
@@ -354,6 +377,14 @@ class DictationController(
     private fun tick() {
         context.getSystemService(Vibrator::class.java)?.vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_TICK))
     }
+}
+
+/** Submit only on explicit request. On failure keep Edit and Undo, but discard the spent action. */
+internal fun DictationState.Done.afterInsertion(submitNow: Boolean, onFailure: () -> Unit): DictationState {
+    if (!submitNow) return this
+    if (submit?.perform() == true) return DictationState.Idle
+    onFailure()
+    return copy(submit = null)
 }
 
 /** Jot's earcons (start, stop, cancel, error, success), quiet and short. */
