@@ -33,7 +33,7 @@ struct WindowsSettings: Codable, Equatable {
     var dragMoveModifiers: [String] = ["cmd", "opt"]
     var dragResize = true
     var dragResizeModifiers: [String] = ["cmd", "opt", "shift"]
-    var dragFocusesWindow = true
+    var dragFocusesWindow = false
     var dragSnaps = true
     /// Rectangle Pro style: holding the modifiers and moving the pointer is
     /// enough (no click); pressing and dragging works too.

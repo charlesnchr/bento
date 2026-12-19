@@ -29,8 +29,8 @@ expect() {
   fi
 }
 
-swift build --product Bento 2>&1 | grep -E "error" && exit 1
-swiftc -O scripts/e2e/bentoctl.swift -o $CTL 2>/dev/null
+swift build --product Bento || exit 1
+swiftc -O scripts/e2e/bentoctl.swift -o $CTL || exit 1
 
 scripts/e2e/session start $WHO || exit 1
 APP=""
@@ -46,7 +46,7 @@ trap cleanup EXIT
 
 rm -rf "$HOME_DIR"; mkdir -p "$HOME_DIR/config"
 # Hover on and classic resize (the defaults), snapping off so frames are exact.
-echo '{"windows":{"snapping":false,"dragHover":true}}' > "$HOME_DIR/config/config.json"
+echo '{"windows":{"snapping":false,"dragHover":true,"importedFromRectangle":true}}' > "$HOME_DIR/config/config.json"
 BENTO_HOME=$HOME_DIR BENTO_DEV=1 .build/debug/Bento > /tmp/bento-e2e-hover.log 2>&1 &
 APP=$!
 printf 'hover qa\n' > "$DOC"
@@ -142,28 +142,74 @@ printf 'sibling qa\n' > "/tmp/$OTHER.txt"
 open -a TextEdit "/tmp/$OTHER.txt"
 sleep 1
 $CTL setframe $B $OTHER 500 250 600 400
-for state in active background; do
+order() { $CTL windows TextEdit | awk '$2 == 0 {print $1}'; }
+focusUnchanged() {
+  case "$state" in
+    focused) $CTL focused $B $T ;;
+    sibling) $CTL focused $B $OTHER ;;
+    background) [ "$($CTL frontmost)" = com.apple.finder ] ;;
+  esac
+}
+for state in focused sibling background; do
   active
   $CTL setframe $B $T 300 250 600 400
   $CTL front $B $OTHER >/dev/null
   $CTL focused $B $OTHER || exit 1
   before=$($CTL frame $B $OTHER) || exit 1
-  if [ "$state" = background ]; then
-    [ "$($CTL front com.apple.finder)" = com.apple.finder ] || exit 1
-  fi
-  active
-  $CTL modifiers cmd+opt
-  $CTL --expect $B hover 400 450 500 500 cmd+opt || exit 1
-  sleep 0.3
-  $CTL focused $B $T && ok "$state: focus during hover" || bad "$state: focus during hover"
-  $CTL modifiers none; sleep 0.5
-  expect "$state: move the document under the pointer" "400 300 600 400"
-  if [ "$($CTL frame $B $OTHER)" = "$before" ] && $CTL focused $B $T; then
-    ok "$state: sibling stays put and dragged document keeps focus"
-  else
-    bad "$state: sibling moved or focus changed after release"
-  fi
+  case "$state" in
+    focused) $CTL front $B $T >/dev/null ;;
+    background) $CTL front com.apple.finder >/dev/null ;;
+  esac
+  focusUnchanged || exit 1
+  stack=$(order)
+  [ "$(echo "$stack" | grep -c '^[0-9]')" -ge 2 ] || exit 1
+  for action in move resize; do
+    active
+    mods=cmd+opt
+    want="400 300 600 400"
+    if [ "$action" = resize ]; then
+      mods=cmd+opt+shift
+      want="400 300 650 425"
+    fi
+    $CTL modifiers "$mods"
+    if [ "$action" = move ]; then
+      $CTL --expect $B hover 400 450 500 500 "$mods" || exit 1
+    else
+      $CTL --expect $B hover 425 450 475 475 "$mods" || exit 1
+    fi
+    sleep 0.3
+    if focusUnchanged && [ "$(order)" = "$stack" ]; then
+      ok "$state: focus and order during $action"
+    else
+      bad "$state: focus or order changed during $action"
+    fi
+    $CTL modifiers none; sleep 0.5
+    expect "$state: $action the document under the pointer" "$want"
+    if focusUnchanged && [ "$(order)" = "$stack" ] && [ "$($CTL frame $B $OTHER)" = "$before" ]; then
+      ok "$state: focus, order and sibling frame after $action"
+    else
+      bad "$state: focus, order or sibling frame changed after $action"
+    fi
+  done
 done
+
+# 8. Explicitly enabling focus still raises the exact document under the pointer.
+active
+python3 - "$HOME_DIR/config/config.json" <<'PYTHON'
+import json, sys
+p = sys.argv[1]; d = json.load(open(p)); d["windows"]["dragFocusesWindow"] = True
+json.dump(d, open(p, "w"), indent=2)
+PYTHON
+sleep 1.5
+active
+$CTL setframe $B $T 300 250 600 400
+$CTL front $B $OTHER >/dev/null
+$CTL focused $B $OTHER || exit 1
+$CTL modifiers cmd+opt
+$CTL --expect $B hover 400 450 500 500 cmd+opt || exit 1
+sleep 0.3; $CTL modifiers none; sleep 0.5
+expect "focus enabled: move the targeted document" "400 300 600 400"
+$CTL focused $B $T && ok "focus enabled: focus the targeted document" || bad "focus enabled: wrong document"
 
 echo
 echo "windows hover e2e: $pass passed, ${#fails[@]} failed"

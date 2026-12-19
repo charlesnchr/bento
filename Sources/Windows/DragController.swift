@@ -31,7 +31,7 @@ final class DragController: NSObject {
     struct Config: Equatable {
         var move: CGEventFlags = []
         var resize: CGEventFlags = []
-        var focus = true
+        var focus = false
         var snap = true
         /// Move/resize by just holding the modifiers and moving the pointer.
         var hover = true
@@ -51,7 +51,9 @@ final class DragController: NSObject {
     }
 
     private final class Session {
-        /// Main thread once begun; nil until then for Bento's own windows.
+        /// The AX hit can be missing or point to a focused sibling. Resolve
+        /// the original window number on the main thread once travel starts.
+        let pid: pid_t
         var window: AXWindow?
         let hover: Bool
         var wid: CGWindowID // pointer target, checked against AX on the main thread
@@ -76,14 +78,11 @@ final class DragController: NSObject {
         var changed = false
         var finished = false
 
-        init(window: AXWindow?, info: WindowList.Info?, frame: CGRect, mode: Mode, mouse: CGPoint, press: CGEvent?, hover: Bool) {
+        init(pid: pid_t, wid: CGWindowID, window: AXWindow?, frame: CGRect, mode: Mode, mouse: CGPoint, press: CGEvent?) {
+            self.pid = pid
+            self.wid = wid
             self.window = window
-            if let window {
-                self.wid = DragController.pointerTarget(info, pid: window.pid, at: mouse) ?? 0
-            } else {
-                self.wid = info?.id ?? 0
-            }
-            self.hover = hover
+            self.hover = press == nil
             self.mode = mode
             self.requested = mode
             self.handle = mode == .resize ? Geometry.classicHandle : nil
@@ -250,16 +249,10 @@ final class DragController: NSObject {
             let cfg = locked { tapConfig }
             guard let mode = DragController.mode(for: event.flags, cfg) else { return pass }
             let cgID = CGWindowID(truncatingIfNeeded: event.getIntegerValueField(.mouseEventWindowUnderMousePointer))
-            let s: Session
             let t0 = CFAbsoluteTimeGetCurrent()
-            let info = DragController.windowInfo(cgID, at: p)
-            if let own = ownWindow(info) {
-                s = Session(window: nil, info: own, frame: own.frame, mode: mode, mouse: p, press: event.copy(), hover: false)
-            } else {
-                guard DragController.isDraggableLayer(info) else { DragController.trace("pass: layer of \(cgID)"); return pass }
-                guard let w = DragController.window(at: p) else { DragController.trace("pass: no AX window at \(p)"); return pass }
-                guard let f = w.frame, f.width > 0, f.height > 0, !w.isFullscreen else { DragController.trace("pass: no frame / full screen"); return pass }
-                s = Session(window: w, info: info, frame: f, mode: mode, mouse: p, press: event.copy(), hover: false)
+            guard let press = event.copy(), let s = makeSession(cgID, at: p, mode: mode, press: press) else {
+                DragController.trace("pass: no draggable window at \(p)")
+                return pass
             }
             let f = s.startFrame
             locked { session = s }
@@ -356,18 +349,12 @@ final class DragController: NSObject {
         // Start a hover gesture on the window under the pointer.
         let cgID = CGWindowID(truncatingIfNeeded: event.getIntegerValueField(.mouseEventWindowUnderMousePointer))
         if let miss = hoverMiss, miss.0 == cgID, miss.1 == event.flags.rawValue { return }
-        let s: Session
-        let info = DragController.windowInfo(cgID, at: p)
-        if let own = ownWindow(info) {
-            s = Session(window: nil, info: own, frame: own.frame, mode: mode, mouse: p, press: nil, hover: true)
-        } else {
-            guard DragController.isDraggableLayer(info), let w = DragController.window(at: p),
-                  let f = w.frame, f.width > 0, f.height > 0, !w.isFullscreen else {
-                hoverMiss = (cgID, event.flags.rawValue)
-                return
-            }
-            s = Session(window: w, info: info, frame: f, mode: mode, mouse: p, press: nil, hover: true)
+        guard let s = makeSession(cgID, at: p, mode: mode, press: nil) else {
+            // Zero identifies no particular window. A later move can hit one.
+            hoverMiss = cgID == 0 ? nil : (cgID, event.flags.rawValue)
+            return
         }
+        hoverMiss = nil
         let f = s.startFrame
         locked { session = s }
         DragController.trace("hover \(mode == .resize ? "resize" : "move") at \(p) frame \(f)")
@@ -394,10 +381,30 @@ final class DragController: NSObject {
         return WindowList.topmost(at: p)
     }
 
-    /// A panel or click-through overlay may sit above the actual AX hit.
-    /// Only disambiguate normal windows belonging to the same app.
-    static func pointerTarget(_ info: WindowList.Info?, pid: pid_t, at p: CGPoint) -> CGWindowID? {
-        guard let info, info.pid == pid, info.layer == 0, info.frame.contains(p) else { return nil }
+    private func makeSession(_ id: CGWindowID, at p: CGPoint, mode: Mode, press: CGEvent?) -> Session? {
+        let info = Self.windowInfo(id, at: p)
+        if let own = ownWindow(info) {
+            return Session(pid: own.pid, wid: own.id, window: nil, frame: own.frame, mode: mode, mouse: p, press: press)
+        }
+        guard Self.isDraggableLayer(info) else { return nil }
+        let hit = Self.window(at: p)
+        let frame = hit?.frame
+        // AX may give us the focused window even outside its bounds. Only a
+        // hit that covers the pointer can override a click-through overlay.
+        let validHit = frame?.contains(p) == true ? hit : nil
+        if let info, let wid = Self.pointerTarget(info, pid: validHit?.pid, at: p) {
+            if validHit?.windowID == wid, validHit?.isFullscreen == true { return nil }
+            return Session(pid: info.pid, wid: wid, window: validHit, frame: info.frame, mode: mode, mouse: p, press: press)
+        }
+        guard let validHit, let frame, !validHit.isFullscreen else { return nil }
+        return Session(pid: validHit.pid, wid: 0, window: validHit, frame: frame, mode: mode, mouse: p, press: press)
+    }
+
+    /// Normal windows can be identified even when AX hit testing fails.
+    /// Preserve a valid hit through a panel or overlay from a different app.
+    static func pointerTarget(_ info: WindowList.Info?, pid: pid_t?, at p: CGPoint) -> CGWindowID? {
+        guard let info, info.id != 0, info.pid > 0, info.layer == 0, info.frame.contains(p),
+              pid == nil || info.pid == pid else { return nil }
         return info.id
     }
 
@@ -462,63 +469,42 @@ final class DragController: NSObject {
     private func begin(_ s: Session) {
         guard !s.begun, !s.finished else { return }
         guard isCurrent(s) else { return }
-        if let hit = s.window {
-            // Some apps return their focused sibling from AX hit testing. Resolve
-            // the original pointer target once, before any activation or movement.
-            let hitID = hit.windowID ?? 0
-            if s.wid == 0 {
-                s.wid = hitID
-            } else if s.wid != hitID {
-                guard let target = AXWindow.windows(of: hit.pid).first(where: { $0.windowID == s.wid }),
-                      let frame = target.frame, !frame.isEmpty, !target.isFullscreen else {
-                    locked { s.gesture.ended = true }
-                    finish(s)
-                    return
-                }
-                s.window = target
-                s.startFrame = frame
-            }
-        } else {
-            // One of our own windows: in-process AX, here on the main thread.
-            guard let own = NSApp.windows.first(where: { $0.windowNumber == Int(s.wid) }),
-                  let w = AXWindow.windows(of: getpid()).first(where: { $0.windowID == s.wid }) else {
-                // Gone or not in the AX tree: drop the gesture so later events pass.
-                DragController.trace("pass: no AX element for own window \(s.wid)")
-                locked { s.gesture.ended = true }
-                finish(s)
-                return
-            }
-            s.window = w
-            if config.focus {
-                NSApp.activate(ignoringOtherApps: true)
-                own.makeKeyAndOrderFront(nil)
-            } else {
-                own.orderFront(nil)
-            }
+        if s.wid == 0 {
+            s.wid = s.window?.windowID ?? 0
+        } else if s.window?.windowID != s.wid {
+            // Enumerate only on a miss, never on the event tap. A missing
+            // target must not redirect the gesture to its focused sibling.
+            s.window = AXWindow.windows(of: s.pid).first { $0.windowID == s.wid }
         }
-        guard let window = s.window else { return }
+        guard let window = s.window, let frame = window.frame, !frame.isEmpty, !window.isFullscreen else {
+            DragController.trace("pass: unavailable or full-screen window \(s.wid)")
+            locked { s.gesture.ended = true }
+            finish(s)
+            return
+        }
+        s.startFrame = frame
         s.begun = true
         let appEl = AXWindow.appElement(window.pid)
-        if window.pid != getpid() {
-            if config.focus {
-                // Activating an app can restore its previous key window. Activate
-                // first, then give the dragged window keyboard focus and raise it.
+        // Even AXRaise alone changes the stack. A background drag should
+        // only write geometry, including for Bento's own windows.
+        if config.focus && AXWindow.focused() != window {
+            if window.pid == getpid() {
+                NSApp.activate(ignoringOtherApps: true)
+                NSApp.windows.first { $0.windowNumber == Int(s.wid) }?.makeKeyAndOrderFront(nil)
+            } else {
+                // Activation can restore the app's previous key window.
                 if NSWorkspace.shared.frontmostApplication?.processIdentifier != window.pid {
                     AXUIElementSetAttributeValue(appEl, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
                 }
                 AXUIElementSetAttributeValue(window.element, kAXMainAttribute as CFString, kCFBooleanTrue)
                 AXUIElementSetAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, window.element)
+                window.raise()
             }
-            window.raise()
         }
         if (appEl.ax("AXEnhancedUserInterface") as Bool?) == true {
             // Apps with this on animate every frame change; off for the drag.
             AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanFalse)
             enhancedUIApp = appEl
-        }
-        if s.hover, let f = window.frame {
-            // A hover gesture may have waited for the pointer to move: start from now.
-            s.startFrame = f
         }
         if s.mode == .resize { s.handle = resizeHandle(at: s.startMouse, in: s.startFrame) }
         let restoreSize = s.mode == .move ? engine.beginDrag(wid: s.wid, initialFrame: s.startFrame) : nil
