@@ -78,6 +78,33 @@ class DictationControlsTest {
         assertEquals(1, taps)
     }
 
+    @Test fun t3KeepsTheOriginalComposerActionEvenWhenTheTurnEnds() {
+        assertEquals(listOf("Send", "Queue", "Steer"), TextInserter.T3_ACTIONS.map { it.label })
+        var kind = SubmitKind.STEER
+        val taps = mutableListOf<SubmitKind>()
+        fun offer() = assertNotNull(SubmitAction.offer { SubmitAction(kind) { taps.add(kind) } })
+        val steer = offer()
+        kind = SubmitKind.SEND
+        assertFalse(steer.perform())
+        for (action in TextInserter.T3_ACTIONS) {
+            kind = action
+            val button = offer()
+            assertTrue(button.perform())
+            assertFalse(button.perform())
+        }
+        assertEquals(TextInserter.T3_ACTIONS, taps)
+    }
+
+    @Test fun t3OnlyUsesButtonsBesideOrImmediatelyBelowTheEditor() {
+        // Pixel offsets from the editor's lower right corner at 2x density.
+        assertTrue(TextInserter.isT3ButtonPosition(360, -44, 88, 88, 2f))
+        assertTrue(TextInserter.isT3ButtonPosition(-62, 52, 124, 88, 2f))
+        assertFalse(TextInserter.isT3ButtonPosition(360, -220, 88, 88, 2f))
+        assertFalse(TextInserter.isT3ButtonPosition(360, 300, 88, 88, 2f))
+        assertFalse(TextInserter.isT3ButtonPosition(1000, -44, 88, 88, 2f))
+        assertFalse(TextInserter.isT3ButtonPosition(360, -44, 400, 88, 2f))
+    }
+
     @Test fun floatingControlsGrowUpOrDownAlongTheSameEdge() {
         val tablet = MicAnchor(1158, 640, 0, 24, 1200, 780, docked = false)
         assertEquals(ControlLayout(1130, 564, 56, 104, vertical = true, reverse = true), tablet.layout(2, 48, 4))

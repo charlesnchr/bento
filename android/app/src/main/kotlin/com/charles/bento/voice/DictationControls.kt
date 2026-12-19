@@ -10,7 +10,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardReturn
+import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.automirrored.rounded.Shortcut
 import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Edit
@@ -92,12 +94,16 @@ internal fun DismissResult(done: DictationState.Done, dismiss: () -> Unit) {
 
 @Composable
 internal fun SubmitButton(action: TextInserter.SubmitAction, onClick: () -> Unit) {
-    val send = action.kind == TextInserter.SubmitKind.SEND
+    val icon = when (action.kind) {
+        TextInserter.SubmitKind.ENTER -> Icons.AutoMirrored.Rounded.KeyboardReturn
+        TextInserter.SubmitKind.SEND -> Icons.AutoMirrored.Rounded.Send
+        TextInserter.SubmitKind.QUEUE -> Icons.AutoMirrored.Rounded.PlaylistAdd
+        TextInserter.SubmitKind.STEER -> Icons.AutoMirrored.Rounded.Shortcut
+    }
     IconButton(onClick) {
         Box(Modifier.size(40.dp).clip(CircleShape).background(MaterialTheme.colorScheme.primaryContainer),
             contentAlignment = Alignment.Center) {
-            Icon(if (send) Icons.AutoMirrored.Rounded.Send else Icons.AutoMirrored.Rounded.KeyboardReturn,
-                if (send) "Send" else "Enter", tint = MaterialTheme.colorScheme.onPrimaryContainer)
+            Icon(icon, action.kind.label, tint = MaterialTheme.colorScheme.onPrimaryContainer)
         }
     }
 }

@@ -4,8 +4,10 @@ import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.Rect
 import android.os.Bundle
 import android.os.PersistableBundle
+import android.text.InputType
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction
 
@@ -131,8 +133,17 @@ class TextInserter(private val context: Context, private val node: Accessibility
         return node.refresh() && node.text?.toString() == updated
     }
 
+    suspend fun submitAction(): SubmitAction? {
+        val action = offerSubmit()
+        if (action != null || pkg != T3_CODE) return action
+        // T3 animates its toolbar for 220 ms. Text can be readable before Send is enabled.
+        // Give it one more look before showing the controls. Never retry a tap.
+        kotlinx.coroutines.delay(150)
+        return offerSubmit()
+    }
+
     /** Only offer an action the original editor exposes after reading back the complete draft. */
-    fun submitAction(): SubmitAction? {
+    private fun offerSubmit(): SubmitAction? {
         val draft = expected ?: return null
         return SubmitAction.offer {
             if (!node.refresh() || node.windowId != windowId || node.packageName?.toString() != pkg ||
@@ -142,6 +153,9 @@ class TextInserter(private val context: Context, private val node: Accessibility
             val root = node.window?.takeIf { it.isActive }?.root ?: return@offer null
             val focus = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
             if (focus != null && focus != node) return@offer null
+            if (pkg == T3_CODE && (node.isMultiLine || node.inputType and InputType.TYPE_TEXT_FLAG_MULTI_LINE != 0)) {
+                return@offer t3Submit(root)
+            }
             val send = whatsAppSend(root)
             when {
                 send != null -> SubmitAction(SubmitKind.SEND) { send.performAction(AccessibilityNodeInfo.ACTION_CLICK) }
@@ -152,8 +166,33 @@ class TextInserter(private val context: Context, private val node: Accessibility
         }
     }
 
+    // T3 Code only submits Return from a physical keyboard. Its React Native button has
+    // no resource ID. It sits at the right of the editor or just below an expanded draft.
+    private fun t3Submit(root: AccessibilityNodeInfo): SubmitAction? {
+        val field = Rect().also(node::getBoundsInScreen)
+        if (field.isEmpty) return null
+        val density = context.resources.displayMetrics.density
+        return T3_ACTIONS.flatMap { kind ->
+            root.findAccessibilityNodeInfosByText(kind.label).mapNotNull { button ->
+                if (button.windowId != windowId || button.packageName?.toString() != T3_CODE ||
+                    button.contentDescription?.toString() != kind.label || !button.isVisibleToUser ||
+                    !button.isEnabled || !button.isClickable || button.isEditable
+                ) return@mapNotNull null
+                val bounds = Rect().also(button::getBoundsInScreen)
+                if (bounds.centerX() <= field.centerX()) return@mapNotNull null
+                val dx = bounds.centerX() - field.right
+                val dy = bounds.centerY() - field.bottom
+                if (!isT3ButtonPosition(dx, dy, bounds.width(), bounds.height(), density)) return@mapNotNull null
+                SubmitAction(kind) {
+                    button.refresh() && button.contentDescription?.toString() == kind.label &&
+                        button.isEnabled && button.isVisibleToUser && button.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                }
+            }
+        }.singleOrNull()
+    }
+
     // WhatsApp's multiline editor normally treats Enter as a newline. Only its own conversation
-    // composer has this pair of IDs. Never search other apps for a button whose label sounds right.
+    // composer has this pair of IDs.
     private fun whatsAppSend(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
         if (pkg !in WHATSAPP || node.viewIdResourceName != "$pkg:id/entry") return null
         if (root.findAccessibilityNodeInfosByViewId("$pkg:id/entry").singleOrNull { it.isVisibleToUser } != node) return null
@@ -212,7 +251,7 @@ class TextInserter(private val context: Context, private val node: Accessibility
     /** One insertion: the text before it (what Undo restores) and its selection, the text after it, the caret. */
     data class Edit(val before: String, val start: Int, val end: Int, val updated: String, val caret: Int)
 
-    enum class SubmitKind { ENTER, SEND }
+    enum class SubmitKind(val label: String) { ENTER("Enter"), SEND("Send"), QUEUE("Queue"), STEER("Steer") }
     class SubmitAction(val kind: SubmitKind, val perform: () -> Boolean) {
         companion object {
             /** Re-read on tap. Never redirect an old button to a new action or try a second time. */
@@ -231,6 +270,14 @@ class TextInserter(private val context: Context, private val node: Accessibility
 
     companion object {
         private val WHATSAPP = setOf("com.whatsapp", "com.whatsapp.w4b")
+        private const val T3_CODE = "com.t3tools.t3code"
+        // Keep destructive actions (Restart) and menu choices out of the overlay.
+        internal val T3_ACTIONS = listOf(SubmitKind.SEND, SubmitKind.QUEUE, SubmitKind.STEER)
+
+        // Centre relative to the editor's bottom right. T3 uses 44 dp buttons (62 dp when large).
+        internal fun isT3ButtonPosition(dx: Int, dy: Int, width: Int, height: Int, density: Float): Boolean =
+            dx / density in -64f..360f && dy / density in -48f..64f &&
+                width / density in 24f..80f && height / density in 24f..64f
 
         /** A refusal slower than this may be Android timing out on a busy app, not the field saying no. */
         const val PROMPT_ANSWER_MS = 1_000L

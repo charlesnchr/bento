@@ -321,7 +321,7 @@ class DictationController(
         if (prefs.sounds.value) sounds.play(Earcons.SUCCESS)
     }
 
-    private fun fieldDone(text: String, inserter: TextInserter) =
+    private suspend fun fieldDone(text: String, inserter: TextInserter) =
         DictationState.Done(text, undo = { inserter.undo() }, canEdit = true, submit = inserter.submitAction())
 
     /** Only a separate tap after insertion can submit. Consume it before dispatching the action. */
