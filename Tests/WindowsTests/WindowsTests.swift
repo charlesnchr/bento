@@ -750,6 +750,20 @@ private let mbp = ScreenRect(frame: R(0, 0, 1512, 982), visible: R(0, 33, 1512, 
 
 // MARK: - QA pass: modifier-drag gestures
 
+@Test func modifierDragsPreserveFocusByDefault() {
+    #expect(!WindowsSettings().dragFocusesWindow)
+    #expect(!DragController.Config().focus)
+}
+
+@Test func dragCanResolveABackgroundWindowWithoutAnAXHit() {
+    let p = CGPoint(x: 510, y: 350)
+    var info = WindowList.Info(id: 42, pid: 123, frame: someWindow, layer: 0)
+    #expect(DragController.pointerTarget(info, pid: nil, at: p) == 42)
+    #expect(DragController.pointerTarget(info, pid: nil, at: .zero) == nil)
+    info.layer = 3
+    #expect(DragController.pointerTarget(info, pid: nil, at: p) == nil)
+}
+
 @Test func dragUsesTheWindowNumberUnderThePointerOnlyForTheHitApp() {
     let p = CGPoint(x: 510, y: 350)
     var info = WindowList.Info(id: 42, pid: 123, frame: someWindow, layer: 0)
