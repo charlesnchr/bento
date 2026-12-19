@@ -130,6 +130,7 @@ struct DictationSettingsView: View {
 private struct DictationSettingsForm: View {
     typealias Engine = SettingsStore.TranscriptionEngine
     @StateObject private var revision = SettingsRevision()
+    @ObservedObject private var archive = DictationArchiveController.shared
     @State private var confirmingDelete = false
 
     private var settings: SettingsStore { SettingsStore() }
@@ -404,7 +405,18 @@ private struct DictationSettingsForm: View {
                 Text("Keep recordings")
                 Text("Retry needs the recording.")
             }
-            LabeledContent("Audio goes to") { Text(audioDestination).foregroundStyle(.secondary).multilineTextAlignment(.trailing) }
+            Toggle("Automatically archive dictations", isOn: binding(
+                { archive.destination != nil }, { archive.setAutomatic($0) }
+            )).disabled(archive.destination == nil && archive.server == nil)
+            Footnote("Upload all saved dictation audio and metadata, including transcripts, to " +
+                     (archive.server?.absoluteString ?? "your paired HTTPS sync server (configure in Notes or Todo)") +
+                     ". Automatic archiving keeps pending recordings past the limit. Deleting local history leaves server copies intact.")
+            HStack {
+                Button("Upload recordings now") { archive.sync(manual: true) }
+                    .disabled(archive.busy || archive.server == nil)
+                if !archive.status.isEmpty { Footnote(archive.status) }
+            }
+            LabeledContent("Transcription audio goes to") { Text(audioDestination).foregroundStyle(.secondary).multilineTextAlignment(.trailing) }
             HStack {
                 Button("Dictation History…") { VoiceApp.current?.openHistory() }
                 Spacer()

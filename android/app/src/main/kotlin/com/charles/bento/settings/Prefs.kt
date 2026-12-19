@@ -112,6 +112,8 @@ class Prefs(context: Context) {
     val holdMillis = int("voice.holdMillis", 280)
     val haptics = bool("voice.haptics", true)
     val sounds = bool("voice.sounds", true)
+    /** Device-only consent, pinned to the paired server. Blank disables automatic uploads. */
+    val dictationArchive = string("voice.dictationArchive", "")
     val audioRetentionDays = int("voice.audioRetentionDays", 14)
     /** Note that "Capture thought" appends to (note id; empty = ask). */
     val thoughtNote = string("voice.thoughtNote", "")

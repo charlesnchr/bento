@@ -106,16 +106,24 @@ public protocol MeetingSyncTransport: Sendable {
     func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse)
 }
 
+private final class NoArchiveRedirects: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
 public final class URLSessionMeetingSyncTransport: MeetingSyncTransport, @unchecked Sendable {
     private let session: URLSession
 
-    public init(userAgent: String = "Bento-Meetings/1") {
+    public init(userAgent: String = "Bento-Meetings/1", allowRedirects: Bool = true) {
         let config = URLSessionConfiguration.default
         config.waitsForConnectivity = false
         config.timeoutIntervalForRequest = 120
         config.timeoutIntervalForResource = 600
         config.httpAdditionalHeaders = ["User-Agent": userAgent]
-        self.session = URLSession(configuration: config)
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        self.session = URLSession(configuration: config, delegate: allowRedirects ? nil : NoArchiveRedirects(), delegateQueue: nil)
     }
 
     public func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
@@ -732,8 +740,8 @@ public struct MeetingSyncRunner: Sendable {
         }
     }
 
-    private func fetchFolderState(baseURL: URL, token: String, folder: String) async throws -> RemoteFolderState {
-        let url = baseURL.appendingPathComponent("v1/meetings").appendingPathComponent(folder)
+    func fetchFolderState(baseURL: URL, token: String, folder: String, route: String = "v1/meetings") async throws -> RemoteFolderState {
+        let url = baseURL.appendingPathComponent(route).appendingPathComponent(folder)
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -781,14 +789,15 @@ public struct MeetingSyncRunner: Sendable {
         return (size: UInt64(data.count), sha256: sha256)
     }
 
-    private func uploadChunkedFile(
+    func uploadChunkedFile(
         baseURL: URL,
         token: String,
         folder: String,
         file: LocalMeetingFile,
         sha256: String,
         initialOffset: UInt64,
-        chunkBytes: Int
+        chunkBytes: Int,
+        route: String = "v1/meetings"
     ) async throws -> (size: UInt64, sha256: String) {
         var totalSize = file.size
         var expectedHash = sha256
@@ -810,7 +819,7 @@ public struct MeetingSyncRunner: Sendable {
             }()
             let chunkHash = MeetingSyncScanner.sha256Hex(chunk)
             let pathURL = baseURL
-                .appendingPathComponent("v1/meetings")
+                .appendingPathComponent(route)
                 .appendingPathComponent(folder)
                 .appendingPathComponent("files")
                 .appendingPathComponent(file.name)
@@ -859,6 +868,10 @@ public struct MeetingSyncRunner: Sendable {
             }
             guard let parsed = try? JSONDecoder().decode(UploadChunkResponse.self, from: respData) else {
                 throw MeetingSyncError.invalidResponse("Unreadable chunk response for \(file.name)")
+            }
+            guard parsed.receivedBytes == offset + UInt64(chunk.count),
+                  parsed.complete == (parsed.receivedBytes == totalSize) else {
+                throw MeetingSyncError.invalidResponse("Invalid upload offset")
             }
             offset = parsed.receivedBytes
             if parsed.complete {

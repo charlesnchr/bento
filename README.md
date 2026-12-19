@@ -290,6 +290,10 @@ Assistant is on. Settings → Dictation → Sync dictionary and instructions tur
 shows how it's going. The first sync merges what each Mac already had (entries by id,
 settings one by one); if two devices added the same word, it shows up once.
 
+Bento keeps dictation audio for 30 days by default. Settings → Dictation can
+[archive existing and future recordings](docs/DICTATION_ARCHIVE.md) with their transcripts
+on your own server using your existing sync credentials. Uploads are opt-in per device.
+
 **Pair Android Phone…** under Settings → Notes or Todo → Sync shows a QR code for the Bento
 Android app: it carries the server, the token and the Mac's name, and the Gemini API key if
 you tick Include Gemini API key. The code stays hidden until you click Show Code, since

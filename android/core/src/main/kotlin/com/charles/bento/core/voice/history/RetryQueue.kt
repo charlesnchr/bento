@@ -13,7 +13,8 @@ import java.time.Instant
 
 /** Audio retention: days to keep recordings once they have a transcript. 0 = forever, negative = never keep. */
 object RetentionPolicy {
-    fun purgeExpiredAudio(recordingsRoot: File, audioRetentionDays: Int, now: Instant = Instant.now()): Int {
+    fun purgeExpiredAudio(recordingsRoot: File, audioRetentionDays: Int, now: Instant = Instant.now(),
+                          archiveServer: String? = null): Int {
         if (audioRetentionDays == 0) return 0
         val cutoff = if (audioRetentionDays < 0) now.plusSeconds(60) else now.minusSeconds(audioRetentionDays * 86_400L)
         var purged = 0
@@ -23,6 +24,7 @@ object RetentionPolicy {
             if (!meta.startedAt.isBefore(cutoff)) return@forEach
             if (meta.rawTranscript == null && meta.status != SessionMeta.Status.SILENT) return@forEach
             val audio = FileLayout.audioWAV(folder)
+            if (archiveServer != null && !DictationArchive.confirmed(folder, archiveServer)) return@forEach
             if (audio.exists() && audio.delete()) purged++
         }
         if (purged > 0) VoiceLog.i("RetentionPolicy", "purged $purged audio file(s) older than ${audioRetentionDays}d")

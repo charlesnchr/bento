@@ -14,6 +14,10 @@ Try searching Settings for “Gboard”, “lowercase” or “WhatsApp”.
 Wide tablets show each page beside the settings list. You can also open **Mic button**
 and **Output style** directly from Voice. Back takes you to where you started.
 
+Bento keeps dictation audio for 30 days by default. Settings → Dictation can
+[archive existing and future recordings](../docs/DICTATION_ARCHIVE.md) with their transcripts
+on your own server using your existing sync credentials. Uploads are opt-in per device.
+
 ## Layout
 
 ```

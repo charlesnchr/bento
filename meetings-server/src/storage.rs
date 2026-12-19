@@ -155,7 +155,7 @@ pub fn is_text_artifact(name: &str) -> bool {
 }
 
 pub fn max_file_bytes(name: &str) -> u64 {
-    if is_text_artifact(name) {
+    if is_text_artifact(name) || name == "meta.json" {
         MAX_TEXT_FILE_BYTES
     } else {
         MAX_AUDIO_FILE_BYTES
@@ -229,6 +229,7 @@ type KeyedLocks<K> = Mutex<HashMap<K, Arc<Mutex<()>>>>;
 /// Filesystem-backed storage for uploaded Bento meeting folders.
 pub struct Storage {
     root: PathBuf,
+    dictations: bool,
     file_locks: KeyedLocks<(String, String)>,
     manifest_locks: KeyedLocks<String>,
 }
@@ -239,9 +240,27 @@ impl Storage {
         fs::create_dir_all(root.join(STAGING_DIR))?;
         Ok(Self {
             root: root.to_path_buf(),
+            dictations: false,
             file_locks: Mutex::new(HashMap::new()),
             manifest_locks: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Separate listener, root and credential. Never mix dictations with meetings.
+    pub fn open_dictations(root: &Path) -> io::Result<Self> {
+        Ok(Self { dictations: true, ..Self::open(root)? })
+    }
+
+    pub fn is_dictation_archive(&self) -> bool {
+        self.dictations
+    }
+
+    fn accepts(&self, name: &str) -> bool {
+        if self.dictations {
+            matches!(name, "meta.json" | "audio.wav" | "audio.caf" | "audio.flac")
+        } else {
+            valid_file_name(name)
+        }
     }
 
     pub fn root(&self) -> &Path {
@@ -288,11 +307,11 @@ impl Storage {
             .clone()
     }
 
-    fn validate_target(folder: &str, name: &str) -> Result<(), Error> {
+    fn validate_target(&self, folder: &str, name: &str) -> Result<(), Error> {
         if !valid_folder(folder) {
             return Err(Error::BadRequest("invalid meeting folder name".into()));
         }
-        if !valid_file_name(name) {
+        if !self.accepts(name) {
             return Err(Error::BadRequest(format!("unsupported meeting file name: {name}")));
         }
         Ok(())
@@ -346,7 +365,7 @@ impl Storage {
             let Ok(name) = entry.file_name().into_string() else {
                 continue;
             };
-            if !valid_file_name(&name) {
+            if !self.accepts(&name) {
                 continue;
             }
             let meta = entry.metadata()?;
@@ -420,7 +439,7 @@ impl Storage {
             let Some(name) = file_name.strip_suffix(".meta.json") else {
                 continue;
             };
-            if !valid_file_name(name) {
+            if !self.accepts(name) {
                 continue;
             }
             let Ok(bytes) = fs::read(entry.path()) else {
@@ -499,7 +518,7 @@ impl Storage {
         body: &[u8],
         device: Option<String>,
     ) -> Result<UploadOutcome, Error> {
-        Self::validate_target(folder, name)?;
+        self.validate_target(folder, name)?;
         if !valid_sha256(expected_sha256) {
             return Err(Error::BadRequest(
                 "X-Content-SHA256 must be 64 lowercase hex digits".into(),
@@ -581,7 +600,7 @@ impl Storage {
         body: &[u8],
         device: Option<String>,
     ) -> Result<UploadOutcome, Error> {
-        Self::validate_target(folder, name)?;
+        self.validate_target(folder, name)?;
         if !valid_sha256(expected_sha256) {
             return Err(Error::BadRequest("sha256 must be 64 lowercase hex digits".into()));
         }

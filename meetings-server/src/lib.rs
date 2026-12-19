@@ -227,17 +227,20 @@ async fn not_found() -> Response {
 }
 
 pub fn router(state: AppState) -> Router {
+    let dictations = state.0.storage.is_dictation_archive();
+    let prefix = if dictations { "/v1/dictations" } else { "/v1/meetings" };
     let uploads = Router::new()
-        .route("/v1/meetings/{folder}/files/{name}", put(put_file))
-        .route("/v1/meetings/{folder}/files/{name}/chunks", put(put_chunk))
+        .route("/{folder}/files/{name}", put(put_file))
+        .route("/{folder}/files/{name}/chunks", put(put_chunk))
         .layer(DefaultBodyLimit::max(MAX_CHUNK_BYTES + 1))
         .layer(middleware::from_fn_with_state(state.clone(), upload_slot));
 
-    let authed = Router::new()
-        .route("/v1/meetings", get(list_meetings))
-        .route("/v1/meetings/{folder}", get(get_meeting))
-        .merge(uploads)
-        .route_layer(middleware::from_fn_with_state(state.clone(), auth));
+    let mut authed = Router::new()
+        .nest(prefix, uploads.route("/{folder}", get(get_meeting)));
+    if !dictations {
+        authed = authed.route(prefix, get(list_meetings));
+    }
+    let authed = authed.route_layer(middleware::from_fn_with_state(state.clone(), auth));
 
     Router::new()
         .route("/v1/health", get(health))

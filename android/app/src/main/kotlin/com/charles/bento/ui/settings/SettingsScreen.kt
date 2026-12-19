@@ -279,6 +279,7 @@ private fun DictationSection(context: Context, nav: NavController) {
         }
         ChoiceRow("Cleanup model", model, CLEANUP_MODELS) { prefs.cleanupModel.value = it }
     }
+    SettingsSection("Recordings") { DictationArchiveSettings() }
     if (editKey) GeminiKeyDialog { editKey = false }
 }
 

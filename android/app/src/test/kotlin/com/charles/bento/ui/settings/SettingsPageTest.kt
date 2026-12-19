@@ -21,6 +21,7 @@ class SettingsPageTest {
         assertEquals(listOf(SettingsPage.Shortcuts), results("Volume down"))
         assertEquals(listOf(SettingsPage.Wake), results("Pennyworth"))
         assertEquals(listOf(SettingsPage.Dictation), results("Gemini cleanup"))
+        assertEquals(listOf(SettingsPage.Dictation), results("archive recordings"))
         assertEquals(listOf(SettingsPage.Permissions), results("background"))
         assertEquals(listOf(SettingsPage.Updates), results("version"))
     }

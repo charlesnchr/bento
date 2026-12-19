@@ -47,8 +47,8 @@ private final class FakeMeetingsServer: MeetingSyncTransport, @unchecked Sendabl
     private func handle(_ request: URLRequest) -> (Data, HTTPURLResponse) {
         let url = request.url!
         let method = request.httpMethod ?? "GET"
-        let path = url.path
-        requests.append("\(method) \(path)")
+        let path = url.path.replacingOccurrences(of: "/v1/dictations/", with: "/v1/meetings/")
+        requests.append("\(method) \(url.path)")
         if let dev = request.value(forHTTPHeaderField: "X-Device") {
             seenDeviceHeaders.append(dev)
         }
@@ -370,4 +370,39 @@ private final class FakeMeetingsServer: MeetingSyncTransport, @unchecked Sendabl
         let outcome = await runner.sync(baseURL: URL(string: "https://meetings.example.com")!, token: "wrong-token-0123456789", verifyServer: true)
         #expect(outcome == .unauthorized)
     }
+}
+
+@Test func dictationRetentionWaitsForBothFiles() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let folder = root.appendingPathComponent("session")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let server = FakeMeetingsServer()
+    let base = URL(string: "https://example.org")!
+    let runner = MeetingSyncRunner(transport: server, preferredChunkBytes: 1024)
+    let policy = RetentionPolicy(audioRetentionDays: 30, archiveServer: base.absoluteString)
+    let audio = FileLayout.audioCAF(in: folder)
+    try Data(repeating: 7, count: 4300).write(to: audio)
+    var meta = SessionMeta(id: UUID(), startedAt: Date(timeIntervalSince1970: 100), status: .recording)
+    meta.write(to: folder)
+    let active = try await DictationArchive.sync(root: root, server: base, token: server.expectedToken, runner: runner)
+    #expect(active == 0)
+    meta.status = .inserted
+    meta.rawTranscript = "Example"
+    meta.write(to: folder)
+    server.rejectFiles["mac-\(meta.id.uuidString)/meta.json"] = 413
+    await #expect(throws: (any Error).self) {
+        try await DictationArchive.sync(root: root, server: base, token: server.expectedToken, runner: runner)
+    }
+    policy.purgeExpiredAudio(recordingsRoot: root)
+    #expect(FileManager.default.fileExists(atPath: audio.path))
+    server.rejectFiles = [:]
+    _ = try await DictationArchive.sync(root: root, server: base, token: server.expectedToken, runner: runner)
+    #expect(server.requests.contains { $0.hasPrefix("PUT /v1/dictations/") })
+    #expect(!DictationArchive.confirmed(folder, server: "https://elsewhere.example"))
+    let count = server.requests.count
+    _ = try await DictationArchive.sync(root: root, server: base, token: server.expectedToken, runner: runner)
+    #expect(server.requests.count == count)
+    policy.purgeExpiredAudio(recordingsRoot: root)
+    #expect(!FileManager.default.fileExists(atPath: audio.path))
 }

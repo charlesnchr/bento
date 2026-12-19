@@ -671,7 +671,7 @@ public struct SettingsStore: Sendable {
 
     /// Days to keep audio files (transcripts are kept until deleted). 0 = forever.
     public var audioRetentionDays: Int {
-        Self.defaults.object(forKey: "audioRetentionDays") as? Int ?? 7
+        Self.defaults.object(forKey: "audioRetentionDays") as? Int ?? 30
     }
 
     public func setAudioRetentionDays(_ days: Int) {

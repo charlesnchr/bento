@@ -10,7 +10,7 @@ enum class SettingsPage(val group: String, val title: String, val summary: Strin
     Style("Voice input", "Output style", "Default and per app",
         "formatting lowercase capital letters casual as dictated punctuation full stop whatsapp t3 code"),
     Dictation("Voice input", "Dictation", "Transcription, cleanup and dictionary",
-        "gemini api key live transcript clean up model tone match names spelling custom instructions modes profiles"),
+        "gemini api key live transcript clean up model tone match names spelling custom instructions modes profiles audio recordings archive backup automatic upload retention sync"),
     Shortcuts("Voice input", "Keyboard & shortcuts", "Hold to talk, widgets and feedback",
         "bento keyboard switch return auto start listening key volume down up snap tile quick settings home screen icons sounds haptics vibration"),
     Hermes("Assistant", "Hermes", "Server, chat and voice calls",
