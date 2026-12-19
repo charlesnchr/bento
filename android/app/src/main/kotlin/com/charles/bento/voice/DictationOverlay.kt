@@ -14,6 +14,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -53,6 +54,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -71,7 +73,12 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.charles.bento.settings.AppMic
 import com.charles.bento.settings.Prefs
@@ -100,6 +107,8 @@ class DictationOverlay(
     private val density: Float get() = context.resources.displayMetrics.density
     private var bubble: Window? = null
     private var bubbleDocked = false
+    private var bubbleSplit = false
+    private var outline: Window? = null
     private var menu: Window? = null
     private var draggingBubble = false
     private var pill: Window? = null
@@ -123,19 +132,23 @@ class DictationOverlay(
         if (showBubbleFor?.pkg != field?.pkg || showBubbleFor?.isAppComposer != true || state !is DictationState.Idle) {
             hideMenu()
         }
-        if (state is DictationState.Idle || state is DictationState.Failed || !dictation.intoOtherApp) {
+        val inserter = dictation.fieldInserter.takeUnless { state is DictationState.Idle || state is DictationState.Failed }
+        val side = inserter?.split?.side
+        val selected = if (side == null) current else current?.forTarget(inserter)
+        if (inserter == null) {
             anchor = null
         } else if (anchor == null && bubble != null) {
-            anchor = micAnchor()
+            anchor = micAnchor(side)
         }
         field = current
         lastBubbleFor = showBubbleFor
         lastPlacement = placement
         pillState = state
+        syncOutline(if (side != null) selected?.fieldBounds else null)
         syncControls(state)
         val showResultAtMic = state is DictationState.Done && controls != null
         if (state !is DictationState.Idle && dictation.intoOtherApp && !showResultAtMic) {
-            showPill(current, state)
+            showPill(selected, state)
         } else hidePill()
         syncBubble(showBubbleFor, state, placement)
     }
@@ -186,6 +199,7 @@ class DictationOverlay(
         hideMenu()
         lastBubbleFor = null
         hideControls()
+        syncOutline(null)
         hideBubble()
         hidePill()
     }
@@ -275,19 +289,20 @@ class DictationOverlay(
         }
     }
 
-    private fun bubblePosition(f: BentoAccessibilityService.FocusedField, size: Int): Pair<Int, Int> {
+    private fun bubblePosition(f: BentoAccessibilityService.FocusedField, width: Int, height: Int): Pair<Int, Int> {
         val left = f.screen.left
         val top = f.screen.top
         val w = f.screen.width().takeIf { it > 0 } ?: context.resources.displayMetrics.widthPixels
         val h = f.screen.height().takeIf { it > 0 } ?: context.resources.displayMetrics.heightPixels
         val minY = top + px(24)
-        val maxY = ((f.keyboardTop ?: (top + h - px(32))) - size - px(10)).coerceAtLeast(minY)
-        val maxX = (left + w - size).coerceAtLeast(left)
+        val maxY = ((f.keyboardTop ?: (top + h - px(32))) - height - px(10)).coerceAtLeast(minY)
+        val maxX = (left + w - width).coerceAtLeast(left)
         if (f.isAppComposer) {
             val saved = prefs.getString("voice.position.${f.pkg}")?.split(',')
             val fx = saved?.getOrNull(0)?.toFloatOrNull()
             val fy = saved?.getOrNull(1)?.toFloatOrNull()
-            val x = fx?.let { left + (it * w).roundToInt() } ?: (maxX - px(10))
+            // Keep the saved mic on its edge. A right-hand pair grows towards the left.
+            val x = fx?.let { left + (it * w).roundToInt() - (if (it > 0.5f) width - height else 0) } ?: (maxX - px(10))
             val y = fy?.let { top + (it * h).roundToInt() } ?: (top + (h * 0.62f).roundToInt())
             return x.coerceIn(left, maxX) to y.coerceIn(minY, maxY)
         }
@@ -335,10 +350,12 @@ class DictationOverlay(
     }
 
     private fun showBubble(f: BentoAccessibilityService.FocusedField) {
-        if (bubble != null && bubbleDocked) hideBubble()
+        val split = f.rightPane != null
+        if (bubble != null && (bubbleDocked || bubbleSplit != split)) hideBubble()
         if (draggingBubble) return
-        val size = px(prefs.bubbleSize.value + 12) // includes the shadow padding
-        val (x, y) = bubblePosition(f, size)
+        val diameter = bubbleDiameter(split)
+        val size = px(diameter + 12) // includes the shadow padding
+        val (x, y) = bubblePosition(f, if (split) size + px(diameter) else size, size)
         bubble?.let { b ->
             if (b.params.x != x || b.params.y != y) {
                 b.params.x = x; b.params.y = y
@@ -354,8 +371,9 @@ class DictationOverlay(
         var b: Window? = null
         b = window(params) {
             Bubble(
-                sizeDp = prefs.bubbleSize.value,
-                onTap = { dictation.startFromBubble(handsFree = true) },
+                sizeDp = bubbleDiameter(split),
+                split = split,
+                onTap = { side -> dictation.startFromBubble(handsFree = true, pane = side) },
                 onHoldStart = ::startHold,
                 onHoldEnd = ::endHold,
                 onDrag = { dx, dy ->
@@ -370,7 +388,8 @@ class DictationOverlay(
                     val current = field ?: return@Bubble
                     if (current.isAppComposer) {
                         val r = current.screen
-                        val fx = (bw.params.x - r.left) / r.width().toFloat()
+                        val inset = if (split && bw.params.x > r.centerX()) px(diameter) else 0
+                        val fx = (bw.params.x + inset - r.left) / r.width().toFloat()
                         val fy = (bw.params.y - r.top) / r.height().toFloat()
                         prefs.putString("voice.position.${current.pkg}", "${fx.coerceIn(0f, 1f)},${fy.coerceIn(0f, 1f)}")
                         showBubble(current)
@@ -393,32 +412,66 @@ class DictationOverlay(
         }
         bubble = b
         bubbleDocked = false
+        bubbleSplit = split
     }
+
+    private fun bubbleDiameter(split: Boolean) =
+        if (split) prefs.bubbleSize.value.coerceAtLeast(52) else prefs.bubbleSize.value
 
     private fun hideBubble() {
         draggingBubble = false
         remove(bubble)
         bubble = null
         bubbleDocked = false
+        bubbleSplit = false
     }
 
     // MARK: Controls at the mic
 
-    private fun micAnchor(): MicAnchor? {
+    private fun micAnchor(side: ComposerPane?): MicAnchor? {
         val b = bubble ?: return null
         val f = field ?: return null
-        val size = px(prefs.bubbleSize.value + 12)
+        val diameter = bubbleDiameter(bubbleSplit)
+        val size = px(diameter + 12)
         val w = if (bubbleDocked) b.params.width else size
         val h = if (bubbleDocked) b.params.height else size
         val onKeyboard = bubbleDocked && f.keyboardTop != null
         // A full-width keyboard can extend beyond the app's split-screen pane.
         val screen = f.screen.takeUnless { it.isEmpty || onKeyboard } ?: wm.currentWindowMetrics.bounds
         return MicAnchor(
-            b.params.x + w / 2, b.params.y + h / 2,
+            b.params.x + w / 2 + (if (bubbleSplit && side == ComposerPane.RIGHT) px(diameter) else 0), b.params.y + h / 2,
             screen.left, screen.top + px(16), screen.right,
             if (onKeyboard) f.keyboardBottom ?: screen.bottom else f.keyboardTop ?: screen.bottom - px(16),
             bubbleDocked,
         )
+    }
+
+    /** A visual cue only. Never intercept touches intended for the editor. */
+    private fun syncOutline(bounds: Rect?) {
+        if (bounds == null || bounds.isEmpty) {
+            remove(outline)
+            outline = null
+            return
+        }
+        val gap = px(4)
+        val params = outline?.params ?: baseParams(Gravity.TOP or Gravity.LEFT).apply {
+            flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+            fitInsetsTypes = 0
+            if (Build.VERSION.SDK_INT >= 34) setCanPlayMoveAnimation(false)
+        }
+        val x = bounds.left - gap
+        val y = bounds.top - gap
+        val width = bounds.width() + 2 * gap
+        val height = bounds.height() + 2 * gap
+        if (params.x == x && params.y == y && params.width == width && params.height == height) return
+        params.x = x
+        params.y = y
+        params.width = width
+        params.height = height
+        outline?.let { wm.updateViewLayout(it.view, params); return }
+        outline = window(params) {
+            Box(Modifier.fillMaxSize().border(2.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.7f), RoundedCornerShape(14.dp)))
+        }
     }
 
     private fun hideControls() {
@@ -474,7 +527,7 @@ class DictationOverlay(
                     }
                 } else if (current is DictationState.Done && live === current) {
                     when (action) {
-                        MicAction.DICTATE -> dictation.startFromBubble(handsFree = true)
+                        MicAction.DICTATE -> dictation.startFromBubble(handsFree = true, pane = dictation.fieldInserter?.split?.side)
                         MicAction.SUBMIT -> dictation.submit(current)
                         MicAction.EDIT -> dictation.startEdit()
                         MicAction.UNDO -> { current.undo?.invoke(); dictation.dismiss() }
@@ -737,7 +790,8 @@ private fun DockedMic(
 @Composable
 private fun Bubble(
     sizeDp: Int,
-    onTap: () -> Unit,
+    split: Boolean,
+    onTap: (ComposerPane?) -> Unit,
     onHoldStart: () -> Unit,
     onHoldEnd: () -> Unit,
     onDrag: (Float, Float) -> Unit,
@@ -748,14 +802,15 @@ private fun Bubble(
     Box(
         Modifier
             .padding(6.dp)
-            .size(sizeDp.dp)
+            .size(if (split) (2 * sizeDp).dp else sizeDp.dp, sizeDp.dp)
             .scale(scale)
             .shadow(6.dp, CircleShape)
             .clip(CircleShape)
             .background(MaterialTheme.colorScheme.primary)
-            .pointerInput(Unit) {
+            .pointerInput(split) {
                 awaitEachGesture {
                     val down = awaitFirstDown()
+                    val side = if (!split) null else if (down.position.x < size.width / 2f) ComposerPane.LEFT else ComposerPane.RIGHT
                     pressed = true
                     var dragging = false
                     var holding = false
@@ -784,13 +839,36 @@ private fun Bubble(
                     when {
                         dragging -> onDragEnd()
                         holding -> onHoldEnd()
-                        else -> onTap()
+                        else -> onTap(side)
                     }
                 }
             },
         contentAlignment = Alignment.Center,
     ) {
-        Icon(Icons.Rounded.Mic, contentDescription = "Dictate", tint = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.size((sizeDp * 0.48f).dp))
+        val tint = MaterialTheme.colorScheme.onPrimary
+        if (!split) {
+            Icon(Icons.Rounded.Mic, contentDescription = "Dictate", tint = tint, modifier = Modifier.size((sizeDp * 0.48f).dp))
+        } else {
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                Row {
+                    for (side in ComposerPane.entries) {
+                        val label = if (side == ComposerPane.LEFT) "Left" else "Right"
+                        Column(
+                            Modifier.size(sizeDp.dp).clearAndSetSemantics {
+                                contentDescription = "Dictate into ${label.lowercase()} pane"
+                                onClick { onTap(side); true }
+                            },
+                            verticalArrangement = Arrangement.Center,
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Icon(Icons.Rounded.Mic, null, tint = tint, modifier = Modifier.size(21.dp))
+                            Text(label, style = MaterialTheme.typography.labelSmall, color = tint, maxLines = 1)
+                        }
+                    }
+                }
+                Box(Modifier.size(1.dp, (sizeDp * 0.54f).dp).background(tint.copy(alpha = 0.4f)))
+            }
+        }
     }
 }
 

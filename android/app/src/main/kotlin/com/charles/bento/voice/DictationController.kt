@@ -95,9 +95,11 @@ class DictationController(
 
     /** The dictation goes into another app's field: the bubble's pill shows it (Bento's own screens show their own). */
     val intoOtherApp: Boolean get() = target is DictationTarget.Field
+    internal val fieldInserter: TextInserter? get() = (target as? DictationTarget.Field)?.inserter
 
     /** From the bubble: dictate into the field the accessibility service is tracking. */
-    fun startFromBubble(handsFree: Boolean): Boolean = BentoAccessibilityService.instance?.dictateIntoField(handsFree) ?: false
+    fun startFromBubble(handsFree: Boolean, pane: ComposerPane? = null): Boolean =
+        BentoAccessibilityService.instance?.dictateIntoField(handsFree, pane) ?: false
 
     fun start(target: DictationTarget, handsFree: Boolean): Boolean {
         if (isBusy) return false
@@ -201,7 +203,7 @@ class DictationController(
         if (prefs.sounds.value) sounds.play(Earcons.STOP)
         _state.value = DictationState.Processing(st.partial, editing)
         // Only this tap can submit. A retry, a held key or the next recording starts fresh.
-        val submitGuard = if (submit) (target as? DictationTarget.Field)?.inserter?.submitGuard() else null
+        val submitGuard = if (submit) fieldInserter?.submitGuard() else null
         val s = session
         session = null
         job = scope.launch {
@@ -271,7 +273,7 @@ class DictationController(
         return all.firstOrNull { it.first == id }?.second ?: "Default"
     }
 
-    private suspend fun deliver(transcript: String, submitGuard: (() -> Boolean)?) {
+    private suspend fun deliver(transcript: String, submitGuard: (() -> TextInserter.SubmitBlock?)?) {
         val t = target ?: return
         // An explicit voice edit can ask for different casing. Leave both the instruction and its result alone.
         val text = if (editing) transcript else style.format(transcript)
@@ -285,9 +287,13 @@ class DictationController(
             currentCoroutineContext().ensureActive()
             result.getOrElse { fail(it.message ?: "Couldn't rewrite it"); return }
         } else text
-        if (submitGuard != null && !submitGuard()) {
+        submitGuard?.invoke()?.let { reason ->
             copyToClipboard(output)
-            _state.value = DictationState.Failed("Text field changed. Copied to clipboard without submitting.", canRetry = false)
+            val message = when (reason) {
+                TextInserter.SubmitBlock.FIELD_UNAVAILABLE -> "Original field unavailable."
+                TextInserter.SubmitBlock.DRAFT_CHANGED -> "Draft or selection changed."
+            }
+            _state.value = DictationState.Failed("$message Copied to clipboard without submitting.", canRetry = false)
             return
         }
         if (previous != null) {

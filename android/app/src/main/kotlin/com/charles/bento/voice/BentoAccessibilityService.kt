@@ -67,7 +67,26 @@ class BentoAccessibilityService : AccessibilityService() {
         val keyboardMic: Rect? = null,
         val fieldBounds: Rect? = null,
         val isAppComposer: Boolean = false,
-    )
+        /** For a split bubble this field is the left editor. Neither is an implicit target. */
+        val rightPane: FocusedField? = null,
+    ) {
+        fun select(side: ComposerPane?): FocusedField? = when (side) {
+            ComposerPane.LEFT -> takeIf { rightPane != null }
+            ComposerPane.RIGHT -> rightPane
+            null -> takeIf { rightPane == null }
+        }
+
+        // Opening the keyboard reduces discovery to its focused editor. Keep the controls
+        // only if that editor is the original pane's exact accessibility node.
+        fun forTarget(inserter: TextInserter): FocusedField? =
+            (if (keyboardTop != null) this else select(inserter.split?.side))?.takeIf { inserter.targets(it.node) }
+
+        fun focusedPane(): ComposerPane? {
+            val right = rightPane ?: return null
+            if (node.isFocused == right.node.isFocused) return null
+            return if (node.isFocused) ComposerPane.LEFT else ComposerPane.RIGHT
+        }
+    }
 
     override fun onServiceConnected() {
         instance = this
@@ -174,7 +193,12 @@ class BentoAccessibilityService : AccessibilityService() {
         if (!dictation.intoOtherApp || dictation.state.value !is DictationState.Done) return
         val activePkg = f?.pkg ?: activeAppPackage()
         val switchedApp = activePkg != null && donePkg != null && activePkg != donePkg
-        if (switchedApp) {
+        // The package can stay the same while T3 replaces the thread's editor.
+        val inserter = dictation.fieldInserter
+        val switchedEditor = f != null && inserter != null &&
+            (f.pkg == TextInserter.T3_CODE || inserter.split != null || f.rightPane != null) &&
+            f.forTarget(inserter) == null
+        if (switchedApp || switchedEditor) {
             dictation.dismiss()
             return
         }
@@ -277,22 +301,27 @@ class BentoAccessibilityService : AccessibilityService() {
         if (winBounds.isEmpty) return null
         val density = resources.displayMetrics.density
         val match = AppComposerFinder.findInWindow(appWin, winBounds, density, mode) ?: return null
-        if (match.field.packageName?.toString()?.let { it != rootPkg } == true) return null
+        if (match.field.packageName?.toString()?.let { it != rootPkg } == true ||
+            match.rightPane?.field?.packageName?.toString()?.let { it != rootPkg } == true
+        ) return null
         val pkg = rootPkg
         if (hiddenIn != null && hiddenIn != pkg) hiddenIn = null
-        return FocusedField(
-            node = match.field,
+        val label = appLabel(pkg)
+        fun fieldFor(composer: AppComposerFinder.ComposerMatch, rightPane: FocusedField? = null) = FocusedField(
+            node = composer.field,
             pkg = pkg,
-            appLabel = appLabel(pkg),
-            hint = match.field.hintText?.toString(),
-            singleLine = match.field.isMultiLine.not(),
+            appLabel = label,
+            hint = composer.field.hintText?.toString(),
+            singleLine = composer.field.isMultiLine.not(),
             keyboardTop = null,
             screen = winBounds,
             keyboardBottom = null,
-            keyboardMic = match.mic,
-            fieldBounds = match.fieldBounds,
+            keyboardMic = composer.mic,
+            fieldBounds = composer.fieldBounds,
             isAppComposer = true,
+            rightPane = rightPane,
         )
+        return fieldFor(match, match.rightPane?.let { fieldFor(it) })
     }
 
     /** The focused editable node anywhere in the apps' windows (bounded walk). */
@@ -332,15 +361,24 @@ class BentoAccessibilityService : AccessibilityService() {
     }.getOrNull()
 
     /** Starts a dictation into the focused field (bubble tap, held key). */
-    fun dictateIntoField(handsFree: Boolean): Boolean {
+    fun dictateIntoField(handsFree: Boolean, pane: ComposerPane? = null): Boolean {
         val shown = _field.value
-        val f = if (shown?.isAppComposer == true) {
-            // A tap may race an app switch or focus change during the event debounce.
-            currentField()?.takeIf { it.pkg == shown.pkg && it.node == shown.node } ?: return false
-        } else shown ?: currentField() ?: return false
+        // A tap may race a session switch during the event debounce. Recheck the chosen
+        // editor, including its side, before handing the original node to TextInserter.
+        val live = if (shown?.isAppComposer == true || shown == null) currentField() else shown
+        val repeat = graph.dictation.fieldInserter?.takeIf { graph.dictation.state.value is DictationState.Done }
+        val side = pane ?: if (!handsFree) live?.focusedPane() else null
+        val f = if (repeat != null) live?.forTarget(repeat) ?: return false else live?.select(side) ?: return false
+        if (repeat == null && shown != null && (shown.pkg != f.pkg || shown.select(side)?.node != f.node)) return false
+        val split = repeat?.split ?: side?.let {
+            val other = if (it == ComposerPane.LEFT) live.rightPane?.node ?: return false else live.node
+            // A dismissed keyboard can leave input focus in the opposite pane.
+            if (other.isFocused) f.node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            TextInserter.Split(it, other)
+        }
         dictatedPkg = f.pkg
         dictatedWithKeyboard = f.keyboardTop != null
-        val inserter = TextInserter(this, f.node)
+        val inserter = TextInserter(this, f.node, split)
         val ctx = FieldContext(appPackage = f.pkg, appLabel = f.appLabel, hint = f.hint,
                                textBefore = inserter.textBeforeCursor(), singleLine = f.singleLine)
         return graph.dictation.start(DictationTarget.Field(inserter, ctx), handsFree)
@@ -360,7 +398,8 @@ class BentoAccessibilityService : AccessibilityService() {
         val dictation = graph.dictation
         val active = dictation.state.value is DictationState.Listening
         // Only over a text field (or to stop a dictation): elsewhere the key does what it always does.
-        if (_field.value == null && !active && !holdStarted) return false
+        val field = _field.value
+        if (!active && !holdStarted && (field == null || field.rightPane != null && field.focusedPane() == null)) return false
         when (event.action) {
             KeyEvent.ACTION_DOWN -> {
                 if (event.repeatCount > 0) return true

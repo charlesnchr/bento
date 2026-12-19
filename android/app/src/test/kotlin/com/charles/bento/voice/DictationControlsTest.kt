@@ -7,10 +7,21 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class DictationControlsTest {
+    @Test fun suggestionChangesAreNotDraftEditsButTypedSuggestionsAre() {
+        val empty = TextInserter.Snapshot.draft(null, false, -1, -1)
+        val suggestion = "Try again?\u2002Space to use"
+        assertEquals(empty, TextInserter.Snapshot.draft("Ask anything", true, -1, -1))
+        assertEquals(empty, TextInserter.Snapshot.draft(suggestion, true, 0, 0))
+        assertEquals(empty, TextInserter.Snapshot.draft("", false, 0, 0))
+        assertNotEquals(empty, TextInserter.Snapshot.draft(suggestion, false, 0, 0))
+        assertNotEquals(TextInserter.Snapshot.draft("Hi", false, 2, 2), TextInserter.Snapshot.draft("Hi", false, 0, 2))
+    }
+
     @Test fun localStyleOnlyChangesTheInsertion() {
         val words = "I'll Meet Åse. See You There."
         assertEquals(words, DictationStyle.ORIGINAL.format(words))

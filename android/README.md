@@ -111,6 +111,11 @@ Tap the floating or docked mic to start. Tap the tick to insert and review, the 
 to **accept and submit** in one tap, or × to cancel. The tick stays over the mic. The plane
 sits below it when there’s room, or beside it when docked.
 
+With the keyboard closed, **Float** and **Dock or float** show a split mic when Bento
+recognises two side-by-side chat inputs. Tap **Left** or **Right** to start in that pane.
+Bento outlines the selected field and keeps the tick under your thumb. Closing a pane
+brings back the single mic.
+
 After the tick, tap the mic to add more, the pencil to edit by voice, the curved arrow to
 undo or the app’s submit action to send. The controls close after eight seconds or when
 you tap ×.
@@ -121,6 +126,7 @@ or Steer button when it recognises the English label. Bento checks the complete 
 the original field before submitting. If the field changes while transcription finishes,
 the paper plane copies the result to the clipboard instead. If Bento can’t confirm the
 insertion or find a submit action, check the draft and use the app’s own controls.
+Changing the suggestion in an empty T3 Code field doesn’t count as editing the draft.
 
 Under Settings → Output style, choose a default or pick an app. Lowercase keeps punctuation.
 Casual also drops a single final full stop. Both run locally on new dictation with the bubble,
