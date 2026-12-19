@@ -154,6 +154,9 @@ class TextInserter(
     private fun refreshDestination(): Boolean =
         if (split != null || pkg == T3_CODE) activeEditorRoot() != null else node.refresh()
 
+    private val isT3Composer get() = pkg == T3_CODE &&
+        (node.isMultiLine || node.inputType and InputType.TYPE_TEXT_FLAG_MULTI_LINE != 0)
+
     private fun activeEditorRoot(): AccessibilityNodeInfo? {
         if (!node.refresh() || node.windowId != windowId || node.packageName?.toString() != pkg ||
             !node.isVisibleToUser || !node.isEditable || !node.isEnabled || node.isPassword ||
@@ -171,8 +174,15 @@ class TextInserter(
             val inOrder = if (split.side == ComposerPane.LEFT) here.right < there.left else there.right < here.left
             if (!inOrder) return null
         }
-        val focus = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-        return root.takeIf { focus == null || focus == node }
+        val focus = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return root
+        if (focus == node) return root
+        // After a sidebar switch T3 can leave input focus on a hidden, non-editable view.
+        // Keep using the original visible composer, never the view holding focus.
+        if (!isT3Composer || !focus.refresh() || focus.isPassword) return null
+        return root.takeIf {
+            isHiddenT3Control(focus.packageName?.toString(), focus.windowId == windowId,
+                focus.isVisibleToUser, focus.isEditable)
+        }
     }
 
     internal enum class SubmitBlock { FIELD_UNAVAILABLE, DRAFT_CHANGED }
@@ -215,7 +225,7 @@ class TextInserter(
         return SubmitAction.offer {
             val root = activeEditorRoot() ?: return@offer null
             if (node.isShowingHintText || node.text?.toString() != draft || draft.isBlank() || expected != draft) return@offer null
-            if (pkg == T3_CODE && (node.isMultiLine || node.inputType and InputType.TYPE_TEXT_FLAG_MULTI_LINE != 0)) {
+            if (isT3Composer) {
                 return@offer t3Submit(root)
             }
             val send = whatsAppSend(root)
@@ -341,6 +351,9 @@ class TextInserter(
     companion object {
         private val WHATSAPP = setOf("com.whatsapp", "com.whatsapp.w4b")
         internal const val T3_CODE = "com.t3tools.t3code"
+        internal fun isHiddenT3Control(pkg: String?, sameWindow: Boolean, visible: Boolean, editable: Boolean) =
+            pkg == T3_CODE && sameWindow && !visible && !editable
+
         // Keep destructive actions (Restart) and menu choices out of the overlay.
         internal val T3_ACTIONS = listOf(SubmitKind.SEND, SubmitKind.QUEUE, SubmitKind.STEER)
 

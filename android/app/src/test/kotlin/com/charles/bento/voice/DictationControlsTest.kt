@@ -12,6 +12,18 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class DictationControlsTest {
+    @Test fun onlyHiddenControlsInTheSameT3WindowCanKeepFocusDuringDictation() {
+        fun allowed(pkg: String = TextInserter.T3_CODE, sameWindow: Boolean = true,
+                    visible: Boolean = false, editable: Boolean = false) =
+            TextInserter.isHiddenT3Control(pkg, sameWindow, visible, editable)
+
+        assertTrue(allowed())
+        assertFalse(allowed(visible = true))
+        assertFalse(allowed(editable = true))
+        assertFalse(allowed(sameWindow = false))
+        assertFalse(allowed(pkg = "another.app"))
+    }
+
     @Test fun suggestionChangesAreNotDraftEditsButTypedSuggestionsAre() {
         val empty = TextInserter.Snapshot.draft(null, false, -1, -1)
         val suggestion = "Try again?\u2002Space to use"
