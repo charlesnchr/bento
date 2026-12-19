@@ -240,6 +240,14 @@ private struct DictationSettingsForm: View {
                             .selectionDisabled(!engine.isLocal && noCloud)
                     }
                 }
+                if QwenLive.configuration() != nil {
+                    Toggle("Use Qwen for live English dictation", isOn: binding({ settings.qwenLiveEnabled }, {
+                        settings.setQwenLive($0)
+                        LiveStats().clearStreak()
+                    }))
+                    .disabled(!settings.liveTranscriptionActive)
+                    Footnote("Requires Gemini Transcribe and Live transcription. Sends dictation audio and dictionary terms to Alibaba Cloud in Singapore. Gemini handles fallback uploads, editing, meetings and the assistant.")
+                }
                 Text(engineCaption(settings.transcriptionEngine)).font(.caption).foregroundStyle(.secondary)
                 localModelRow
             } header: {
@@ -276,7 +284,9 @@ private struct DictationSettingsForm: View {
 
     private func engineCaption(_ engine: Engine) -> String {
         switch engine {
-        case .gemini: return isDirect ? "Vertex AI. Live previews; smart formatting in the same call."
+        case .gemini:
+            if settings.qwenLiveConfiguration != nil { return "Qwen Flash Message streams dictation. Gemini handles uploads." }
+            return isDirect ? "Vertex AI. Live previews; smart formatting in the same call."
             : "The Gemini API with your key. Smart formatting in the same call."
         case .parakeetV3: return "On this Mac. Fastest, nothing uploaded. A one-time \(ParakeetModels.downloadSize(of: engine)) download."
         case .parakeetUltra: return "On this Mac. Larger than v3 and usually cleaner. A one-time \(ParakeetModels.downloadSize(of: engine)) download."
@@ -293,7 +303,7 @@ private struct DictationSettingsForm: View {
         let cleanup = settings.cleanupEnabled
         return Section {
             Toggle(isOn: binding({ settings.smartTranscriptionEnabled }, { settings.setSmartTranscription($0) })) {
-                Text("Smart transcription")
+                Text(settings.qwenLiveConfiguration == nil ? "Smart transcription" : "Smart transcription for Gemini uploads")
                 Text(engine.isVerbatim
                      ? "Removes filler words and applies self-corrections. \(engine.shortName) is word for word, so this uses the cleanup pass."
                      : "Removes filler words and applies self-corrections in the transcription call itself.")
@@ -377,6 +387,7 @@ private struct DictationSettingsForm: View {
     // MARK: Privacy
 
     private var audioDestination: String {
+        if settings.qwenLiveConfiguration != nil { return "Qwen (Singapore), with Gemini for uploads" }
         switch settings.transcriptionEngine {
         case .gpt: return "Azure GPT Transcribe"
         case .mai: return "MAI-Transcribe-2 through OpenRouter"

@@ -609,6 +609,17 @@ public struct SettingsStore: Sendable {
             : !usesLegacyTranscribeEndpoint)
     }
 
+    public var qwenLiveEnabled: Bool { Self.defaults.bool(forKey: "qwenLiveEnabled") }
+
+    public func setQwenLive(_ enabled: Bool) {
+        Self.set(enabled, forKey: "qwenLiveEnabled")
+    }
+
+    public var qwenLiveConfiguration: QwenLive? {
+        guard qwenLiveEnabled, !VertexRuntimeConfig.state().isRequested, liveTranscriptionActive else { return nil }
+        return QwenLive.configuration()
+    }
+
     // MARK: - Meetings
 
     /// Mix what the Mac plays into meeting recordings, so the other side of a

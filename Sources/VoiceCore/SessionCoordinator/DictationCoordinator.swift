@@ -478,7 +478,9 @@ public final class DictationCoordinator: ObservableObject {
                 Task { [weak self] in
                     do { try await live.begin() } catch {
                         Log.transcription.info("live session did not open (\(error)) — this dictation uploads instead")
-                        await MainActor.run { self?.liveActiveForSession = false }
+                        await live.abort()
+                        guard self?.session?.id == sessionID else { return }
+                        self?.liveActiveForSession = false
                     }
                 }
             }
