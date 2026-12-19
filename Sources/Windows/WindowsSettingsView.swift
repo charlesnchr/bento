@@ -168,13 +168,13 @@ struct WindowsSettingsView: View {
                     .font(.caption).foregroundStyle(.orange)
             }
             Toggle("Move and resize without clicking (hold the modifiers and move the pointer)", isOn: $model.value.dragHover)
-            Toggle("Focus and raise the dragged window", isOn: $model.value.dragFocusesWindow)
+            Toggle("Focus only the dragged window", isOn: $model.value.dragFocusesWindow)
             Toggle("Snap when released at a screen edge", isOn: $model.value.dragSnaps)
                 .disabled(!model.value.snapping)
         } header: {
             Text("Modifier Drag")
         } footer: {
-            Text("Hold the modifiers and move the pointer (or press and drag) anywhere in a window. With focus off, you can move or resize background windows without changing where you type. Add or release the resize modifier mid-gesture to switch modes. A modifier-click without movement still reaches the app.")
+            Text("Hold the modifiers and move the pointer (or press and drag) anywhere in a window. Other windows keep their place. Turn focus off to keep typing in the current window. Add or release the resize modifier mid-gesture to switch modes. A modifier-click without movement still reaches the app.")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }
