@@ -3,6 +3,7 @@ package com.charles.bento.voice
 import android.content.Context
 import android.graphics.PixelFormat
 import android.graphics.Rect
+import android.os.Build
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.WindowInsets
@@ -53,7 +54,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateListOf
@@ -82,8 +82,6 @@ import com.charles.bento.ui.settings.SettingsRow
 import com.charles.bento.ui.settings.StyleChoices
 import com.charles.bento.ui.theme.BentoTheme
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -111,7 +109,7 @@ class DictationOverlay(
     private var field: BentoAccessibilityService.FocusedField? = null
     private var lastBubbleFor: BentoAccessibilityService.FocusedField? = null
     private var lastPlacement: String = Prefs.PLACEMENT_FLOATING
-    private val pillState = MutableStateFlow<DictationState>(DictationState.Idle)
+    private var pillState by mutableStateOf<DictationState>(DictationState.Idle)
 
     private inner class Window(val view: ComposeView, val params: WindowManager.LayoutParams, val owner: ComposeWindowOwner)
 
@@ -133,7 +131,7 @@ class DictationOverlay(
         field = current
         lastBubbleFor = showBubbleFor
         lastPlacement = placement
-        pillState.value = state
+        pillState = state
         syncControls(state)
         val showResultAtMic = state is DictationState.Done && controls != null
         if (state !is DictationState.Idle && dictation.intoOtherApp && !showResultAtMic) {
@@ -440,8 +438,14 @@ class DictationOverlay(
         if (controls != null && state is DictationState.Listening && pillStage == state::class) return
         val layout = a.layout(micActions(state).size, px(48), px(4)) ?: return hideControls()
         if (layout == controlLayout) return
+        // Growing upwards or leftwards moves the window origin. Android otherwise slides the
+        // resized window from its old origin, briefly pulling the button away from the finger.
+        if (Build.VERSION.SDK_INT < 34 && controls?.params?.let { it.x != layout.x || it.y != layout.y } == true) {
+            hideControls()
+        }
         controlLayout = layout
         val params = controls?.params ?: baseParams(Gravity.TOP or Gravity.LEFT).apply {
+            if (Build.VERSION.SDK_INT >= 34) setCanPlayMoveAnimation(false)
             fitInsetsTypes = 0
             layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
         }
@@ -454,7 +458,7 @@ class DictationOverlay(
             return
         }
         controls = window(params) {
-            val current = pillState.collectAsState().value
+            val current = pillState
             val position = controlLayout ?: return@window
             if (current is DictationState.Done) DismissResult(current) {
                 if (dictation.state.value === current) dictation.dismiss()
@@ -595,7 +599,7 @@ class DictationOverlay(
             runCatching { wm.updateViewLayout(p.view, p.params) }
         }
         if (lastPlacement == Prefs.PLACEMENT_KEYBOARD_MIC) {
-            syncBubble(lastBubbleFor, pillState.value, lastPlacement)
+            syncBubble(lastBubbleFor, pillState, lastPlacement)
         }
     }
 
@@ -790,9 +794,7 @@ private fun Bubble(
 }
 
 @Composable
-private fun Pill(stateFlow: StateFlow<DictationState>, dictation: DictationController, anchored: Boolean) {
-    var state by remember { mutableStateOf(stateFlow.value) }
-    LaunchedEffect(stateFlow) { stateFlow.collect { state = it } }
+private fun Pill(state: DictationState, dictation: DictationController, anchored: Boolean) {
     val levels = remember { mutableStateListOf<Float>().apply { repeat(36) { add(0f) } } }
     LaunchedEffect(state) {
         (state as? DictationState.Listening)?.let { levels.removeAt(0); levels.add(it.level) }

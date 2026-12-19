@@ -111,9 +111,10 @@ Tap the floating or docked mic to start. Tap the tick in the same spot to finish
 cancel. Once the text appears, tap the mic to add more, the pencil to edit by voice, or the
 curved arrow to undo. The controls close after eight seconds or when you tap ×.
 
-Enter uses the focused field’s keyboard action. In WhatsApp, Bento shows Send when it can
-identify the chat’s own Send button. Both require a separate tap and an unchanged draft.
-If the app doesn’t expose an action or confirm the insertion, use its own controls.
+Enter uses the focused field’s keyboard action. In WhatsApp, Bento can tap the chat’s Send
+button. In T3 Code, software Enter adds a line, so Bento uses the composer’s Send, Queue
+or Steer button when it recognises the English label. Each requires a separate tap and
+an unchanged draft and action. If the button is missing, use the app’s own controls.
 
 Under Settings → Output style, choose a default or pick an app. Lowercase keeps punctuation.
 Casual also drops a single final full stop. Both run locally on new dictation with the bubble,
