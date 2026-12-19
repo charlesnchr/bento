@@ -283,7 +283,7 @@ class DictationOverlay(
                     Text("Mic with keyboard closed", Modifier.padding(top = 8.dp), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
                     val selected = prefs.appMicOverrides.value[f.pkg]
                     (listOf(null) + AppMic.entries).forEach { mode ->
-                        SettingsRow(mode?.label ?: "Use default (${prefs.appMic.value.label})", iconColumn = false, onClick = {
+                        SettingsRow(mode?.label ?: "Use default (${prefs.appMic.value.label})", onClick = {
                             prefs.setMicFor(f.pkg, mode)
                             hideMenu()
                         }) {

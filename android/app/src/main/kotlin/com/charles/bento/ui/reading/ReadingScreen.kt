@@ -1,9 +1,7 @@
 package com.charles.bento.ui.reading
 
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -14,9 +12,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Archive
@@ -26,16 +24,12 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoStories
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.Unarchive
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -45,7 +39,6 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -69,9 +62,14 @@ import com.charles.bento.core.reading.ReadingItemKind
 import com.charles.bento.core.reading.ReadingView
 import com.charles.bento.core.reading.isReadingItem
 import com.charles.bento.graph
+import com.charles.bento.ui.BentoHeader
+import com.charles.bento.ui.CreateButton
+import com.charles.bento.ui.EmptyPage
+import com.charles.bento.ui.FilterOption
+import com.charles.bento.ui.FilterStrip
 import com.charles.bento.ui.HomeAction
 import com.charles.bento.ui.ReaderRoute
-import com.charles.bento.ui.SettingsRoute
+import com.charles.bento.ui.SearchHeader
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 
@@ -105,91 +103,36 @@ fun ReadingScreen(modifier: Modifier, nav: NavController, action: MutableStateFl
     Scaffold(
         modifier = modifier,
         topBar = {
-            TopAppBar(
-                title = {
-                    if (searching) {
-                        OutlinedTextField(
-                            value = query,
-                            onValueChange = { query = it },
-                            placeholder = { Text("Search library") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    } else {
-                        Column {
-                            Text("Reading", style = MaterialTheme.typography.titleLarge)
-                            Text(
-                                "${items.size} ${if (items.size == 1) "item" else "items"}",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
-                },
-                actions = {
-                    IconButton(onClick = {
-                        searching = !searching
-                        if (!searching) query = ""
-                    }) {
-                        Icon(if (searching) Icons.Rounded.Close else Icons.Rounded.Search, "Search")
-                    }
-                    IconButton(onClick = { graph.sync.syncNow() }) {
-                        Icon(Icons.Rounded.Sync, "Sync")
-                    }
-                    IconButton(onClick = { nav.navigate(SettingsRoute) }) {
-                        Icon(Icons.Rounded.Settings, "Settings")
-                    }
-                },
-            )
-        },
-        floatingActionButton = {
-            FloatingActionButton(onClick = { initialUrl = ""; addDialog = true }) {
-                Icon(Icons.Rounded.Add, "Add article")
+            if (searching) {
+                SearchHeader(query, "Search library", { query = it }) { searching = false; query = "" }
+            } else {
+                BentoHeader("Library", nav) {
+                    IconButton(onClick = { searching = true }) { Icon(Icons.Rounded.Search, "Search") }
+                    IconButton(onClick = { graph.sync.syncNow() }) { Icon(Icons.Rounded.Sync, "Sync") }
+                }
             }
         },
+        floatingActionButton = { CreateButton("Add link") { initialUrl = ""; addDialog = true } },
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding)) {
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp, vertical = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
+            FilterStrip {
                 ReadingView.entries.forEach { v ->
-                    FilterChip(
-                        selected = view == v,
-                        onClick = { view = v },
-                        label = { Text(v.label) },
-                    )
+                    FilterOption(if (v == ReadingView.ALL) "All" else v.label, view == v) { view = v }
                 }
             }
-
             if (items.isEmpty()) {
-                Box(Modifier.fillMaxSize().padding(32.dp), contentAlignment = Alignment.Center) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Icon(
-                            Icons.Rounded.AutoStories,
-                            contentDescription = null,
-                            modifier = Modifier.size(44.dp),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
-                        )
-                        Text(
-                            if (query.isNotBlank()) "No matching items" else "Your reading shelf is clear",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Text(
-                            "Add an article link, share a page to Bento, or ingest ebooks from the Bento server.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
+                EmptyPage(
+                    if (query.isNotBlank()) Icons.Rounded.Search else Icons.Rounded.AutoStories,
+                    if (query.isNotBlank()) "No matching items" else "Nothing to read here",
+                    if (query.isNotBlank()) "Try another search or choose a different shelf."
+                    else "Add a link, share a page to Bento or sync books from your server.",
+                )
             } else {
-                LazyColumn(
-                    Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                LazyVerticalGrid(
+                    columns = GridCells.Adaptive(320.dp),
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 96.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     items(items, key = { it.id }) { item ->
@@ -201,7 +144,6 @@ fun ReadingScreen(modifier: Modifier, nav: NavController, action: MutableStateFl
                             onToggleArchive = { scope.launch { graph.reading.toggleArchived(item.id) } },
                         )
                     }
-                    item { Spacer(Modifier.height(72.dp)) }
                 }
             }
         }

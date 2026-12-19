@@ -224,7 +224,7 @@ fun ReaderScreen(id: String, nav: NavController) {
                 }
                 else -> LazyColumn(
                     state = listState,
-                    modifier = Modifier.fillMaxSize().widthIn(max = 680.dp),
+                    modifier = Modifier.widthIn(max = 680.dp).fillMaxSize(),
                     contentPadding = PaddingValues(horizontal = 22.dp, vertical = 20.dp),
                     verticalArrangement = Arrangement.spacedBy(16.dp),
                 ) {

@@ -6,36 +6,43 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.MicNone
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
-import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.TextFields
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -47,7 +54,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextRange
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -55,10 +61,14 @@ import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavController
 import com.charles.bento.graph
+import com.charles.bento.ui.BentoHeader
+import com.charles.bento.ui.FilterOption
+import com.charles.bento.ui.FilterStrip
 import com.charles.bento.ui.LiveTranscript
 import com.charles.bento.ui.MeetingRoute
 import com.charles.bento.ui.SettingsRoute
 import com.charles.bento.ui.settings.RestrictedSettings
+import com.charles.bento.ui.settings.SettingsPage
 import com.charles.bento.ui.settings.Setup
 import com.charles.bento.ui.settings.scanPairingCode
 import com.charles.bento.voice.DictationState
@@ -98,32 +108,63 @@ fun VoiceScreen(modifier: Modifier, nav: NavController) {
         if (openWhenStarted && recording != null) { openWhenStarted = false; nav.navigate(MeetingRoute(recording!!)) }
     }
 
-    Column(modifier.fillMaxSize()) {
-        // the same bar as Notes and Todo
-        TopAppBar(
-            title = { Text("Voice", fontWeight = FontWeight.SemiBold) },
-            actions = { IconButton(onClick = { nav.navigate(SettingsRoute) }) { Icon(Icons.Rounded.Settings, "Settings") } },
-        )
-        LazyColumn(Modifier.fillMaxSize(), contentPadding = androidx.compose.foundation.layout.PaddingValues(bottom = 24.dp)) {
-            item { SetupCard(tick) }
-            item { TryIt() }
-            item {
-                MeetingCard(recording != null, onToggle = {
-                    if (recording != null) lists.stopMeeting() else if (lists.startMeeting()) openWhenStarted = true
-                }, onOpen = { recording?.let { nav.navigate(MeetingRoute(it)) } })
-            }
-            if (meetings.isNotEmpty()) {
-                item { SectionTitle("Meetings") }
-                items(meetings, key = { "m" + it.id }) { m ->
-                    ListRow(m.title, m.subtitle, Icons.Rounded.Groups) { nav.navigate(MeetingRoute(m.id)) }
+    var showMeetings by rememberSaveable { mutableStateOf(false) }
+    val controls: LazyListScope.() -> Unit = {
+        item { SetupCard(tick) }
+        item {
+            FlowRow(Modifier.fillMaxWidth().padding(horizontal = 10.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                TextButton(onClick = { nav.navigate(SettingsRoute(SettingsPage.Mic)) }) {
+                    Icon(Icons.Rounded.MicNone, null, Modifier.size(18.dp))
+                    Text("Mic button", Modifier.padding(start = 6.dp))
+                }
+                TextButton(onClick = { nav.navigate(SettingsRoute(SettingsPage.Style)) }) {
+                    Icon(Icons.Rounded.TextFields, null, Modifier.size(18.dp))
+                    Text("Output style", Modifier.padding(start = 6.dp))
                 }
             }
-            if (history.isNotEmpty()) {
-                item { SectionTitle("Recent dictations") }
-                items(history, key = { "h" + it.id }) { h ->
-                    ListRow(h.text, h.subtitle, Icons.Rounded.Mic, error = h.failed) {
-                        if (h.failed) lists.retry(h.id) else copy(context, h.text)
-                    }
+        }
+        item { TryIt() }
+        item {
+            MeetingCard(recording != null, onToggle = {
+                if (recording != null) lists.stopMeeting() else if (lists.startMeeting()) openWhenStarted = true
+            }, onOpen = { recording?.let { nav.navigate(MeetingRoute(it)) } })
+        }
+    }
+    val recent: LazyListScope.() -> Unit = {
+        item {
+            FilterStrip {
+                FilterOption("Recent dictations", !showMeetings) { showMeetings = false }
+                FilterOption("Meetings", showMeetings) { showMeetings = true }
+            }
+        }
+        if (showMeetings) {
+            if (meetings.isEmpty()) item { HistoryHint("Recorded meetings will appear here.") }
+            items(meetings, key = { "m" + it.id }) { m ->
+                ListRow(m.title, m.subtitle, Icons.Rounded.Groups) { nav.navigate(MeetingRoute(m.id)) }
+            }
+        } else {
+            if (history.isEmpty()) item { HistoryHint("Your dictations will appear here. Tap one to copy it.") }
+            items(history, key = { "h" + it.id }) { h ->
+                ListRow(h.text, h.subtitle, Icons.Rounded.Mic, error = h.failed) {
+                    if (h.failed) lists.retry(h.id) else copy(context, h.text)
+                }
+            }
+        }
+    }
+    Column(modifier.fillMaxSize().imePadding()) {
+        BentoHeader("Voice", nav)
+        BoxWithConstraints(Modifier.fillMaxSize()) {
+            val padding = PaddingValues(bottom = 24.dp)
+            if (maxWidth >= 760.dp) {
+                Row(Modifier.fillMaxSize()) {
+                    LazyColumn(Modifier.weight(0.46f), contentPadding = padding, content = controls)
+                    VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
+                    LazyColumn(Modifier.weight(0.54f), contentPadding = padding, content = recent)
+                }
+            } else {
+                LazyColumn(Modifier.fillMaxSize(), contentPadding = padding) {
+                    controls()
+                    recent()
                 }
             }
         }
@@ -193,19 +234,26 @@ private fun SetupCard(tick: Int) {
             Step("Keep it running", "Allow background activity (ColorOS)", Setup.ignoringBatteryOptimizations(context)) { Setup.requestBatteryExemption(context) },
         )
     }
-    if (steps.all { it.done }) return
-    Surface(Modifier.padding(16.dp).fillMaxWidth(), shape = RoundedCornerShape(24.dp), color = MaterialTheme.colorScheme.primaryContainer) {
-        Column(Modifier.padding(vertical = 12.dp)) {
-            Text("Set up", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onPrimaryContainer,
-                 modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp))
-            steps.forEach { s ->
+    val remaining = steps.filterNot { it.done }
+    if (remaining.isEmpty()) return
+    var expanded by rememberSaveable { mutableStateOf(!Setup.hasMic(context) || graph.secrets.geminiKey == null) }
+    Surface(Modifier.padding(horizontal = 16.dp, vertical = 6.dp).fillMaxWidth(),
+        shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.primaryContainer) {
+        Column {
+            Row(Modifier.fillMaxWidth().clickable { expanded = !expanded }.heightIn(min = 56.dp).padding(horizontal = 18.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Text("Finish setup", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                Text("${remaining.size} left", style = MaterialTheme.typography.labelLarge)
+                Icon(if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                    if (expanded) "Collapse" else "Expand", Modifier.padding(start = 8.dp))
+            }
+            if (expanded) remaining.forEach { s ->
                 Row(
-                    Modifier.fillMaxWidth().clickable(enabled = !s.done && s.action != null) { s.action?.invoke() }
+                    Modifier.fillMaxWidth().clickable(onClick = s.action)
                         .padding(horizontal = 20.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Icon(if (s.done) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked, null,
-                         tint = if (s.done) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onPrimaryContainer)
+                    Icon(Icons.Rounded.RadioButtonUnchecked, null, tint = MaterialTheme.colorScheme.onPrimaryContainer)
                     Spacer(Modifier.width(14.dp))
                     Column(Modifier.weight(1f)) {
                         Text(s.title, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onPrimaryContainer)
@@ -220,21 +268,21 @@ private fun SetupCard(tick: Int) {
 /** [SetupCard]'s marker for "sent straight to Accessibility, without the guide". */
 private const val DIRECT = "direct"
 
-private class Step(val title: String, val detail: String, val done: Boolean, val action: (() -> Unit)?)
+private class Step(val title: String, val detail: String, val done: Boolean, val action: () -> Unit)
 
 /** A field inside Bento to try dictation (and voice edits) without leaving the app. */
 @Composable
 private fun TryIt() {
     val graph = LocalContext.current.graph
     val state by graph.dictation.state.collectAsStateWithLifecycle()
-    var value by remember { mutableStateOf(TextFieldValue("")) }
+    var value by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue("")) }
     val listening = state is DictationState.Listening
     Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
         OutlinedTextField(
             value = value, onValueChange = { value = it },
             modifier = Modifier.fillMaxWidth(),
-            minLines = 3,
-            placeholder = { Text("Try it: tap the mic and talk") },
+            minLines = 2, maxLines = 6, shape = RoundedCornerShape(18.dp),
+            placeholder = { Text("Tap the mic to start") },
             trailingIcon = {
                 FilledIconButton(modifier = Modifier.padding(end = 6.dp), onClick = {
                     if (listening) graph.dictation.stop()
@@ -254,15 +302,14 @@ private fun TryIt() {
                 }) { Icon(if (listening) Icons.Rounded.Stop else Icons.Rounded.Mic, "Dictate") }
             },
         )
-        // the whole live transcript (scrolling on the latest words), not its first two lines
-        LiveTranscript(
-            when (val s = state) {
-                is DictationState.Listening -> s.partial.ifBlank { "Listening…" }
-                is DictationState.Processing -> "Cleaning up…"
-                is DictationState.Failed -> s.message
-                else -> "Outside Bento: Gboard's mic, switching to Bento keyboard, or holding Volume Down"
-            },
-            Modifier.padding(start = 16.dp, end = 16.dp, top = 4.dp), maxHeight = 96.dp,
+        val transcript = when (val s = state) {
+            is DictationState.Listening -> s.partial.ifBlank { "Listening…" }
+            is DictationState.Processing -> "Transcribing…"
+            is DictationState.Failed -> s.message
+            else -> null
+        }
+        if (transcript != null) LiveTranscript(
+            transcript, Modifier.padding(start = 16.dp, end = 16.dp, top = 4.dp), maxHeight = 96.dp,
             style = MaterialTheme.typography.bodySmall,
             color = if (state is DictationState.Failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -273,13 +320,13 @@ private fun TryIt() {
 private fun MeetingCard(recording: Boolean, onToggle: () -> Unit, onOpen: () -> Unit) {
     Surface(
         Modifier.padding(horizontal = 16.dp, vertical = 8.dp).fillMaxWidth().clickable(enabled = recording, onClick = onOpen),
-        shape = RoundedCornerShape(24.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceContainer,
     ) {
         Row(Modifier.padding(18.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(if (recording) "Recording a meeting" else "Meeting notes", style = MaterialTheme.typography.titleMedium)
                 Text(
-                    if (recording) "Tap to see the live transcript" else "Records the room, tidies the transcript live, and files a summary with action items as a note",
+                    if (recording) "Tap to see the live transcript" else "Save a summary and action items to Notes.",
                     style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
@@ -290,8 +337,8 @@ private fun MeetingCard(recording: Boolean, onToggle: () -> Unit, onOpen: () -> 
 }
 
 @Composable
-private fun SectionTitle(text: String) {
-    Text(text, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary,
+private fun HistoryHint(text: String) {
+    Text(text, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
          modifier = Modifier.padding(start = 24.dp, top = 16.dp, bottom = 4.dp))
 }
 

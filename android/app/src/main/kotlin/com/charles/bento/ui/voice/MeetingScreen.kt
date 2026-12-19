@@ -47,6 +47,7 @@ import androidx.navigation.NavController
 import com.charles.bento.graph
 import com.charles.bento.ui.FollowEnd
 import com.charles.bento.ui.NoteRoute
+import com.charles.bento.ui.readableWidth
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 
@@ -142,7 +143,7 @@ fun MeetingScreen(id: String, nav: NavController) {
             Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
             return@Scaffold
         }
-        LazyColumn(Modifier.fillMaxSize().padding(padding), state = list, contentPadding = PaddingValues(20.dp),
+        LazyColumn(Modifier.fillMaxSize().padding(padding).readableWidth(), state = list, contentPadding = PaddingValues(20.dp),
                    verticalArrangement = Arrangement.spacedBy(12.dp)) {
             meeting.summary?.let { summary ->
                 item {

@@ -116,6 +116,7 @@ import com.charles.bento.notes.NoteImageImport
 import com.charles.bento.ui.LiveTranscript
 import com.charles.bento.ui.NoteRoute
 import com.charles.bento.ui.Routes
+import com.charles.bento.ui.readableWidth
 import com.charles.bento.ui.theme.LocalBentoColors
 import com.charles.bento.voice.DictationState
 import com.charles.bento.voice.DictationTarget
@@ -372,7 +373,7 @@ fun NoteEditorScreen(routeId: String, nav: NavController) {
         },
     ) { padding ->
         CompositionLocalProvider(LocalBringIntoViewSpec provides anchor) {
-            Column(Modifier.fillMaxSize().padding(padding).verticalScroll(scroll)
+            Column(Modifier.fillMaxSize().padding(padding).readableWidth().verticalScroll(scroll)
                        .dragAndDropTarget(shouldStartDragAndDrop = { e -> e.mimeTypes().any { it.startsWith("image/") } }, target = dropTarget)) {
                 if (imageHashes.isNotEmpty()) {
                     NoteImageStrip(imageHashes, notesModule.images, onOpen = { viewing = it }, Modifier.padding(start = FoldGutter, end = 20.dp, top = 8.dp))

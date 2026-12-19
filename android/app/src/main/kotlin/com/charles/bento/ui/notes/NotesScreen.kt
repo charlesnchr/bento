@@ -19,9 +19,10 @@ import androidx.compose.foundation.lazy.staggeredgrid.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.StickyNote2
 import androidx.compose.material.icons.automirrored.rounded.ViewList
-import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CloudOff
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PushPin
@@ -29,7 +30,7 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -41,12 +42,9 @@ import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TextField
-import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -55,7 +53,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -69,10 +66,16 @@ import com.charles.bento.core.notes.NoteText
 import com.charles.bento.core.notes.RelativeDate
 import com.charles.bento.core.sync.SyncState
 import com.charles.bento.graph
+import com.charles.bento.ui.BentoHeader
+import com.charles.bento.ui.CreateButton
+import com.charles.bento.ui.EmptyPage
 import com.charles.bento.ui.NoteRoute
 import com.charles.bento.ui.Routes
+import com.charles.bento.ui.SearchHeader
 import com.charles.bento.ui.SettingsRoute
 import com.charles.bento.ui.TrashRoute
+import com.charles.bento.ui.readableWidth
+import com.charles.bento.ui.settings.SettingsPage
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -121,48 +124,32 @@ fun NotesScreen(modifier: Modifier, nav: NavController) {
         snackbarHost = { SnackbarHost(snackbar) },
         topBar = {
             if (searching) {
-                TopAppBar(
-                    navigationIcon = { IconButton(onClick = { searching = false; query = "" }) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Close search") } },
-                    title = {
-                        TextField(query, { query = it }, placeholder = { Text("Search notes") }, singleLine = true, modifier = Modifier.fillMaxWidth(),
-                                  colors = TextFieldDefaults.colors(focusedContainerColor = Color.Transparent, unfocusedContainerColor = Color.Transparent,
-                                                                    focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent))
-                    },
-                )
+                SearchHeader(query, "Search notes", { query = it }) { searching = false; query = "" }
             } else {
-                TopAppBar(
-                    title = {
-                        Column {
-                            Text("Notes", fontWeight = FontWeight.SemiBold)
-                            if (!status.isHealthy && status.state != SyncState.Disabled && status.state != SyncState.NoServer) {
-                                Text(status.summary("note"), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
+                val problem = !status.isHealthy && status.state != SyncState.Disabled && status.state != SyncState.NoServer
+                BentoHeader("Notes", nav, if (problem) status.summary("note") else null) {
+                    if (status.state == SyncState.Offline || status.state == SyncState.Unauthorized) {
+                        IconButton(onClick = { nav.navigate(SettingsRoute(SettingsPage.Sync)) }) {
+                            Icon(Icons.Rounded.CloudOff, status.summary("note"))
                         }
-                    },
-                    actions = {
-                        if (status.state == SyncState.Offline || status.state == SyncState.Unauthorized) {
-                            IconButton(onClick = { nav.navigate(SettingsRoute) }) { Icon(Icons.Rounded.CloudOff, status.summary("note")) }
+                    }
+                    IconButton(onClick = { searching = true }) { Icon(Icons.Rounded.Search, "Search") }
+                    Box {
+                        IconButton(onClick = { menu = true }) { Icon(Icons.Rounded.MoreVert, "More") }
+                        DropdownMenu(menu, onDismissRequest = { menu = false }) {
+                            DropdownMenuItem(
+                                text = { Text(if (grid) "List view" else "Grid view") },
+                                leadingIcon = { Icon(if (grid) Icons.AutoMirrored.Rounded.ViewList else Icons.Rounded.GridView, null) },
+                                onClick = { graph.prefs.notesGrid.value = !grid; menu = false },
+                            )
+                            DropdownMenuItem(text = { Text("Recently Deleted") }, leadingIcon = { Icon(Icons.Rounded.DeleteOutline, null) },
+                                onClick = { menu = false; nav.navigate(TrashRoute) })
                         }
-                        IconButton(onClick = { searching = true }) { Icon(Icons.Rounded.Search, "Search") }
-                        IconButton(onClick = { graph.prefs.notesGrid.value = !grid }) {
-                            Icon(if (grid) Icons.AutoMirrored.Rounded.ViewList else Icons.Rounded.GridView, if (grid) "List" else "Grid")
-                        }
-                        Box {
-                            IconButton(onClick = { menu = true }) { Icon(Icons.Rounded.MoreVert, "More") }
-                            DropdownMenu(menu, onDismissRequest = { menu = false }) {
-                                DropdownMenuItem(text = { Text("Recently Deleted") }, onClick = { menu = false; nav.navigate(TrashRoute) })
-                                DropdownMenuItem(text = { Text("Settings") }, onClick = { menu = false; nav.navigate(SettingsRoute) })
-                            }
-                        }
-                    },
-                )
+                    }
+                }
             }
         },
-        floatingActionButton = {
-            FloatingActionButton(onClick = { nav.navigate(NoteRoute(Routes.NEW)) }, containerColor = MaterialTheme.colorScheme.primary) {
-                Icon(Icons.Rounded.Add, "New note")
-            }
-        },
+        floatingActionButton = { CreateButton("New note") { nav.navigate(NoteRoute(Routes.NEW)) } },
     ) { padding ->
         PullToRefreshBox(
             isRefreshing = refreshing,
@@ -170,23 +157,24 @@ fun NotesScreen(modifier: Modifier, nav: NavController) {
             modifier = Modifier.fillMaxSize().padding(padding),
         ) {
             if (shown.isEmpty()) {
-                Column(Modifier.fillMaxSize().padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
-                    Text(if (query.isBlank()) "No notes yet" else "No notes match “$query”", style = MaterialTheme.typography.titleMedium)
-                    if (query.isBlank()) Text("Tap + to write one, or pair with your Mac to bring yours over.", color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                              style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = 6.dp))
-                }
+                if (query.isBlank()) {
+                    EmptyPage(Icons.AutoMirrored.Rounded.StickyNote2, "Your first note", "Write a new note or bring yours over from Bento on your Mac.") {
+                        val server by graph.prefs.server.flow.collectAsStateWithLifecycle()
+                        if (server.isBlank()) TextButton(onClick = { nav.navigate(SettingsRoute(SettingsPage.Sync)) }) { Text("Pair with Mac") }
+                    }
+                } else EmptyPage(Icons.Rounded.Search, "No matching notes", "Try another title or a word from the note.")
             } else {
                 LazyVerticalStaggeredGrid(
-                    columns = StaggeredGridCells.Fixed(if (grid) 2 else 1),
+                    columns = if (grid) StaggeredGridCells.Adaptive(164.dp) else StaggeredGridCells.Fixed(1),
                     contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 96.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalItemSpacing = 10.dp,
-                    modifier = Modifier.fillMaxSize(),
+                    verticalItemSpacing = if (grid) 10.dp else 0.dp,
+                    modifier = if (grid) Modifier.fillMaxSize() else Modifier.fillMaxSize().readableWidth(),
                 ) {
                     if (pinned.isNotEmpty()) {
                         item(span = StaggeredGridItemSpan.FullLine) { SectionLabel("Pinned") }
                         items(pinned, key = { it.id }) { n -> NoteCard(n, grid, nav, onPin = { scope.launch { module.togglePin(n.id) } }, onDelete = { delete(n) }) }
-                        if (others.isNotEmpty()) item(span = StaggeredGridItemSpan.FullLine) { SectionLabel("Others") }
+                        if (others.isNotEmpty()) item(span = StaggeredGridItemSpan.FullLine) { SectionLabel("All other notes") }
                     }
                     items(others, key = { it.id }) { n -> NoteCard(n, grid, nav, onPin = { scope.launch { module.togglePin(n.id) } }, onDelete = { delete(n) }) }
                 }
@@ -207,25 +195,27 @@ private fun NoteCard(n: Note, grid: Boolean, nav: NavController, onPin: () -> Un
     var menu by remember { mutableStateOf(false) }
     Box {
         Surface(
-            shape = RoundedCornerShape(18.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            shape = RoundedCornerShape(if (grid) 18.dp else 0.dp),
+            color = if (grid) MaterialTheme.colorScheme.surfaceContainer else MaterialTheme.colorScheme.surface,
             modifier = Modifier.fillMaxWidth().combinedClickable(onClick = { nav.navigate(NoteRoute(n.id)) }, onLongClick = { menu = true }),
         ) {
-            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Column(Modifier.padding(horizontal = if (grid) 14.dp else 8.dp, vertical = 14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(NoteText.displayTitle(n.body), style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                    Text(NoteText.displayTitle(n.body), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis,
                          modifier = Modifier.weight(1f))
                     if (n.pinned) Icon(Icons.Rounded.PushPin, "Pinned", tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
                 }
-                val snip = remember(n.body) { snippet(n.body, if (grid) 8 else 3) }
+                val snip = remember(n.body, grid) { snippet(n.body, if (grid) 8 else 2) }
                 if (snip.isNotBlank()) {
                     Text(snip, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                         maxLines = if (grid) 8 else 3, overflow = TextOverflow.Ellipsis)
+                         maxLines = if (grid) 8 else 2, overflow = TextOverflow.Ellipsis)
                 }
                 Text(RelativeDate.short(maxOf(n.updatedAt, n.openedAt)), style = MaterialTheme.typography.labelSmall,
-                     color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f))
+                     color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
+        if (!grid) HorizontalDivider(Modifier.align(Alignment.BottomCenter).padding(horizontal = 8.dp),
+            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
         DropdownMenu(menu, onDismissRequest = { menu = false }) {
             DropdownMenuItem(text = { Text(if (n.pinned) "Unpin" else "Pin") }, onClick = { menu = false; onPin() })
             DropdownMenuItem(text = { Text("Delete") }, onClick = { menu = false; onDelete() })
