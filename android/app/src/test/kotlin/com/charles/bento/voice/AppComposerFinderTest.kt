@@ -79,6 +79,37 @@ class AppComposerFinderTest {
         assertNull(find(nodes, AppMic.OFF))
     }
 
+    private val left = node(3, 308, 1184, 947, 1228, editable = true).copy(multiline = true)
+    private val right = node(1, 1380, 1184, 1766, 1228, editable = true).copy(multiline = true)
+    private val leftMic = node(2, 1024, 1178, 1082, 1236, desc = "Voice input")
+    private val rightMic = node(0, 1856, 1178, 1914, 1236, desc = "Voice input")
+    private fun split(vararg nodes: AppComposerFinder.AppNode, t3: Boolean = true) =
+        AppComposerFinder.findSplit(nodes.toList(), 0, 0, 2000, 1280, 1.6f, t3)
+
+    @Test fun splitUsesPhysicalOrderEvenWithFocusAndUnequalPaneWidths() {
+        assertEquals(3 to 1, split(rightMic, right, leftMic, left))
+        assertEquals(3 to 1, split(right.copy(focused = true), left))
+        assertEquals(3 to 1, split(left.copy(top = 1000, bottom = 1110), right))
+        assertNull(split(left))
+    }
+
+    @Test fun splitRequiresTwoSeparateSafeEditorsNearTheBottom() {
+        for (invalid in listOf(
+            right.copy(enabled = false), right.copy(password = true), right.copy(visible = false),
+            right.copy(inputType = InputType.TYPE_CLASS_NUMBER), right.copy(left = 810),
+            right.copy(top = 100, bottom = 152), right.copy(top = 900, bottom = 975),
+        )) assertNull(split(left, invalid))
+        assertNull(split(left, right, node(5, 100, 160, 700, 240, editable = true)))
+        assertNull(split(left.copy(multiline = false), right.copy(multiline = false)))
+    }
+
+    @Test fun unrelatedFormsAndAudioRecordersDoNotGetSplitControls() {
+        assertNull(split(left, right, t3 = false))
+        assertNull(split(left, right, rightMic, t3 = false))
+        assertNull(split(left, right, leftMic, rightMic.copy(desc = "Voice message"), t3 = false))
+        assertEquals(3 to 1, split(left, right, leftMic, rightMic, t3 = false))
+    }
+
     @Test fun findsChatGptDictateMicAndSkipsVoiceModeButton() {
         val nodes = listOf(
             node(0, 80, 2120, 1000, 2260, clickable = false),

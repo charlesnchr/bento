@@ -6,6 +6,8 @@ import android.view.accessibility.AccessibilityWindowInfo
 import com.charles.bento.settings.AppMic
 import kotlin.math.abs
 
+enum class ComposerPane { LEFT, RIGHT }
+
 /**
  * Locates an in-app chat/prompt composer text field and its inline dictation microphone button
  * inside the active [AccessibilityWindowInfo.TYPE_APPLICATION] window when no software keyboard
@@ -35,6 +37,7 @@ object AppComposerFinder {
         val inputType: Int,
         val enabled: Boolean,
         val focused: Boolean = false,
+        val multiline: Boolean = false,
     ) {
         val width: Int get() = right - left
         val height: Int get() = bottom - top
@@ -48,6 +51,7 @@ object AppComposerFinder {
         val field: AccessibilityNodeInfo,
         val fieldBounds: Rect,
         val mic: Rect?,
+        val rightPane: ComposerMatch? = null,
     )
 
     /** Walks [appWindow] once and selects a text field and optional mic in the same snapshot. */
@@ -83,22 +87,57 @@ object AppComposerFinder {
                         inputType = n.inputType,
                         enabled = n.isEnabled,
                         focused = n.isFocused,
+                        multiline = n.isMultiLine || n.inputType and android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE != 0,
                     ),
                 )
             }
             for (i in 0 until n.childCount) n.getChild(i)?.let(queue::addLast)
         }
+        fun match(index: Int, micIndex: Int? = null, rightPane: ComposerMatch? = null): ComposerMatch {
+            val field = nodes[index]
+            val mic = micIndex?.let(nodes::get)
+            return ComposerMatch(refs[index], Rect(field.left, field.top, field.right, field.bottom),
+                mic?.let { Rect(it.left, it.top, it.right, it.bottom) }, rightPane)
+        }
+        if (queue.isEmpty() && (mode == AppMic.FLOAT || mode == AppMic.AUTO)) {
+            val split = findSplit(nodes, winBounds.left, winBounds.top, winBounds.right, winBounds.bottom,
+                density, root.packageName?.toString() == TextInserter.T3_CODE)
+            if (split != null) return match(split.first, rightPane = match(split.second))
+        }
         val hit = findComposerMatch(nodes, winBounds.left, winBounds.top, winBounds.right, winBounds.bottom, density, mode)
             ?: return null
         if (seen >= MAX_NODES && queue.isNotEmpty() && hit.micIndex == null && !nodes[hit.fieldIndex].focused) return null
-        val fieldNode = refs[hit.fieldIndex]
-        val fieldBox = nodes[hit.fieldIndex]
-        val micBox = hit.micIndex?.let(nodes::get)
-        return ComposerMatch(
-            field = fieldNode,
-            fieldBounds = Rect(fieldBox.left, fieldBox.top, fieldBox.right, fieldBox.bottom),
-            mic = micBox?.let { Rect(it.left, it.top, it.right, it.bottom) },
-        )
+        return match(hit.fieldIndex, hit.micIndex)
+    }
+
+    /** Physical order, independent of traversal order, focus and unequal pane widths. */
+    internal fun findSplit(
+        nodes: List<AppNode>, winLeft: Int, winTop: Int, winRight: Int, winBottom: Int,
+        density: Float, t3: Boolean,
+    ): Pair<Int, Int>? {
+        if (density <= 0 || winRight <= winLeft || winBottom <= winTop) return null
+        val editors = nodes.filter {
+            it.visible && it.editable && it.width > 0 && it.height > 0 &&
+                it.right > winLeft && it.left < winRight && it.bottom > winTop && it.top < winBottom
+        }
+        if (editors.size != 2) return null
+        val (left, right) = editors.sortedBy { it.left }
+        if (left.right >= right.left || right.centerX - left.centerX < 200 * density) return null
+        val lowerHalf = winTop + (winBottom - winTop) / 2
+        if (editors.any { !it.enabled || it.password || !isDictatableInputType(it.inputType) ||
+                it.width < 64 * density || it.height < 16 * density || it.height > 240 * density ||
+                it.left < winLeft || it.right > winRight || it.bottom !in lowerHalf..winBottom
+            }) return null
+        // T3's expanded editor ends a toolbar higher than the compact one. Its native mic
+        // can also disappear while a turn runs. Ordinary forms need a mic in each pane.
+        if (abs(left.bottom - right.bottom) > 96 * density) return null
+        if (t3 && left.multiline && right.multiline) return left.index to right.index
+        fun hasMic(editor: AppNode, start: Int, end: Int): Boolean {
+            val pane = nodes.filter { it.left >= start && it.right <= end }
+            return findComposerMatch(pane, start, winTop, end, winBottom, density, AppMic.DOCK)?.fieldIndex == editor.index
+        }
+        if (!hasMic(left, winLeft, right.left) || !hasMic(right, right.left, winRight)) return null
+        return left.index to right.index
     }
 
     /** Pure selection logic (tested on the JVM without Android views). */

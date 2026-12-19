@@ -20,14 +20,30 @@ import kotlinx.coroutines.delay
  * native and Compose fields; fields that refuse it (some web views) get a paste, with
  * the clipboard restored right after.
  */
-class TextInserter(private val context: Context, private val node: AccessibilityNodeInfo) {
+class TextInserter(
+    private val context: Context,
+    private val node: AccessibilityNodeInfo,
+    val split: Split? = null,
+) {
+    /** Keep the actual editors, never resolve a replacement by screen position or package. */
+    class Split(val side: ComposerPane, val other: AccessibilityNodeInfo)
+
+    internal fun targets(editor: AccessibilityNodeInfo) = editor == node && editor.windowId == windowId
+
     private var before: Snapshot? = null
     private var expected: String? = null
     private var insertedAt = 0
     private val pkg = node.packageName?.toString()
     private val windowId = node.windowId
 
-    private data class Snapshot(val text: String, val selStart: Int, val selEnd: Int)
+    internal data class Snapshot(val text: String, val selStart: Int, val selEnd: Int) {
+        companion object {
+            // T3's “Space to use” suggestion is an Android hint. It can arrive or reflow
+            // while the empty editor's reported selection changes between -1 and 0.
+            fun draft(text: CharSequence?, showingHint: Boolean, start: Int, end: Int): Snapshot =
+                if (showingHint || text.isNullOrEmpty()) Snapshot("", 0, 0) else Snapshot(text.toString(), start, end)
+        }
+    }
 
     /** What's before the cursor, for the cleanup model's context and spacing. */
     fun textBeforeCursor(max: Int = 400): String? {
@@ -40,7 +56,7 @@ class TextInserter(private val context: Context, private val node: Accessibility
     /** True when it went in. */
     suspend fun insert(dictated: String): Boolean {
         if (dictated.isEmpty()) return true
-        if (!node.refresh()) return false
+        if (!refreshDestination()) return false
         // the selection is read before asking the field anything, which may move the cursor
         val start0 = node.textSelectionStart
         val end0 = node.textSelectionEnd
@@ -61,13 +77,14 @@ class TextInserter(private val context: Context, private val node: Accessibility
         // or ACTION_PASTE until the field receives input focus; focus once and retry.
         if (!node.isFocused && focusField()) {
             delay(90)
-            node.refresh()
+            if (!refreshDestination()) return false
             if (node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_SET_TEXT } &&
                 trySetText(text, updated, caret)
             ) {
                 return true
             }
         }
+        if (!refreshDestination()) return false
         val pasted = paste(insertion)
         if (pasted) delay(150) // allow asynchronous editors to confirm the insertion
         log("paste ${if (pasted) "worked" else "failed"}; set text ${if (canSet) "offered" else "not offered"}")
@@ -110,7 +127,7 @@ class TextInserter(private val context: Context, private val node: Accessibility
     /** Puts the field back as it was before the last insertion. */
     fun undo(): Boolean {
         val s = before ?: return false
-        if (!node.refresh() || node.text?.toString() != expected) return false
+        if (!refreshDestination() || node.text?.toString() != expected) return false
         val args = Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, s.text) }
         val ok = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
         if (ok) setSelection(s.selStart, s.selEnd)
@@ -120,7 +137,7 @@ class TextInserter(private val context: Context, private val node: Accessibility
 
     /** Replaces the text inserted last (voice edits) with `replacement`. */
     suspend fun replaceLast(previous: String, replacement: String): Boolean {
-        if (!node.refresh()) return false
+        if (!refreshDestination()) return false
         // The same words may occur twice. Use the inserted range even if the caret has moved.
         val text = node.text?.toString()?.takeIf { it == expected && !node.isShowingHintText } ?: return false
         if (!text.startsWith(previous, insertedAt)) return false
@@ -134,24 +151,47 @@ class TextInserter(private val context: Context, private val node: Accessibility
         return node.refresh() && node.text?.toString() == updated
     }
 
+    private fun refreshDestination(): Boolean =
+        if (split != null || pkg == T3_CODE) activeEditorRoot() != null else node.refresh()
+
     private fun activeEditorRoot(): AccessibilityNodeInfo? {
         if (!node.refresh() || node.windowId != windowId || node.packageName?.toString() != pkg ||
             !node.isVisibleToUser || !node.isEditable || !node.isEnabled || node.isPassword ||
             !isDictatableInputType(node.inputType)
         ) return null
         val root = node.window?.takeIf { it.isActive }?.root ?: return null
+        if (split != null) {
+            val peer = split.other
+            if (!peer.refresh() || !peer.isVisibleToUser || !peer.isEditable || peer.windowId != windowId ||
+                peer.packageName?.toString() != pkg || peer == node
+            ) return null
+            val here = Rect().also(node::getBoundsInScreen)
+            val there = Rect().also(peer::getBoundsInScreen)
+            if (here.isEmpty || there.isEmpty) return null
+            val inOrder = if (split.side == ComposerPane.LEFT) here.right < there.left else there.right < here.left
+            if (!inOrder) return null
+        }
         val focus = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
         return root.takeIf { focus == null || focus == node }
     }
 
+    internal enum class SubmitBlock { FIELD_UNAVAILABLE, DRAFT_CHANGED }
+
     /** A tap authorises this draft and selection only. Final transcription may take seconds. */
-    internal fun submitGuard(): () -> Boolean {
+    internal fun submitGuard(): () -> SubmitBlock? {
         fun snapshot(): Snapshot? {
             activeEditorRoot() ?: return null
-            return Snapshot(node.text?.toString().orEmpty(), node.textSelectionStart, node.textSelectionEnd)
+            return Snapshot.draft(node.text, node.isShowingHintText, node.textSelectionStart, node.textSelectionEnd)
         }
         val original = snapshot()
-        return { original != null && snapshot() == original }
+        return {
+            val current = snapshot()
+            when {
+                original == null || current == null -> SubmitBlock.FIELD_UNAVAILABLE
+                current != original -> SubmitBlock.DRAFT_CHANGED
+                else -> null
+            }
+        }
     }
 
     suspend fun submitAction(afterAccept: Boolean = false): SubmitAction? {
@@ -194,6 +234,10 @@ class TextInserter(private val context: Context, private val node: Accessibility
     private fun t3Submit(root: AccessibilityNodeInfo): SubmitAction? {
         val field = Rect().also(node::getBoundsInScreen)
         if (field.isEmpty) return null
+        // Both panes can expose Send on the same row, even within the distance limit.
+        val nextEditor = split?.takeIf { it.side == ComposerPane.LEFT }?.other?.let {
+            Rect().also(it::getBoundsInScreen).left
+        }
         val density = context.resources.displayMetrics.density
         return T3_ACTIONS.flatMap { kind ->
             root.findAccessibilityNodeInfosByText(kind.label).mapNotNull { button ->
@@ -203,6 +247,7 @@ class TextInserter(private val context: Context, private val node: Accessibility
                 ) return@mapNotNull null
                 val bounds = Rect().also(button::getBoundsInScreen)
                 if (bounds.centerX() <= field.centerX()) return@mapNotNull null
+                if (nextEditor != null && bounds.right > nextEditor) return@mapNotNull null
                 val dx = bounds.centerX() - field.right
                 val dy = bounds.centerY() - field.bottom
                 if (!isT3ButtonPosition(dx, dy, bounds.width(), bounds.height(), density)) return@mapNotNull null
@@ -295,7 +340,7 @@ class TextInserter(private val context: Context, private val node: Accessibility
 
     companion object {
         private val WHATSAPP = setOf("com.whatsapp", "com.whatsapp.w4b")
-        private const val T3_CODE = "com.t3tools.t3code"
+        internal const val T3_CODE = "com.t3tools.t3code"
         // Keep destructive actions (Restart) and menu choices out of the overlay.
         internal val T3_ACTIONS = listOf(SubmitKind.SEND, SubmitKind.QUEUE, SubmitKind.STEER)
 
