@@ -10,6 +10,7 @@ import android.os.VibrationEffect
 import android.os.Vibrator
 import androidx.core.content.ContextCompat
 import com.charles.bento.R
+import com.charles.bento.settings.DictationStyle
 import com.charles.bento.settings.Prefs
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -79,6 +80,7 @@ class DictationController(
     private var target: DictationTarget? = null
     private var job: Job? = null
     private var editing = false
+    private var style = DictationStyle.ORIGINAL
     private var lastInserted: String? = null
     private var lastTarget: DictationTarget? = null
     private var lastRequest: VoiceRequest? = null
@@ -114,6 +116,10 @@ class DictationController(
         }
         editing = false
         this.target = target
+        style = when (target) {
+            is DictationTarget.Field, is DictationTarget.Keyboard -> prefs.styleFor(target.context.appPackage)
+            else -> DictationStyle.ORIGINAL
+        }
         val purpose = when (target) {
             is DictationTarget.Thought -> VoiceRequest.Purpose.Thought
             is DictationTarget.Task -> VoiceRequest.Purpose.Task
@@ -256,8 +262,10 @@ class DictationController(
         return all.firstOrNull { it.first == id }?.second ?: "Default"
     }
 
-    private suspend fun deliver(text: String) {
+    private suspend fun deliver(transcript: String) {
         val t = target ?: return
+        // An explicit voice edit can ask for different casing. Leave both the instruction and its result alone.
+        val text = if (editing) transcript else style.format(transcript)
         if (text.isEmpty()) {
             _state.value = DictationState.Failed("Didn't catch anything", canRetry = true)
             return
@@ -274,8 +282,7 @@ class DictationController(
             editing = false
             if (!ok) { fail("Couldn't change the text in this field"); return }
             lastInserted = rewritten
-            _state.value = if (t is DictationTarget.Keyboard) DictationState.Idle
-                else DictationState.Done(rewritten, undo = (t as? DictationTarget.Field)?.let { f -> { f.inserter.undo() } }, canEdit = true)
+            _state.value = if (t is DictationTarget.Field) fieldDone(rewritten, t.inserter) else DictationState.Idle
             return
         }
         when (t) {
@@ -288,7 +295,7 @@ class DictationController(
                 }
                 lastInserted = text
                 lastTarget = t
-                _state.value = DictationState.Done(text, undo = { t.inserter.undo() }, canEdit = true)
+                _state.value = fieldDone(text, t.inserter)
             }
             is DictationTarget.Keyboard -> { t.commit(text); lastInserted = text; lastTarget = t; _state.value = DictationState.Idle }
             is DictationTarget.Editor -> {
@@ -312,6 +319,19 @@ class DictationController(
             }
         }
         if (prefs.sounds.value) sounds.play(Earcons.SUCCESS)
+    }
+
+    private fun fieldDone(text: String, inserter: TextInserter) =
+        DictationState.Done(text, undo = { inserter.undo() }, canEdit = true, submit = inserter.submitAction())
+
+    /** Only a separate tap after insertion can submit. Consume it before dispatching the action. */
+    fun submit(done: DictationState.Done) {
+        val action = done.submit ?: return
+        if (_state.value !== done) return
+        dismiss()
+        if (!action.perform()) {
+            android.widget.Toast.makeText(context, "Couldn’t submit. Check the text field.", android.widget.Toast.LENGTH_SHORT).show()
+        }
     }
 
     private companion object {

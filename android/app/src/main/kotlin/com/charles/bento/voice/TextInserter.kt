@@ -19,6 +19,10 @@ import android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction
  */
 class TextInserter(private val context: Context, private val node: AccessibilityNodeInfo) {
     private var before: Snapshot? = null
+    private var expected: String? = null
+    private var insertedAt = 0
+    private val pkg = node.packageName?.toString()
+    private val windowId = node.windowId
 
     private data class Snapshot(val text: String, val selStart: Int, val selEnd: Int)
 
@@ -33,7 +37,7 @@ class TextInserter(private val context: Context, private val node: Accessibility
     /** True when it went in. */
     suspend fun insert(dictated: String): Boolean {
         if (dictated.isEmpty()) return true
-        node.refresh()
+        if (!node.refresh()) return false
         // the selection is read before asking the field anything, which may move the cursor
         val start0 = node.textSelectionStart
         val end0 = node.textSelectionEnd
@@ -42,6 +46,8 @@ class TextInserter(private val context: Context, private val node: Accessibility
         val (text, start, end, updated, caret) = edit
         val insertion = updated.substring(start, caret)
         before = Snapshot(text, start, end)
+        insertedAt = start + insertion.indexOf(dictated)
+        expected = updated
 
         val canSet = node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_SET_TEXT }
         if (canSet) {
@@ -60,6 +66,7 @@ class TextInserter(private val context: Context, private val node: Accessibility
             }
         }
         val pasted = paste(insertion)
+        if (pasted) kotlinx.coroutines.delay(150) // allow asynchronous editors to confirm the insertion
         log("paste ${if (pasted) "worked" else "failed"}; set text ${if (canSet) "offered" else "not offered"}")
         return pasted
     }
@@ -100,7 +107,7 @@ class TextInserter(private val context: Context, private val node: Accessibility
     /** Puts the field back as it was before the last insertion. */
     fun undo(): Boolean {
         val s = before ?: return false
-        node.refresh()
+        if (!node.refresh() || node.text?.toString() != expected) return false
         val args = Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, s.text) }
         val ok = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
         if (ok) setSelection(s.selStart, s.selEnd)
@@ -109,18 +116,50 @@ class TextInserter(private val context: Context, private val node: Accessibility
     }
 
     /** Replaces the text inserted last (voice edits) with `replacement`. */
-    fun replaceLast(previous: String, replacement: String): Boolean {
-        node.refresh()
-        val text = currentText() ?: return false
-        val caret = node.textSelectionStart.takeIf { it in 0..text.length } ?: text.length
-        val at = text.lastIndexOf(previous, startIndex = caret).takeIf { it >= 0 } ?: text.lastIndexOf(previous)
-        if (at < 0) return false
-        val updated = text.substring(0, at) + replacement + text.substring(at + previous.length)
+    suspend fun replaceLast(previous: String, replacement: String): Boolean {
+        if (!node.refresh()) return false
+        // The same words may occur twice. Use the inserted range even if the caret has moved.
+        val text = node.text?.toString()?.takeIf { it == expected && !node.isShowingHintText } ?: return false
+        if (!text.startsWith(previous, insertedAt)) return false
+        val updated = text.replaceRange(insertedAt, insertedAt + previous.length, replacement)
         val args = Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, updated) }
         if (!node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) return false
-        val end = at + replacement.length
+        expected = updated
+        kotlinx.coroutines.delay(150)
+        val end = insertedAt + replacement.length
         setSelection(end, end)
-        return true
+        return node.refresh() && node.text?.toString() == updated
+    }
+
+    /** Only offer an action the original editor exposes after reading back the complete draft. */
+    fun submitAction(): SubmitAction? {
+        val draft = expected ?: return null
+        return SubmitAction.offer {
+            if (!node.refresh() || node.windowId != windowId || node.packageName?.toString() != pkg ||
+                !node.isVisibleToUser || !node.isEditable || !node.isEnabled || node.isPassword || node.isShowingHintText ||
+                !isDictatableInputType(node.inputType) || node.text?.toString() != draft || draft.isBlank() || expected != draft
+            ) return@offer null
+            val root = node.window?.takeIf { it.isActive }?.root ?: return@offer null
+            val focus = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+            if (focus != null && focus != node) return@offer null
+            val send = whatsAppSend(root)
+            when {
+                send != null -> SubmitAction(SubmitKind.SEND) { send.performAction(AccessibilityNodeInfo.ACTION_CLICK) }
+                node.isFocused && node.actionList.any { it.id == AccessibilityAction.ACTION_IME_ENTER.id } ->
+                    SubmitAction(SubmitKind.ENTER) { node.performAction(AccessibilityAction.ACTION_IME_ENTER.id) }
+                else -> null
+            }
+        }
+    }
+
+    // WhatsApp's multiline editor normally treats Enter as a newline. Only its own conversation
+    // composer has this pair of IDs. Never search other apps for a button whose label sounds right.
+    private fun whatsAppSend(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        if (pkg !in WHATSAPP || node.viewIdResourceName != "$pkg:id/entry") return null
+        if (root.findAccessibilityNodeInfosByViewId("$pkg:id/entry").singleOrNull { it.isVisibleToUser } != node) return null
+        return root.findAccessibilityNodeInfosByViewId("$pkg:id/send").singleOrNull {
+            it.windowId == windowId && it.packageName?.toString() == pkg && it.isVisibleToUser && it.isEnabled && it.isClickable
+        }
     }
 
     private fun currentText(): String? {
@@ -129,7 +168,7 @@ class TextInserter(private val context: Context, private val node: Accessibility
         val selection = maxOf(node.textSelectionStart, node.textSelectionEnd)
         if (text.isBlank() || selection > 0) return text // the cheap checks first: labeledBy is a lookup in the other app
         val labels = listOfNotNull(node.hintText, node.contentDescription, runCatching { node.labeledBy?.text }.getOrNull())
-        return if (isPlaceholder(text, selection, labels)) "" else text
+        return if (isPlaceholder(text, selection, labels, pkg)) "" else text
     }
 
     private fun setSelection(start: Int, end: Int): Boolean {
@@ -143,8 +182,10 @@ class TextInserter(private val context: Context, private val node: Accessibility
     /** False only when the field still holds exactly what it held before (the action did nothing). */
     private fun verify(before: String, expected: String): Boolean {
         node.refresh()
+        // The speaker may actually have said the placeholder, e.g. “Message”.
+        if (!node.isShowingHintText && node.text?.toString() == expected) return true
         val now = currentText() ?: return true // can't read it back: trust the action
-        return now == expected || now != before
+        return now != before
     }
 
     private fun paste(insertion: String): Boolean {
@@ -171,7 +212,26 @@ class TextInserter(private val context: Context, private val node: Accessibility
     /** One insertion: the text before it (what Undo restores) and its selection, the text after it, the caret. */
     data class Edit(val before: String, val start: Int, val end: Int, val updated: String, val caret: Int)
 
+    enum class SubmitKind { ENTER, SEND }
+    class SubmitAction(val kind: SubmitKind, val perform: () -> Boolean) {
+        companion object {
+            /** Re-read on tap. Never redirect an old button to a new action or try a second time. */
+            fun offer(resolve: () -> SubmitAction?): SubmitAction? {
+                val kind = resolve()?.kind ?: return null
+                var used = false
+                return SubmitAction(kind) {
+                    if (used) false else {
+                        used = true
+                        resolve()?.takeIf { it.kind == kind }?.perform() == true
+                    }
+                }
+            }
+        }
+    }
+
     companion object {
+        private val WHATSAPP = setOf("com.whatsapp", "com.whatsapp.w4b")
+
         /** A refusal slower than this may be Android timing out on a busy app, not the field saying no. */
         const val PROMPT_ANSWER_MS = 1_000L
 
@@ -206,9 +266,13 @@ class TextInserter(private val context: Context, private val node: Accessibility
          * matches the hint with the cursor moved to its start reads the same: [plan] asks
          * the field before taking it as empty.
          */
-        fun isPlaceholder(text: String, selection: Int, labels: List<CharSequence>): Boolean {
+        fun isPlaceholder(text: String, selection: Int, labels: List<CharSequence>, pkg: String? = null): Boolean {
             if (text.isBlank() || selection > 0) return false
-            return labels.any { it.toString().trim() == text.trim() }
+            // Some WhatsApp versions expose just the painted prompt, with no separate hint or label.
+            // This is only a candidate. plan() still checks for selectable, genuinely typed text.
+            val shown = text.trim()
+            if (pkg in WHATSAPP && shown.trim('\u200e', '\u200f').trim().equals("Message", ignoreCase = true)) return true
+            return labels.any { it.toString().trim() == shown }
         }
 
         /**
