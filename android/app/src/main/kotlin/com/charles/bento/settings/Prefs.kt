@@ -68,12 +68,7 @@ class Prefs(context: Context) {
         prefs[it.key] = it
         if (!sp.contains(it.key)) it.value = initialMic
     }
-    val appMicOverrides = Pref("voice.appMicOverrides", AppMic.initialOverrides, {
-        sp.getStringSet("voice.appMicOverrides", null)?.mapNotNull { entry ->
-            AppMic.entries.firstOrNull { it.name == entry.substringAfter('=') }?.let { entry.substringBefore('=') to it }
-        }?.toMap() ?: AppMic.initialOverrides
-    }) { e, rules -> e.putStringSet("voice.appMicOverrides", rules.map { "${it.key}=${it.value.name}" }.toSet()) }
-        .also { prefs[it.key] = it }
+    val appMicOverrides = appRules("voice.appMicOverrides", AppMic.entries, AppMic.initialOverrides)
 
     fun micFor(pkg: String) = appMicOverrides.value[pkg] ?: appMic.value
 
@@ -82,8 +77,30 @@ class Prefs(context: Context) {
         appMicOverrides.value = if (mode == null) rules - pkg else rules + (pkg to mode)
     }
 
+    val dictationStyle = Pref("voice.style", DictationStyle.ORIGINAL, {
+        val saved = sp.getString("voice.style", null)
+        DictationStyle.entries.firstOrNull { it.name == saved } ?: DictationStyle.ORIGINAL
+    }) { e, style -> e.putString("voice.style", style.name) }.also { prefs[it.key] = it }
+
+    val styleOverrides = appRules("voice.styleOverrides", DictationStyle.entries)
+
+    private fun <T : Enum<T>> appRules(key: String, choices: List<T>, defaults: Map<String, T> = emptyMap()) =
+        Pref(key, defaults, {
+            sp.getStringSet(key, null)?.mapNotNull { entry ->
+                choices.firstOrNull { it.name == entry.substringAfter('=') }?.let { entry.substringBefore('=') to it }
+            }?.toMap() ?: defaults
+        }) { e, rules -> e.putStringSet(key, rules.map { "${it.key}=${it.value.name}" }.toSet()) }
+            .also { prefs[it.key] = it }
+
+    fun styleFor(pkg: String?) = styleOverrides.value[pkg] ?: dictationStyle.value
+
+    fun setStyleFor(pkg: String, style: DictationStyle?) {
+        val rules = styleOverrides.value
+        styleOverrides.value = if (style == null) rules - pkg else rules + (pkg to style)
+    }
+
     val bubbleSize = int("voice.bubbleSize", 52) // dp
-    val bubbleX = float("voice.bubbleX", -1f) // fraction of screen width; -1 = default corner
+    val bubbleX = float("voice.bubbleX", -1f) // fraction of app window width; -1 = default corner
     val bubbleY = float("voice.bubbleY", -1f)
     /** Bento keyboard: start listening automatically as soon as you switch to it. */
     val keyboardAutoStart = bool("voice.keyboardAutoStart", true)

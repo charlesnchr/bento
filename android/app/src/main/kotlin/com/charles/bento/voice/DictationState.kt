@@ -72,6 +72,7 @@ sealed interface DictationState {
         val canEdit: Boolean,
         /** What was filed, when [text] is only the confirmation ("Added to “Thoughts”"). */
         val detail: String? = null,
+        val submit: TextInserter.SubmitAction? = null,
     ) : DictationState
 
     data class Failed(

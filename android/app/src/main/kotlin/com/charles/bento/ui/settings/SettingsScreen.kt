@@ -27,6 +27,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.Edit
@@ -80,6 +81,7 @@ import com.charles.bento.BuildConfig
 import com.charles.bento.core.sync.SyncState
 import com.charles.bento.graph
 import com.charles.bento.settings.AppMic
+import com.charles.bento.settings.DictationStyle
 import com.charles.bento.settings.Pairing
 import com.charles.bento.ui.DictionaryRoute
 import com.charles.bento.ui.ModesRoute
@@ -118,6 +120,7 @@ fun SettingsScreen(nav: NavController) {
         Column(Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState()).navigationBarsPadding()) {
             SyncSection(context)
             DictationSection(context, nav)
+            OutputStyleSection(context)
             HermesSection(context)
             WakeSection(context, tick)
             TriggersSection(context, tick)
@@ -275,7 +278,7 @@ private fun DictationSection(context: Context, nav: NavController) {
     var editKey by remember { mutableStateOf(false) }
     var pickModel by remember { mutableStateOf(false) }
 
-    SettingsSection("Dictation", footer = "Gemini Transcribe through your own API key, as on the Mac: the live transcript while you talk, a cleanup pass when you stop.") {
+    SettingsSection("Dictation", footer = "Gemini Transcribe uses your API key. Cleanup is optional.") {
         SettingsRow("Gemini API key", if (hasKey) "Set" else "Not set: dictation and meetings need it", Icons.Rounded.Key,
                     iconTint = if (hasKey) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error, onClick = { editKey = true })
         SwitchRow("Live transcript", live, "Show and use Gemini Live's transcript while you talk") { prefs.liveTranscription.value = it }
@@ -353,7 +356,7 @@ private fun TriggersSection(context: Context, tick: Int) {
             when {
                 !a11y -> "Turn on Bento dictation in Accessibility below"
                 placement == com.charles.bento.settings.Prefs.PLACEMENT_KEYBOARD_MIC -> "Tap Gboard’s mic to dictate with Bento or hold to talk"
-                placement == com.charles.bento.settings.Prefs.PLACEMENT_FLOATING -> "Draggable bubble beside the keyboard. Drag to the bottom edge to hide it in that app"
+                placement == com.charles.bento.settings.Prefs.PLACEMENT_FLOATING -> "Tap the bubble again to finish, or × to cancel. Drag to the bottom edge to hide it in that app."
                 else -> "Hidden. Use the Bento keyboard or a held key"
             },
             Icons.Rounded.TouchApp,
@@ -378,7 +381,7 @@ private fun TriggersSection(context: Context, tick: Int) {
         }
         SettingsRow(
             "Without keyboard",
-            "Auto docks on the app’s mic when available and floats otherwise. Drag to move. Long press either mic to change just that app.",
+            "Auto docks on the app’s mic when available and floats otherwise. Drag to move. Long press either mic to set the style or mic for that app.",
             Icons.Rounded.Mic,
         )
         SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
@@ -395,7 +398,17 @@ private fun TriggersSection(context: Context, tick: Int) {
                 }) }
             }
         }
-        AppMicSettings(context, appMic, overrides)
+        AppOverrides(
+            context, "Choose an app", "Override the setting for when the keyboard is closed",
+            overrides.mapValues { it.value.label },
+        ) { pkg, dismiss ->
+            (listOf(null) + AppMic.entries).forEach { choice ->
+                SettingsRow(choice?.label ?: "Use default (${appMic.label})", iconColumn = false, onClick = {
+                    prefs.setMicFor(pkg, choice)
+                    dismiss()
+                })
+            }
+        }
         if (a11y && (placement == com.charles.bento.settings.Prefs.PLACEMENT_FLOATING ||
                 appMic == AppMic.AUTO || appMic == AppMic.FLOAT || overrides.values.any { it == AppMic.FLOAT || it == AppMic.AUTO })) {
             SliderRow("Bubble size", size.toFloat(), 40f..72f, "$size dp") { prefs.bubbleSize.value = it.toInt() }
@@ -422,7 +435,57 @@ private fun TriggersSection(context: Context, tick: Int) {
 }
 
 @Composable
-private fun AppMicSettings(context: Context, default: AppMic, overrides: Map<String, AppMic>) {
+private fun OutputStyleSection(context: Context) {
+    val prefs = context.graph.prefs
+    val default by prefs.dictationStyle.flow.collectAsStateWithLifecycle()
+    val overrides by prefs.styleOverrides.flow.collectAsStateWithLifecycle()
+    var pickingDefault by remember { mutableStateOf(false) }
+    SettingsSection("Output style", footer = "Works in other apps on this device, even with cleanup off. Casual uses lowercase and drops the final full stop.") {
+        SettingsRow("Default style", default.label, onClick = { pickingDefault = true })
+        AppOverrides(context, "Style for an app", "Choose a different style for WhatsApp or another app",
+            overrides.mapValues { it.value.label }) { pkg, dismiss ->
+            StyleChoices(default, overrides[pkg], allowDefault = true) {
+                prefs.setStyleFor(pkg, it)
+                dismiss()
+            }
+        }
+    }
+    if (pickingDefault) {
+        AlertDialog(
+            onDismissRequest = { pickingDefault = false },
+            title = { Text("Default style") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    StyleChoices(default, default, allowDefault = false) {
+                        prefs.dictationStyle.value = it ?: return@StyleChoices
+                        pickingDefault = false
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { pickingDefault = false }) { Text("Cancel") } },
+        )
+    }
+}
+
+@Composable
+internal fun StyleChoices(default: DictationStyle, selected: DictationStyle?, allowDefault: Boolean, onSelect: (DictationStyle?) -> Unit) {
+    val choices = if (allowDefault) listOf(null) + DictationStyle.entries else DictationStyle.entries
+    choices.forEach { style ->
+        SettingsRow(style?.label ?: "Use default (${default.label})", style?.format("See you at six."),
+            iconColumn = false, onClick = { onSelect(style) }) {
+            if (style == selected) Icon(Icons.Rounded.Check, "Selected", tint = MaterialTheme.colorScheme.primary)
+        }
+    }
+}
+
+@Composable
+private fun AppOverrides(
+    context: Context,
+    title: String,
+    subtitle: String,
+    overrides: Map<String, String>,
+    choices: @Composable (pkg: String, dismiss: () -> Unit) -> Unit,
+) {
     var picking by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf<Pair<String, String>?>(null) }
     val pm = context.packageManager
@@ -432,10 +495,10 @@ private fun AppMicSettings(context: Context, default: AppMic, overrides: Map<Str
         else -> runCatching { pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString() }.getOrDefault(pkg)
     }
 
-    SettingsRow("Choose an app", "Override the setting for when the keyboard is closed", onClick = { picking = true })
-    overrides.toSortedMap().forEach { (pkg, mode) ->
+    SettingsRow(title, subtitle, onClick = { picking = true })
+    overrides.toSortedMap().forEach { (pkg, value) ->
         val name = remember(pkg) { label(pkg) }
-        SettingsRow(name, mode.label, onClick = { editing = pkg to name })
+        SettingsRow(name, value, onClick = { editing = pkg to name })
     }
     if (picking) {
         var apps by remember { mutableStateOf<List<Pair<String, String>>?>(null) }
@@ -466,13 +529,7 @@ private fun AppMicSettings(context: Context, default: AppMic, overrides: Map<Str
             title = { Text(name) },
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState())) {
-                    (listOf(null) + AppMic.entries).forEach { choice ->
-                        SettingsRow(choice?.label ?: "Use default (${default.label})", iconColumn = false,
-                            onClick = {
-                                context.graph.prefs.setMicFor(pkg, choice)
-                                editing = null
-                            })
-                    }
+                    choices(pkg) { editing = null }
                 }
             },
             confirmButton = { TextButton(onClick = { editing = null }) { Text("Cancel") } },

@@ -105,6 +105,21 @@ installs only through Android's advanced install flow or `adb`.
 4. Optional: add the widgets, the **Capture thought** Quick Settings tile, the Bento
    keyboard, or turn on **Separate icons** and point the Snap Key at **Bento Dictate**.
 
+## Dictating into another app
+
+Tap the floating or docked mic to start. Tap the tick in the same spot to finish, or × to
+cancel. Once the text appears, tap the mic to add more, the pencil to edit by voice, or the
+curved arrow to undo. The controls close after eight seconds or when you tap ×.
+
+Enter uses the focused field’s keyboard action. In WhatsApp, Bento shows Send when it can
+identify the chat’s own Send button. Both require a separate tap and an unchanged draft.
+If the app doesn’t expose an action or confirm the insertion, use its own controls.
+
+Under Settings → Output style, choose a default or pick an app. Lowercase keeps punctuation.
+Casual also drops a single final full stop. Both run locally on new dictation with the bubble,
+held key or Bento keyboard, even with cleanup off. With the keyboard closed you can also
+long-press the mic to change that app’s style.
+
 ## Hermes
 
 The Assistant tab talks to Hermes's API server (the gateway's `api_server` platform), the
