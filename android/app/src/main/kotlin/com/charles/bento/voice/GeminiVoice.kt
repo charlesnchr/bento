@@ -30,7 +30,7 @@ import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
 
 /**
- * Dictation through the Gemini API key (the ported Mac pipeline in :core): Live while
+ * Dictation with Gemini and optional Qwen streaming (the ported Mac pipeline in :core): Live while
  * talking, batch for what Live missed, the cleanup pass, the validation gate. Recordings
  * are kept until transcribed, so a crash or a dead connection loses nothing: they're
  * retried at launch and when the network returns.
@@ -157,6 +157,8 @@ class GeminiVoice(
         return DictationConfig(
             apiKey = key,
             live = prefs.liveTranscription.value,
+            qwen = if (request.purpose != VoiceRequest.Purpose.Instruction && prefs.qwenEnabled.value)
+                secrets.qwen else null,
             cleanup = settings.cleanupEnabled && (mode?.cleanup ?: true),
             toneMatching = prefs.toneMatching.value,
             cleanupModel = prefs.cleanupModel.value,
@@ -182,7 +184,14 @@ class GeminiVoice(
             HistoryRow(
                 id = r.id,
                 text = r.displayText.ifBlank { if (failed) (r.errorMessage ?: "Not transcribed: tap to retry") else "(nothing said)" },
-                subtitle = listOfNotNull(fmt.format(r.startedAt), r.targetAppName, r.durationSeconds?.let { "%.0f s".format(it) }).joinToString(" · "),
+                subtitle = listOfNotNull(
+                    fmt.format(r.startedAt), r.targetAppName, r.durationSeconds?.let { "%.0f s".format(it) },
+                    when {
+                        r.modelID?.startsWith("qwen-") == true -> "Qwen"
+                        r.modelID?.startsWith("gemini-") == true -> "Gemini"
+                        else -> null
+                    },
+                ).joinToString(" · "),
                 failed = failed,
             )
         }

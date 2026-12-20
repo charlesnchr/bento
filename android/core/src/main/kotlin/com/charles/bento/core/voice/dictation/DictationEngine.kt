@@ -21,6 +21,7 @@ import com.charles.bento.core.voice.live.LiveTranscriber
 import com.charles.bento.core.voice.live.LiveTranscribing
 import com.charles.bento.core.voice.live.LiveTranscriptionSession
 import com.charles.bento.core.voice.live.OkHttpLiveTransport
+import com.charles.bento.core.voice.live.QwenLive
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -156,16 +157,19 @@ class DictationEngine internal constructor(
         if (!config.liveActive) return null
         if (liveStats.shouldStopTrying) return null
         val dictionary = config.dictionaryInputs
+        val qwen = config.qwen
+        val model = if (qwen != null) QwenLive.MODEL else config.liveModel
         val session = LiveTranscriptionSession(
-            transport = OkHttpLiveTransport({ config.apiKey }, config.liveEndpoint, liveHttp),
+            transport = if (qwen != null) OkHttpLiveTransport({ qwen.key }, qwen.endpoint, liveHttp, bearer = true)
+                else OkHttpLiveTransport({ config.apiKey }, config.liveEndpoint, liveHttp),
             setup = LiveSetup(
-                model = config.liveModel,
+                model = model,
                 smart = config.smartTranscription,
                 // The same terms the batch path biases with.
                 customVocabulary = dictionary.sanitizedVocabulary(),
             ),
         )
-        return LiveTranscriber(session, config.liveModel, { dictionary.replacementRules() }, liveStats)
+        return LiveTranscriber(session, model, { dictionary.replacementRules() }, liveStats)
     }
 
     // MARK: - Voice editing without audio

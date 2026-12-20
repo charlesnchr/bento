@@ -36,7 +36,7 @@ android/
                 model that hand requests to Hermes (CoreCall and CoreChat host the shared voice
                 core; AssistantCall is the Kotlin call it replaces)
     voicecore/  the shared voice core (voice-core/ at the repo's root) in QuickJS
-    voice/      Gemini transcription (batch + live), cleanup, validation, voice edits,
+    voice/      Gemini transcription (batch + live), Qwen streaming, cleanup, validation, voice edits,
                 history and crash recovery, meetings; wake/: the "Pennyworth" wake word detector
   app/    the Android app
     settings/   Prefs, SecretStore (Android Keystore), Pairing (bento://pair QR links)
@@ -278,3 +278,13 @@ WAV: `adb push x.wav /sdcard/Android/data/com.charles.bento/files/` and `adb she
 com.charles.bento.debug.WAKE --es file x.wav -p com.charles.bento`. `core`'s tests check the Kotlin
 runtime against LiveKit's Python client on the same audio.
 
+
+## Qwen for English dictation
+
+Keep the Gemini key for fallback, then open Settings → Dictation → Qwen Flash Message.
+Enter the Singapore workspace ID and DashScope key and tap **Use Qwen**. This device
+now streams dictation audio and dictionary terms to Alibaba Cloud. The key stays
+encrypted on the device. Disable **Use Qwen for English dictation** to switch back
+to Gemini without removing the key. The Voice history shows which model transcribed
+each recording. Incomplete streams fall back to Gemini uploads. Voice edits, meetings,
+calls and optional cleanup still use Gemini.

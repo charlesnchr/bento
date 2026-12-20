@@ -78,6 +78,7 @@ import com.charles.bento.BuildConfig
 import com.charles.bento.core.sync.SyncState
 import com.charles.bento.graph
 import com.charles.bento.settings.AppMic
+import com.charles.bento.core.voice.live.QwenLive
 import com.charles.bento.settings.DictationStyle
 import com.charles.bento.settings.Pairing
 import com.charles.bento.settings.Prefs
@@ -253,6 +254,44 @@ fun GeminiKeyDialog(onDismiss: () -> Unit) {
 }
 
 @Composable
+private fun QwenDialog(existing: QwenLive?, onDismiss: () -> Unit) {
+    val graph = LocalContext.current.graph
+    var workspace by remember { mutableStateOf(existing?.workspace.orEmpty()) }
+    var key by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Qwen Flash Message") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Stream English dictation and dictionary terms to Alibaba Cloud in Singapore. Gemini handles uploads if streaming fails.")
+                OutlinedTextField(workspace, { workspace = it.trim() }, singleLine = true, label = { Text("Workspace ID") })
+                OutlinedTextField(key, { key = it.trim() }, singleLine = true, label = { Text("DashScope API key") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = QwenLive.create(workspace, key) != null, onClick = {
+                graph.secrets.setQwen(workspace, key)
+                graph.prefs.liveTranscription.value = true
+                graph.prefs.qwenEnabled.value = true
+                onDismiss()
+            }) { Text("Use Qwen") }
+        },
+        dismissButton = {
+            Row {
+                if (existing != null) TextButton(onClick = {
+                    graph.prefs.qwenEnabled.value = false
+                    graph.secrets.removeQwen()
+                    onDismiss()
+                }) { Text("Remove") }
+                TextButton(onClick = onDismiss) { Text("Cancel") }
+            }
+        },
+    )
+}
+
+@Composable
 private fun DictationSection(context: Context, nav: NavController) {
     val graph = context.graph
     val prefs = graph.prefs
@@ -261,11 +300,21 @@ private fun DictationSection(context: Context, nav: NavController) {
     val secretsVersion by graph.secrets.version.collectAsStateWithLifecycle()
     val hasKey = remember(secretsVersion) { graph.secrets.geminiKey != null }
     var editKey by remember { mutableStateOf(false) }
+    var editQwen by remember { mutableStateOf(false) }
+    val qwen = remember(secretsVersion) { graph.secrets.qwen }
+    val useQwen by prefs.qwenEnabled.flow.collectAsStateWithLifecycle()
 
     SettingsSection("Transcription") {
         SettingsRow("Gemini API key", if (hasKey) "Set" else "Required for dictation, meetings and calls", Icons.Rounded.Key,
             iconTint = if (hasKey) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error, onClick = { editKey = true })
         SwitchRow("Live transcript", live, "Show words as you speak") { prefs.liveTranscription.value = it }
+        SettingsRow("Qwen Flash Message", if (qwen != null) "Singapore · Key set" else "Set up optional English streaming",
+            Icons.Rounded.Key, onClick = { editQwen = true })
+        if (qwen != null && live) {
+            SwitchRow("Use Qwen for English dictation", useQwen, "Gemini handles uploads and voice edits") {
+                prefs.qwenEnabled.value = it
+            }
+        }
     }
     SettingsSection("Vocabulary") {
         SettingsRow("Dictionary", "Names and spelling rules", onClick = { nav.navigate(DictionaryRoute) })
@@ -281,6 +330,7 @@ private fun DictationSection(context: Context, nav: NavController) {
     }
     SettingsSection("Recordings") { DictationArchiveSettings() }
     if (editKey) GeminiKeyDialog { editKey = false }
+    if (editQwen) QwenDialog(qwen) { editQwen = false }
 }
 
 /** The cleanup models (CleanupModels.swift, ported). */

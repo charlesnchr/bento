@@ -10,13 +10,15 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
+import okio.ByteString.Companion.toByteString
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
-/** A Live socket as the sessions see it: JSON text frames in and out. */
+/** A Live socket as the sessions see it: JSON control frames and optional binary audio. */
 interface LiveTransport {
     suspend fun connect()
     suspend fun send(frame: String)
+    suspend fun sendAudio(pcm: ByteArray): Unit = error("Binary audio unsupported")
     /** The next server frame; throws once the socket is closed or failed. */
     suspend fun receive(): String
     /** Bytes [send] has taken that haven't gone out yet, where the socket can tell. */
@@ -28,8 +30,7 @@ interface LiveTransport {
 data class LiveSocketEnding(val httpStatus: Int? = null, val closeCode: Int? = null, val closeReason: String? = null)
 
 /**
- * The Gemini API's Live WebSocket over OkHttp, authenticated with the API key in the
- * `x-goog-api-key` header. Port of the Mac's `WebSocketTransport`.
+ * OkHttp live socket using Gemini API key or DashScope bearer authentication. Port of the Mac's `WebSocketTransport`.
  *
  * OkHttp's `send` only enqueues; to keep the PCM ring's backpressure meaningful (a
  * stalled socket must fill the ring, not an unbounded queue), [send] waits while
@@ -40,6 +41,7 @@ class OkHttpLiveTransport(
     private val endpoint: String = GeminiModels.LIVE_ENDPOINT,
     httpClient: OkHttpClient = defaultClient(),
     private val maxQueuedBytes: Long = 256L * 1024,
+    private val bearer: Boolean = false,
 ) : LiveTransport {
     private val client = httpClient
     private val incoming = Channel<String>(Channel.UNLIMITED)
@@ -50,7 +52,9 @@ class OkHttpLiveTransport(
         private set
 
     override suspend fun connect() {
-        val request = Request.Builder().url(endpoint).header("x-goog-api-key", apiKey()).build()
+        val request = Request.Builder().url(endpoint).apply {
+            if (bearer) header("Authorization", "Bearer ${apiKey()}") else header("x-goog-api-key", apiKey())
+        }.build()
         socket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 opened.complete(Unit)
@@ -86,9 +90,13 @@ class OkHttpLiveTransport(
         opened.await()
     }
 
-    override suspend fun send(frame: String) {
+    override suspend fun send(frame: String) = write { it.send(frame) }
+
+    override suspend fun sendAudio(pcm: ByteArray) = write { it.send(pcm.toByteString()) }
+
+    private suspend inline fun write(enqueue: (WebSocket) -> Boolean) {
         val ws = socket ?: throw LiveError.setupTimedOut()
-        if (closed || !ws.send(frame)) throw IOException("socket is closed")
+        if (closed || !enqueue(ws)) throw IOException("socket is closed")
         while (ws.queueSize() > maxQueuedBytes) {
             if (closed) throw IOException("socket is closed")
             delay(10)

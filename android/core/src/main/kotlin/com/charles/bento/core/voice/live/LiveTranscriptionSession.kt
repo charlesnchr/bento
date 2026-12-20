@@ -50,6 +50,11 @@ class LiveTranscriptionSession(
         const val TURN_END_TOLERANCE = 1.0
     }
 
+    private val qwen = if (setup.model == QwenLive.MODEL) QwenProtocol() else null
+    private var finishing = false
+
+    private fun decode(frame: String) = if (qwen != null) qwen.decode(frame) else LiveProtocol.decode(frame)
+
     private val confined = Dispatchers.Default.limitedParallelism(1)
     private val scope = CoroutineScope(SupervisorJob() + confined)
     private val commands = Channel<Command>(Channel.UNLIMITED)
@@ -84,7 +89,7 @@ class LiveTranscriptionSession(
      */
     suspend fun start(setupTimeout: Double = 5.0) = withContext(confined) {
         transport.connect()
-        transport.send(LiveProtocol.setupFrame(setup))
+        transport.send(qwen?.command(true, setup.customVocabulary) ?: LiveProtocol.setupFrame(setup))
         // Every receive is raced against the clock: a socket that connects and then
         // says nothing must not park dictation's fallback.
         val deadline = System.nanoTime() + (setupTimeout * 1e9).toLong()
@@ -92,14 +97,14 @@ class LiveTranscriptionSession(
             val remaining = (deadline - System.nanoTime()) / 1_000_000
             if (remaining <= 0) break
             val frame = withTimeoutOrNull(remaining) { transport.receive() } ?: break
-            when (val event = LiveProtocol.decode(frame)) {
+            when (val event = decode(frame)) {
                 LiveEvent.SetupComplete -> didSetup = true
                 is LiveEvent.Failed -> throw LiveError.refused(event.message)
                 else -> continue
             }
         }
         if (!didSetup) throw LiveError.setupTimedOut()
-        transport.send(LiveProtocol.activityStartFrame())
+        if (qwen == null) transport.send(LiveProtocol.activityStartFrame())
         receiveLoop = scope.launch { runReceiveLoop() }
         sendLoop = scope.launch { runSendLoop() }
     }
@@ -111,7 +116,7 @@ class LiveTranscriptionSession(
             // audio it must not overtake.
             for (chunk in ring.drain()) {
                 try {
-                    transport.send(LiveProtocol.audioFrame(chunk))
+                    if (qwen != null) transport.sendAudio(chunk) else transport.send(LiveProtocol.audioFrame(chunk))
                     ring.markAccepted(chunk.size)
                 } catch (e: CancellationException) {
                     throw e
@@ -122,7 +127,8 @@ class LiveTranscriptionSession(
             }
             if (command == Command.END_ACTIVITY) {
                 try {
-                    transport.send(LiveProtocol.activityEndFrame())
+                    finishing = true
+                    transport.send(qwen?.command(false) ?: LiveProtocol.activityEndFrame())
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -144,9 +150,16 @@ class LiveTranscriptionSession(
                 if (!closed) recordFailure("receive failed: ${e.message ?: e.javaClass.simpleName}")
                 return
             }
-            when (val event = LiveProtocol.decode(frame) ?: continue) {
+            when (val event = decode(frame) ?: continue) {
                 is LiveEvent.Partial -> partialFlow.tryEmit(event.text)
-                is LiveEvent.Final -> finals.add(event.text)
+                is LiveEvent.Final -> {
+                    if (qwen != null && !finishing) {
+                        recordFailure("Qwen ended the turn early")
+                        return
+                    }
+                    finals.add(event.text)
+                    if (qwen != null) return // task-finished is terminal, even if the peer closes immediately
+                }
                 LiveEvent.ActivityStarted -> serverReportsActivity = true
                 is LiveEvent.ActivityEnded -> if (!serverEndedTurn) {
                     // The first one is kept so a later one cannot hide an early cut.
@@ -169,7 +182,13 @@ class LiveTranscriptionSession(
      * audio has been enqueued: key-up is not the end of speech.
      */
     suspend fun finish(deadline: Double = 6.0): Outcome = withContext(confined) {
-        if (!didSetup) return@withContext Outcome.Unusable("setup never completed")
+        // Give a short dictation time to finish opening the Singapore socket.
+        if (qwen != null && !didSetup) {
+            withTimeoutOrNull((minOf(deadline, 2.0) * 1000).toLong()) {
+                while (!didSetup && !closed && failure == null) delay(20)
+            }
+        }
+        if (!didSetup || closed) return@withContext Outcome.Unusable("setup never completed")
         failure?.let { close(); return@withContext Outcome.Unusable(it) }
         // Nothing asked for a turn end yet, so this one is the server's own: everything
         // said after it was ignored.

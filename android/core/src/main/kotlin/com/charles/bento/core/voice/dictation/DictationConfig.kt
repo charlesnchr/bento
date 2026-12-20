@@ -7,6 +7,7 @@ import com.charles.bento.core.voice.gemini.CleanupModels
 import com.charles.bento.core.voice.gemini.GeminiClient
 import com.charles.bento.core.voice.gemini.GeminiModels
 import com.charles.bento.core.voice.gemini.TimeoutPolicy
+import com.charles.bento.core.voice.live.QwenLive
 
 /**
  * Everything one dictation runs under, read once at start (a setting flipped
@@ -51,6 +52,8 @@ data class DictationConfig(
     val experimentalNoiseHandling: Boolean = false,
     /** Hard cap on the cleanup call; a miss inserts the transcript without cleanup. */
     val cleanupDeadline: Double = TimeoutPolicy.CLEANUP_DEADLINE,
+    /** Optional English live route. Uploads and cleanup always use the Gemini key. */
+    val qwen: QwenLive? = null,
 ) {
     /** How a dictation gets formatted: two independent flags, as on the Mac. */
     data class FormattingPolicy(val nativeSmart: Boolean, val cleanupPass: Boolean) {
