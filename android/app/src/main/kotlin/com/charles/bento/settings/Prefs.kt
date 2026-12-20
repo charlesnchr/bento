@@ -50,6 +50,7 @@ class Prefs(context: Context) {
 
     // Dictation
     val liveTranscription = bool("voice.live", true)
+    val qwenEnabled = bool("voice.qwen", false)
     /** Cleanup in the target app's tone, with its field and preceding text as context (the Mac's smart cleanup pass). */
     val toneMatching = bool("voice.toneMatching", false)
     val meetingSummary = bool("voice.meetingSummary", true)

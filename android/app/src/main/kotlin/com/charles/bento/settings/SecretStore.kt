@@ -4,6 +4,7 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import com.charles.bento.core.voice.live.QwenLive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -14,7 +15,7 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 /**
- * The sync token, the Gemini API key and the Hermes token, encrypted with an AES key that never leaves the
+ * The sync token, dictation keys and the Hermes token, encrypted with an AES key that never leaves the
  * Android Keystore (the phone's counterpart of the Mac's token file and Keychain). Not
  * backed up: a restored phone pairs again.
  */
@@ -32,6 +33,20 @@ class SecretStore(context: Context) {
     var geminiKey: String?
         get() = get(GEMINI_KEY)
         set(v) = set(GEMINI_KEY, v)
+
+    /** Store workspace and key together so a replacement cannot mix two accounts. */
+    val qwen: QwenLive?
+        get() {
+            val pair = get(QWEN) ?: return null
+            return QwenLive.create(pair.substringBefore('\n'), pair.substringAfter('\n', ""))
+        }
+
+    fun setQwen(workspace: String, key: String) {
+        require(QwenLive.create(workspace, key) != null)
+        set(QWEN, "$workspace\n$key")
+    }
+
+    fun removeQwen() = set(QWEN, null)
 
     /** Hermes's API server key (`API_SERVER_KEY`), for the Assistant. */
     var hermesToken: String?
@@ -85,6 +100,7 @@ class SecretStore(context: Context) {
 
     companion object {
         const val SYNC_TOKEN = "sync_token"
+        private const val QWEN = "qwen_live"
         const val GEMINI_KEY = "gemini_api_key"
         const val HERMES_TOKEN = "hermes_token"
         private const val ALIAS = "bento-secrets"
