@@ -39,7 +39,7 @@ class HermesClientTest {
     private fun fixture(name: String) = javaClass.getResource("/assistant/$name")!!.readText()
 
     @Test fun endpointsFromWhatPeopleType() {
-        assertEquals("http://100.88.250.122:8642/", HermesEndpoint.parseUrl("100.88.250.122:8642")!!.toString())
+        assertEquals("http://100.64.0.10:8642/", HermesEndpoint.parseUrl("100.64.0.10:8642")!!.toString())
         assertEquals("http://192.168.1.5:8642/", HermesEndpoint.parseUrl(" http://192.168.1.5:8642/ ")!!.toString())
         assertEquals("https://homelab.tail1.ts.net/", HermesEndpoint.parseUrl("homelab.tail1.ts.net/v1")!!.toString())
         assertEquals("http://[fd7a:115c:a1e0::1]:8642/", HermesEndpoint.parseUrl("[fd7a:115c:a1e0::1]:8642")!!.toString())
@@ -60,7 +60,7 @@ class HermesClientTest {
         assertNull(HermesEndpoint.parseUrl("http://8.8.8.8"))
         assertNull(HermesEndpoint.parseUrl("http://100.128.0.1")) // just outside Tailscale's range
         assertTrue(HermesEndpoint.problem("http://hermes.example.com")!!.contains("Use https:// for hermes.example.com"))
-        assertNull(HermesEndpoint.problem("100.88.250.122:8642"))
+        assertNull(HermesEndpoint.problem("100.64.0.10:8642"))
         assertNull(HermesLink.parse("bento://hermes?url=http%3A%2F%2Fevil.example&token=t"))
         for (ok in listOf("100.64.0.1", "100.127.255.254", "10.0.2.2", "172.16.0.1", "172.31.9.9", "192.168.1.1",
                           "169.254.3.4", "127.0.0.1", "localhost", "::1", "fd7a:115c:a1e0::1", "fe80::1")) {
@@ -264,8 +264,8 @@ class HermesClientTest {
 
 class HermesLinkTest {
     @Test fun theLinkCarriesServerTokenAndName() {
-        val link = HermesLink.parse("bento://hermes?v=1&url=http%3A%2F%2F100.88.250.122%3A8642&token=abc%2B1&name=homelab")!!
-        assertEquals(HermesLink("http://100.88.250.122:8642", "abc+1", "homelab"), link)
+        val link = HermesLink.parse("bento://hermes?v=1&url=http%3A%2F%2F100.64.0.10%3A8642&token=abc%2B1&name=homelab")!!
+        assertEquals(HermesLink("http://100.64.0.10:8642", "abc+1", "homelab"), link)
         assertTrue("abc" !in link.toString())
         assertEquals(HermesLink("homelab.tail1.ts.net", "t", ""), HermesLink.parse(" bento://hermes?url=homelab.tail1.ts.net&token=t "))
     }

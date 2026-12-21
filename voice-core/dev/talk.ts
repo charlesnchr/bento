@@ -75,7 +75,7 @@ function wav16k(path: string): Int16Array {
   return out;
 }
 
-// Behind Cloudflare Access (https://voice.charlesnchr.com), a service token from the environment
+// Behind Cloudflare Access (e.g. https://voice.example.com), a service token from the environment
 // (VOICE_CORE_ACCESS_ID and VOICE_CORE_ACCESS_SECRET; ~/.local/share/voice-core/access.env) lets it in.
 const ACCESS: Record<string, string> = process.env.VOICE_CORE_ACCESS_ID
   ? { "CF-Access-Client-Id": process.env.VOICE_CORE_ACCESS_ID, "CF-Access-Client-Secret": process.env.VOICE_CORE_ACCESS_SECRET ?? "", "User-Agent": "Mozilla/5.0 voice-core-talk" }

@@ -31,7 +31,7 @@ Never leave a Bento PR open as the finished state, and never hand an open PR bac
    - macOS (`Sources/`): `scripts/release.sh X.Y.Z` on a Mac (bump patch from latest `vX.Y.Z` tag).
    - Android (`android/` or `voice-core/dist/voice-core.js`): `scripts/release-android.sh X.Y.Z` (bump patch from latest `android-vX.Y.Z` tag).
    - Sync server (`server/`): `scripts/deploy-server.sh`.
-   - Voice web surface (`voice-core/src/`, `voice-core/web/`, or `voice-core/dev/`): fast-forward `~/workspace/bento-voice-core` to `origin/main` (and run `systemctl --user restart voice-core-dev` if `dev/` changed) so https://voice.charlesnchr.com serves the merged change.
+   - Voice web surface (`voice-core/src/`, `voice-core/web/`, or `voice-core/dev/`): fast-forward `~/workspace/bento-voice-core` to `origin/main` (and run `systemctl --user restart voice-core-dev` if `dev/` changed) so the voice dev server serves the merged change.
    - If a surface cannot be released from the current host (for example, macOS builds on Linux), state that explicitly and complete every release/deploy step reachable from this host.
 
 ## Seeing and driving the UI
@@ -53,7 +53,7 @@ Never leave a Bento PR open as the finished state, and never hand an open PR bac
 `voice-core/` is the voice call logic every surface runs (TypeScript, built to
 `voice-core/dist/voice-core.js`, run by QuickJS on Android and JavaScriptCore on the Mac). See
 voice-core/README.md: change it there, try it on the web surface, and keep `scenarios/` passing
-on every engine. The web surface is https://voice.charlesnchr.com (the dev server on homelab, user
+on every engine. The web surface runs from the local dev server (user
 unit `voice-core-dev`, behind Cloudflare Access); `voice-core/dev/talk.ts` makes scripted calls.
 
 ## Off macOS

@@ -24,7 +24,7 @@ data class HermesEndpoint(val url: HttpUrl, val token: String) {
 
     companion object {
         /**
-         * What someone types or a link carries, as the server's base URL: `100.88.250.122:8642`,
+         * What someone types or a link carries, as the server's base URL: `100.64.0.10:8642`,
          * `http://192.168.1.5:8642/`, `https://homelab.example.ts.net/v1`. Every request carries
          * the key, so plain http is only for addresses that can't be on the internet (the
          * tailnet's, a LAN's, loopback), where WireGuard or the LAN carries it; anything else
