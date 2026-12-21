@@ -41,7 +41,7 @@ class DpopTest {
     @Test fun proofStructureSignatureAndThumbprint() {
         val signer = JvmDpopSigner()
         val token = "bnt_test_token_123"
-        val url = "https://bento-5f61f00e45.charlesnchr.com/api/sessions?source=api_server&limit=10#frag".toHttpUrl()
+        val url = "https://hermes.example.com/api/sessions?source=api_server&limit=10#frag".toHttpUrl()
         val proof = DpopProof.create(signer, "get", url, token, nowSeconds = 1_795_638_000L, jti = "jti-1")
 
         val parts = proof.split('.')
@@ -62,7 +62,7 @@ class DpopTest {
         val payload = Json.parseToJsonElement(b64Decode(parts[1]).decodeToString()).jsonObject
         assertEquals("jti-1", payload["jti"]!!.jsonPrimitive.content)
         assertEquals("GET", payload["htm"]!!.jsonPrimitive.content)
-        assertEquals("https://bento-5f61f00e45.charlesnchr.com/api/sessions", payload["htu"]!!.jsonPrimitive.content)
+        assertEquals("https://hermes.example.com/api/sessions", payload["htu"]!!.jsonPrimitive.content)
         assertEquals(1_795_638_000L, payload["iat"]!!.jsonPrimitive.long)
         val expectedAth = Base64.getUrlEncoder().withoutPadding()
             .encodeToString(MessageDigest.getInstance("SHA-256").digest(token.toByteArray(Charsets.US_ASCII)))

@@ -43,8 +43,8 @@ The ABI is strings in and strings out: `VoiceCore.create(configJson, t)` and
 
 ## Try it
 
-The dev server runs as a user service on homelab. Open **https://voice.charlesnchr.com** (Cloudflare
-Access, Google sign-in, Charles only) or, on the tailnet, https://homelab.tailbf93d.ts.net:8770.
+The dev server runs as a user service on port 8770. Open your configured voice URL (for example
+**https://voice.example.com** behind Cloudflare Access) or, on your tailnet, `https://<host>.ts.net:8770`.
 
 1. Press Call and talk. Work goes to Hermes and code changes to a coding agent in T3 while the
    conversation goes on; each task gets a card with its live progress. Tasks that are finished
@@ -107,7 +107,7 @@ Through Cloudflare, with the Access service token kept for tests:
 
 ```sh
 set -a; . ~/.local/share/voice-core/access.env; set +a
-node dev/talk.ts question.wav --server https://voice.charlesnchr.com
+node dev/talk.ts question.wav --server https://voice.example.com
 ```
 
 Measured on 2026-11-09 from homelab, Vertex us-central1 (the only region that serves the Live model

@@ -197,7 +197,7 @@ stops them, as it did a typed message before.
 
 Voice calls run on Gemini Live (`gemini-4-live`) over the Gemini API with the paired key.
 The call's logic is the shared voice core (`voice-core/` at the repo's root, the code the web
-page at voice.charlesnchr.com runs): the build copies `voice-core/dist/voice-core.js` into the
+dev web page runs): the build copies `voice-core/dist/voice-core.js` into the
 APK's assets, QuickJS runs it, and `CoreCall` gives it the phone's sockets, microphone, speaker
 and Hermes. So a change to how calls behave is made in `voice-core/src`, tried on the web page,
 and reaches the phone with the rebuilt bundle. With the core, saying "stop" cuts a reply short,

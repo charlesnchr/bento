@@ -8,44 +8,44 @@ import kotlin.test.assertTrue
 
 class WirelessAdbPolicyTest {
     @Test fun normalizesSsidsAndBssids() {
-        assertEquals("AirTies_Air4960_PR3K", WirelessAdbPolicy.normalizeSsid("\"AirTies_Air4960_PR3K\""))
-        assertEquals("Radian", WirelessAdbPolicy.normalizeSsid("  Radian  "))
+        assertEquals("MeshRouter_5G_Test", WirelessAdbPolicy.normalizeSsid("\"MeshRouter_5G_Test\""))
+        assertEquals("HomeWifi", WirelessAdbPolicy.normalizeSsid("  HomeWifi  "))
         assertNull(WirelessAdbPolicy.normalizeSsid("<unknown ssid>"))
         assertNull(WirelessAdbPolicy.normalizeSsid("\"<unknown ssid>\""))
         assertNull(WirelessAdbPolicy.normalizeSsid("0x"))
         assertNull(WirelessAdbPolicy.normalizeSsid("   "))
 
-        assertEquals("f4:17:b8:f8:70:df", WirelessAdbPolicy.normalizeBssid("F4:17:B8:F8:70:DF"))
+        assertEquals("02:aa:bb:cc:dd:ee", WirelessAdbPolicy.normalizeBssid("02:AA:BB:CC:DD:EE"))
         assertNull(WirelessAdbPolicy.normalizeBssid("02:00:00:00:00:00"))
         assertNull(WirelessAdbPolicy.normalizeBssid("<none>"))
     }
 
     @Test fun remembersNetworksWithoutAutoTrustingAndAccumulatesMeshBssids() {
         var known = emptyMap<String, KnownWifi>()
-        known = WirelessAdbPolicy.rememberNetwork(known, "\"Radian\"", "3C:F7:5D:FB:80:62", 100L)
-        assertEquals(WifiTrust.UNTRUSTED, known["Radian"]?.trust)
-        assertEquals(setOf("3c:f7:5d:fb:80:62"), known["Radian"]?.bssids)
+        known = WirelessAdbPolicy.rememberNetwork(known, "\"HomeWifi\"", "02:AA:BB:CC:DD:02", 100L)
+        assertEquals(WifiTrust.UNTRUSTED, known["HomeWifi"]?.trust)
+        assertEquals(setOf("02:aa:bb:cc:dd:02"), known["HomeWifi"]?.bssids)
 
-        known = WirelessAdbPolicy.setTrust(known, "Radian", WifiTrust.TRUSTED, 200L)
-        known = WirelessAdbPolicy.rememberNetwork(known, "Radian", "d8:07:b6:c6:79:72", 300L)
-        assertEquals(WifiTrust.TRUSTED, known["Radian"]?.trust)
-        assertEquals(setOf("3c:f7:5d:fb:80:62", "d8:07:b6:c6:79:72"), known["Radian"]?.bssids)
-        assertEquals(300L, known["Radian"]?.lastSeenMs)
+        known = WirelessAdbPolicy.setTrust(known, "HomeWifi", WifiTrust.TRUSTED, 200L)
+        known = WirelessAdbPolicy.rememberNetwork(known, "HomeWifi", "02:aa:bb:cc:dd:03", 300L)
+        assertEquals(WifiTrust.TRUSTED, known["HomeWifi"]?.trust)
+        assertEquals(setOf("02:aa:bb:cc:dd:02", "02:aa:bb:cc:dd:03"), known["HomeWifi"]?.bssids)
+        assertEquals(300L, known["HomeWifi"]?.lastSeenMs)
     }
 
     @Test fun decidesCorrectlyAcrossAllWifiStates() {
         val known = mapOf(
-            "Radian" to KnownWifi("Radian", WifiTrust.TRUSTED, 1L),
+            "HomeWifi" to KnownWifi("HomeWifi", WifiTrust.TRUSTED, 1L),
             "CafeWiFi" to KnownWifi("CafeWiFi", WifiTrust.UNTRUSTED, 2L),
         )
 
         assertEquals(
             DesiredAdbState.LEAVE_ALONE,
-            WirelessAdbPolicy.decide(false, WifiSnapshot.Connected("Radian", null), known, true),
+            WirelessAdbPolicy.decide(false, WifiSnapshot.Connected("HomeWifi", null), known, true),
         )
         assertEquals(
             DesiredAdbState.ENABLE,
-            WirelessAdbPolicy.decide(true, WifiSnapshot.Connected("Radian", "aa:bb"), known, true),
+            WirelessAdbPolicy.decide(true, WifiSnapshot.Connected("HomeWifi", "aa:bb"), known, true),
         )
         assertEquals(
             DesiredAdbState.DISABLE,
@@ -71,37 +71,37 @@ class WirelessAdbPolicyTest {
 
     @Test fun reenableGuardPersistsMutedApAcrossSwitchesAndRecoversFromLaterDrops() {
         val guard = ReenableGuard(rejectWindowMs = 10_000L, retryCooldownMs = 30_000L)
-        assertTrue(guard.canEnable("Radian", "aa:11", 1_000L))
-        guard.recordEnableAttempt("Radian", "aa:11", 1_000L)
+        assertTrue(guard.canEnable("HomeWifi", "aa:11", 1_000L))
+        guard.recordEnableAttempt("HomeWifi", "aa:11", 1_000L)
         // Dropped 2 seconds later -> user cancelled Android's BSSID prompt -> mute permanently.
-        assertTrue(guard.onObservedDisabled("Radian", "aa:11", 3_000L))
-        assertTrue(guard.isMuted("Radian", "aa:11"))
-        assertFalse(guard.canEnable("Radian", "aa:11", 60_000L))
+        assertTrue(guard.onObservedDisabled("HomeWifi", "aa:11", 3_000L))
+        assertTrue(guard.isMuted("HomeWifi", "aa:11"))
+        assertFalse(guard.canEnable("HomeWifi", "aa:11", 60_000L))
 
         // Disconnecting and switching Wi-Fi multiple times must NOT unmute aa:11.
         guard.onWifiChanged(WifiSnapshot.Disconnected)
         guard.onWifiChanged(WifiSnapshot.Connected("OtherWifi", "bb:99"))
         guard.onWifiChanged(WifiSnapshot.Disconnected)
-        guard.onWifiChanged(WifiSnapshot.Connected("Radian", "aa:11"))
-        assertTrue(guard.isMuted("Radian", "aa:11"))
-        assertFalse(guard.canEnable("Radian", "aa:11", 120_000L))
+        guard.onWifiChanged(WifiSnapshot.Connected("HomeWifi", "aa:11"))
+        assertTrue(guard.isMuted("HomeWifi", "aa:11"))
+        assertFalse(guard.canEnable("HomeWifi", "aa:11", 120_000L))
 
         // Persisted muted keys survive process restart / reboot.
         val restarted = ReenableGuard(initialMuted = guard.mutedKeys, rejectWindowMs = 10_000L, retryCooldownMs = 30_000L)
-        assertTrue(restarted.isMuted("Radian", "aa:11"))
-        assertFalse(restarted.canEnable("Radian", "aa:11", 200_000L))
+        assertTrue(restarted.isMuted("HomeWifi", "aa:11"))
+        assertFalse(restarted.canEnable("HomeWifi", "aa:11", 200_000L))
 
         // Another AP on the same trusted SSID still works, and recovers from later OEM idle drops.
-        assertTrue(restarted.canEnable("Radian", "aa:22", 200_000L))
-        restarted.recordEnableAttempt("Radian", "aa:22", 200_000L)
-        assertFalse(restarted.onObservedDisabled("Radian", "aa:22", 260_000L))
-        assertFalse(restarted.isMuted("Radian", "aa:22"))
-        assertTrue(restarted.canEnable("Radian", "aa:22", 260_000L))
+        assertTrue(restarted.canEnable("HomeWifi", "aa:22", 200_000L))
+        restarted.recordEnableAttempt("HomeWifi", "aa:22", 200_000L)
+        assertFalse(restarted.onObservedDisabled("HomeWifi", "aa:22", 260_000L))
+        assertFalse(restarted.isMuted("HomeWifi", "aa:22"))
+        assertTrue(restarted.canEnable("HomeWifi", "aa:22", 260_000L))
 
         // Manual external enable (user allowed it in Developer Options) unmutes aa:11.
-        assertTrue(restarted.onObservedEnabled("Radian", "aa:11"))
-        assertFalse(restarted.isMuted("Radian", "aa:11"))
-        assertTrue(restarted.canEnable("Radian", "aa:11", 300_000L))
+        assertTrue(restarted.onObservedEnabled("HomeWifi", "aa:11"))
+        assertFalse(restarted.isMuted("HomeWifi", "aa:11"))
+        assertTrue(restarted.canEnable("HomeWifi", "aa:11", 300_000L))
     }
 
     @Test fun roundTripsKnownNetworksWithSpecialCharacters() {
@@ -110,7 +110,7 @@ class WirelessAdbPolicyTest {
                 ssid = "Home | 5G, \"fast\"",
                 trust = WifiTrust.TRUSTED,
                 lastSeenMs = 1797800000000L,
-                bssids = setOf("3c:f7:5d:fb:80:61", "3c:f7:5d:fb:80:62"),
+                bssids = setOf("02:aa:bb:cc:dd:01", "02:aa:bb:cc:dd:02"),
             ),
             "Café Nord" to KnownWifi(
                 ssid = "Café Nord",

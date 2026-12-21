@@ -114,7 +114,7 @@ fun HermesSection(context: Context) {
             title = { Text("Hermes API server") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(u, { u = it }, label = { Text("Server") }, placeholder = { Text("100.88.250.122:8642") }, singleLine = true,
+                    OutlinedTextField(u, { u = it }, label = { Text("Server") }, placeholder = { Text("100.64.0.10:8642") }, singleLine = true,
                                       isError = problem != null,
                                       supportingText = { Text(problem ?: "Its tailnet address and port, or an https:// address") },
                                       keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri))
