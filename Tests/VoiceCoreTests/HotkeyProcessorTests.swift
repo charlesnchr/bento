@@ -53,11 +53,16 @@ import Testing
         #expect(send(.hotkeyUp, at: 2.23).intents.isEmpty)
         #expect(!processor.isSessionActive)
         #expect(send(.hotkeyDown, at: 2.24).intents == [.begin])
+
+        // Built-in laptop Fn double-taps often land around 350–420 ms.
+        handsFreeStop()
+        #expect(send(.hotkeyDown, at: 2.40).intents.isEmpty)
+        #expect(send(.hotkeyUp, at: 2.46).intents == [.sendAfterInsert])
     }
 
     @Test func lateOrInterruptedStopTapStartsFresh() {
         handsFreeStop()
-        #expect(send(.hotkeyDown, at: 2.31).intents == [.begin])
+        #expect(send(.hotkeyDown, at: 2.46).intents == [.begin])
         for event in [HotkeyProcessor.Event.escDown, .otherKeyDown] {
             handsFreeStop()
             send(event, at: 2.1)

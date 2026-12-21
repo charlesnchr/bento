@@ -45,8 +45,8 @@ public enum HotkeyTuning {
     /// double-tap. Loosened after dogfood (0.35 → 0.5); the gesture is opt-in now —
     /// the timing-free hands-free path is Space-while-holding.
     public static let doubleTapWindow: TimeInterval = 0.50
-    /// Measured down to down. Sending needs a more deliberate pair than locking.
-    public static let sendWindow: TimeInterval = 0.30
+    /// Measured down to down. Wide enough for built-in laptop Fn double-taps.
+    public static let sendWindow: TimeInterval = 0.45
     /// A non-hotkey keystroke within this window of session start aborts as accidental.
     public static let interruptionWindow: TimeInterval = 1.0
 }

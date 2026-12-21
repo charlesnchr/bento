@@ -12,7 +12,7 @@ public enum KeyboardSelection {
             event.setIntegerValueField(.eventSourceUserData, value: SyntheticEventTag.magic)
         }
         down.post(tap: .cghidEventTap)
-        try? await Task.sleep(nanoseconds: 4_000_000)
+        try? await Task.sleep(nanoseconds: 10_000_000)
         // Always release a key we posted, even when the operation was cancelled.
         up.post(tap: .cghidEventTap)
         return permitted()

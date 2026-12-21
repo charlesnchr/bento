@@ -11,10 +11,18 @@ final class DictationSend {
     private var task: Task<Void, Never>?
 
     func arm(makeTarget: () -> DictationSendTarget?) {
-        guard target == nil, task == nil,
-              ProcessInfo.processInfo.systemUptime - stoppedAt <= HotkeyTuning.sendWindow + HotkeyTuning.holdThreshold
-        else { return }
-        target = makeTarget()
+        guard target == nil, task == nil else { return }
+        let elapsed = ProcessInfo.processInfo.systemUptime - stoppedAt
+        guard elapsed <= HotkeyTuning.sendWindow + HotkeyTuning.holdThreshold else {
+            Log.insertion.info("Return skipped: second tap arrived too late (\(Int(elapsed * 1000))ms)")
+            return
+        }
+        guard let built = makeTarget() else {
+            Log.insertion.info("Return skipped: no focused editor target")
+            return
+        }
+        Log.insertion.info("Return armed (\(Int(elapsed * 1000))ms after stop)")
+        target = built
         sendIfReady()
     }
 
@@ -38,7 +46,11 @@ final class DictationSend {
 
     private func sendIfReady() {
         guard let (text, pid) = inserted, let target else { return }
-        guard target.pid == pid else { cancel(); return }
+        guard target.pid == pid else {
+            Log.insertion.info("Return skipped: frontmost pid changed before send")
+            cancel()
+            return
+        }
         self.target = nil
         task = Task { @MainActor in
             defer { target.stop() }
@@ -46,9 +58,16 @@ final class DictationSend {
             // frames to expose the pasted words at the caret.
             let deadline = ContinuousClock.now + .seconds(1)
             while ContinuousClock.now < deadline {
-                guard !Task.isCancelled, target.valid else { return }
+                guard !Task.isCancelled else { return }
+                guard target.valid else {
+                    Log.insertion.info("Return skipped: editor activity or focus invalidated send")
+                    return
+                }
                 if target.hasTextAtCaret(text) {
-                    if !Task.isCancelled, target.valid, ContinuousClock.now < deadline { await target.pressReturn() }
+                    if !Task.isCancelled, target.valid, ContinuousClock.now < deadline {
+                        await target.pressReturn()
+                        Log.insertion.info("Return posted after verified dictation")
+                    }
                     return
                 }
                 try? await Task.sleep(nanoseconds: 30_000_000)
@@ -87,6 +106,8 @@ struct FocusedEditor: DictationSendTarget {
     }
 
     func pressReturn() async {
+        // Give web frameworks a beat to commit an AX/paste input event before Enter arrives.
+        try? await Task.sleep(nanoseconds: 40_000_000)
         _ = await KeyboardSelection.key(CGKeyCode(kVK_Return), flags: [], permitted: { activity.valid })
     }
 }
