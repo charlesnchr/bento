@@ -19,6 +19,8 @@ enum class SettingsPage(val group: String, val title: String, val summary: Strin
         "listen sensitivity battery saver microphone quick settings tile hands free overlay over apps"),
     Sync("General", "Sync & pairing", "Connect to your Mac",
         "device name phone tablet pair scan qr code server token notes tasks dictionary"),
+    WirelessAdb("General", "Wireless debugging", "Auto-toggle ADB by Wi-Fi network",
+        "adb wireless debugging wifi wi-fi trusted networks port tailscale developer"),
     Appearance("General", "Appearance", "Theme and notes layout",
         "light dark system standard graphite paper colour color grid list"),
     Permissions("General", "Permissions", "Accessibility and background activity",

@@ -110,6 +110,7 @@ internal fun SettingsContent(page: SettingsPage, nav: NavController) {
         SettingsPage.Hermes -> HermesSection(context)
         SettingsPage.Wake -> WakeSection(context, tick)
         SettingsPage.Sync -> SyncSection(context)
+        SettingsPage.WirelessAdb -> WirelessAdbSettings(context, tick)
         SettingsPage.Appearance -> AppearanceSection(context)
         SettingsPage.Permissions -> SetupSection(context, tick)
         SettingsPage.Updates -> {

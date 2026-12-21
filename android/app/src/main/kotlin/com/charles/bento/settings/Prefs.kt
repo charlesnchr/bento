@@ -170,6 +170,23 @@ class Prefs(context: Context) {
     /** The version the updater handed to the installer, until it's installed or fails. */
     val installingVersion = string("update.installing", "")
 
+    // Wireless debugging (auto-toggle adb_wifi_enabled by explicitly trusted Wi-Fi SSIDs)
+    val adbWifiAuto = bool("adb.wifiAuto", false)
+    val adbWifiDisableOffWifi = bool("adb.wifiDisableOffWifi", true)
+    val adbWifiKnown = Pref(
+        "adb.wifiKnown",
+        emptyMap<String, com.charles.bento.adb.KnownWifi>(),
+        { com.charles.bento.adb.WirelessAdbPolicy.decodeKnown(sp.getStringSet("adb.wifiKnown", null)) },
+    ) { e, map -> e.putStringSet("adb.wifiKnown", com.charles.bento.adb.WirelessAdbPolicy.encodeKnown(map)) }
+        .also { prefs[it.key] = it }
+    /** Persisted AP keys (`ssid|bssid`) muted after the user cancelled Android's trust prompt on them. */
+    val adbWifiMuted = Pref(
+        "adb.wifiMuted",
+        emptySet<String>(),
+        { sp.getStringSet("adb.wifiMuted", null)?.toSet() ?: emptySet() },
+    ) { e, set -> e.putStringSet("adb.wifiMuted", set.toSet()) }
+        .also { prefs[it.key] = it }
+
     // Onboarding
     val onboarded = bool("ui.onboarded", false)
 
