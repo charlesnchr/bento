@@ -54,6 +54,7 @@ class AppGraph(val app: Application) {
 
     val sync = SyncHub(app, prefs, secrets, http, engine)
     val updater = Updater(app, http, prefs)
+    val wirelessAdb = com.charles.bento.adb.WirelessAdbController(app, prefs, main)
 
     val notes = com.charles.bento.notes.NotesModule(app, prefs, sync, http, engineDispatcher, engine)
     val todo = com.charles.bento.todo.TodoModule(app, prefs, sync, engineDispatcher)
@@ -115,6 +116,7 @@ class AppGraph(val app: Application) {
 
     fun start() {
         sync.start()
+        wirelessAdb.start()
         Updater.schedule(app)
         com.charles.bento.widget.Widgets.scheduleDaily(app)
         com.charles.bento.widget.Widgets.scheduleSync(app)

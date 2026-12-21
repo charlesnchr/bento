@@ -110,6 +110,7 @@ private fun IndexItem(page: SettingsPage, selected: Boolean, split: Boolean, com
         SettingsPage.Hermes -> Icons.Rounded.AutoAwesome
         SettingsPage.Wake -> Icons.Rounded.RecordVoiceOver
         SettingsPage.Sync -> Icons.Rounded.Sync
+        SettingsPage.WirelessAdb -> Icons.Rounded.DeveloperMode
         SettingsPage.Appearance -> Icons.Rounded.Palette
         SettingsPage.Permissions -> Icons.Rounded.AdminPanelSettings
         SettingsPage.Updates -> Icons.Rounded.SystemUpdate
@@ -151,6 +152,14 @@ private fun pageSummary(page: SettingsPage): String {
         SettingsPage.Sync -> {
             val name by prefs.pairedWith.flow.collectAsStateWithLifecycle()
             name.ifBlank { page.summary }
+        }
+        SettingsPage.WirelessAdb -> {
+            val auto by prefs.adbWifiAuto.flow.collectAsStateWithLifecycle()
+            val known by prefs.adbWifiKnown.flow.collectAsStateWithLifecycle()
+            val trustedCount = known.values.count { it.trust == com.charles.bento.adb.WifiTrust.TRUSTED }
+            if (!auto) "Off"
+            else if (trustedCount == 0) "On · no trusted Wi-Fi"
+            else "On · $trustedCount trusted"
         }
         SettingsPage.Appearance -> {
             val theme by prefs.theme.flow.collectAsStateWithLifecycle()
