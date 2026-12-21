@@ -32,6 +32,15 @@ import Testing
         #expect(OutputSelection.matchesDictation("hello world\nagain", value: draft, caret: nil))
         #expect(!OutputSelection.matchesDictation("again", value: draft, caret: nil))
         #expect(!OutputSelection.matchesDictation("hello world", value: draft, caret: end))
+
+        // ProseMirror/Quill often keep a trailing newline after the caret and normalize whitespace.
+        let withTrailingNewline = "hello\u{a0}world\n"
+        #expect(OutputSelection.matchesDictation("hello world", value: withTrailingNewline,
+                                                 caret: CFRange(location: 11, length: 0)))
+        // Existing draft followed by normalized dictation at the end.
+        let appended = "earlier note\n\nhello\u{a0}world\n"
+        #expect(OutputSelection.matchesDictation("hello world", value: appended,
+                                                 caret: CFRange(location: appended.utf16.count - 1, length: 0)))
     }
 
     @Test func sendRejectsSelectionAndMovedCaretEvenForAnExactDraft() {

@@ -28,12 +28,26 @@ public enum OutputSelection {
         AXUIElementSetMessagingTimeout(app, 0.3)
         var ref: CFTypeRef?
         let focusError = AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &ref)
-        guard focusError == .success,
-              let ref, CFGetTypeID(ref) == AXUIElementGetTypeID() else {
+        if focusError == .success,
+           let ref, CFGetTypeID(ref) == AXUIElementGetTypeID() {
+            return editableRoot(unsafeDowncast(ref as AnyObject, to: AXUIElement.self))
+        }
+        let system = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(system, 0.3)
+        var sysRef: CFTypeRef?
+        let sysError = AXUIElementCopyAttributeValue(system, kAXFocusedUIElementAttribute as CFString, &sysRef)
+        guard sysError == .success,
+              let sysRef, CFGetTypeID(sysRef) == AXUIElementGetTypeID() else {
             report("capture.focusUnavailable:\(focusError.rawValue)")
             return nil
         }
-        return editableRoot(unsafeDowncast(ref as AnyObject, to: AXUIElement.self))
+        let sysElement = unsafeDowncast(sysRef as AnyObject, to: AXUIElement.self)
+        var elementPID: pid_t = 0
+        guard AXUIElementGetPid(sysElement, &elementPID) == .success, elementPID == targetPID else {
+            report("capture.focusUnavailable:\(focusError.rawValue)")
+            return nil
+        }
+        return editableRoot(sysElement)
     }
 
     public static func capture(targetPID: pid_t?, diagnose: Bool = false) -> Snapshot? {
@@ -61,27 +75,36 @@ public enum OutputSelection {
 
     static func confirmsDictation(_ text: String, targetPID: pid_t) -> Bool {
         guard let element = focusedEditor(targetPID: targetPID, diagnose: false),
-              let value = value(element) else { return false }
+              let value = draftText(element) else { return false }
         let caret = range(element)
         if caret == nil {
             // Some web editors expose the selection as text but omit its offsets.
             var selected: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(element, kAXSelectedTextAttribute as CFString, &selected) == .success,
-                  (selected as? String) == "" else { return false }
+            if AXUIElementCopyAttributeValue(element, kAXSelectedTextAttribute as CFString, &selected) == .success,
+               let selectedText = selected as? String, !selectedText.isEmpty {
+                return false
+            }
         }
         return matchesDictation(text, value: value, caret: caret)
     }
 
     static func matchesDictation(_ text: String, value: String, caret: CFRange?) -> Bool {
+        let words = text.split(whereSeparator: \.isWhitespace)
+        guard !words.isEmpty else { return false }
         if let caret {
             guard caret.length == 0 else { return false }
             if recentOutputRange(text, value: value, selection: caret) != nil { return true }
-            guard caret.location == value.utf16.count else { return false }
+            let total = value.utf16.count
+            guard caret.location >= 0, caret.location <= total else { return false }
+            // Rich web editors (ProseMirror, Quill) often leave a trailing newline after the caret.
+            let tail = (value as NSString).substring(from: caret.location)
+            guard tail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+            let valueWords = value.split(whereSeparator: \.isWhitespace)
+            return valueWords.count >= words.count && valueWords.suffix(words.count).elementsEqual(words)
         }
         // Rich text fields can rewrite spaces and paragraph breaks on paste.
-        // Accept that only for a whole draft, never a partial match.
-        let words = text.split(whereSeparator: \.isWhitespace)
-        return !words.isEmpty && value.split(whereSeparator: \.isWhitespace) == words
+        // Without a caret offset, accept that only for a whole draft, never a partial match.
+        return value.split(whereSeparator: \.isWhitespace) == words
     }
 
     public static func selectedText(targetPID: pid_t?) -> String? {
@@ -196,6 +219,51 @@ public enum OutputSelection {
         var ref: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &ref) == .success else { return nil }
         return ref as? String
+    }
+
+    /// Reads text from standard AX fields and Chromium contenteditable editors where
+    /// `kAXValueAttribute` can be empty while text lives in `AXStringForRange` or child `AXStaticText` nodes.
+    private static func draftText(_ element: AXUIElement) -> String? {
+        if let direct = value(element), !direct.isEmpty { return direct }
+        var countRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, kAXNumberOfCharactersAttribute as CFString, &countRef) == .success,
+           let count = countRef as? Int, count > 0, count <= 100_000 {
+            var full = CFRange(location: 0, length: count)
+            if let rangeVal = AXValueCreate(.cfRange, &full) {
+                var strRef: CFTypeRef?
+                if AXUIElementCopyParameterizedAttributeValue(element, kAXStringForRangeParameterizedAttribute as CFString, rangeVal, &strRef) == .success,
+                   let str = strRef as? String, !str.isEmpty {
+                    return str
+                }
+            }
+        }
+        let collected = collectStaticText(from: element, maxNodes: 64, maxDepth: 4)
+        return collected.isEmpty ? value(element) : collected
+    }
+
+    private static func collectStaticText(from root: AXUIElement, maxNodes: Int, maxDepth: Int) -> String {
+        var parts: [String] = []
+        var visited = 0
+        func walk(_ node: AXUIElement, depth: Int) {
+            guard depth <= maxDepth, visited < maxNodes else { return }
+            visited += 1
+            var roleRef: CFTypeRef?
+            let role = AXUIElementCopyAttributeValue(node, kAXRoleAttribute as CFString, &roleRef) == .success ? roleRef as? String : nil
+            if role == (kAXStaticTextRole as String), let text = value(node), !text.isEmpty {
+                parts.append(text)
+                return
+            }
+            guard depth < maxDepth else { return }
+            var childrenRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(node, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+                  let children = childrenRef as? [AXUIElement] else { return }
+            for child in children {
+                if visited >= maxNodes { break }
+                walk(child, depth: depth + 1)
+            }
+        }
+        walk(root, depth: 0)
+        return parts.joined(separator: "\n")
     }
 
     private static func editableRoot(_ element: AXUIElement) -> AXUIElement {
