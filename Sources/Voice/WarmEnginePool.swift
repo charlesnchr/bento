@@ -49,7 +49,7 @@ final class WarmEnginePool {
     var onHang: (() -> Void)?
 
     private var spare: AudioCaptureEngine?
-    /// The spare predates a microphone change. It is dropped when the HAL
+    /// The spare predates a default-input change. It is dropped when the HAL
     /// is quiet again, not inside the burst (see refresh()).
     private var spareIsStale = false
     private var gate = PrewarmGate(now: WarmEnginePool.now)
@@ -236,7 +236,7 @@ final class WarmEnginePool {
         await withCheckedContinuation { continuation in
             buildQueue.async {
                 let engine = AudioCaptureEngine()
-                guard AudioHardwareActivity.microphoneLooksSettled() else {
+                guard AudioHardwareActivity.defaultInputLooksSettled() else {
                     continuation.resume(returning: (engine, .unsettled))
                     return
                 }
@@ -257,7 +257,7 @@ final class WarmEnginePool {
             case .built:
                 Log.audio.info("prewarm: discarded a spare built in \(ms, format: .fixed(precision: 1))ms — \(why, privacy: .public)")
             case .unsettled:
-                Log.audio.info("prewarm: skipped — the microphone looks mid-change (\(ms, format: .fixed(precision: 1))ms); waiting for the HAL")
+                Log.audio.info("prewarm: skipped — the default input looks mid-change (\(ms, format: .fixed(precision: 1))ms); waiting for the HAL")
             case .failed:
                 Log.audio.info("prewarm: build failed after \(ms, format: .fixed(precision: 1))ms; the key press builds its own graph")
             }
