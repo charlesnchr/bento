@@ -223,6 +223,12 @@ item names and images) from Settings → General. Dictation asks for the
 **Microphone** the first time you use it, and meetings ask once for **System
 Audio Recording** when they include what the Mac plays.
 
+Bento records from the microphone ticked in the Dictation menu → **Microphone**.
+It follows the Mac's input until you pick one; a picked microphone stays picked
+when headphones connect and take over the Mac's input. Recording from Bluetooth
+headphones' own microphone puts them in call mode, which interrupts music, so
+pick another microphone to keep listening.
+
 Dictation works out of the box with Parakeet v3, which runs on the Mac: with no
 Gemini API key and no helper, it's the default, and Settings → Dictation, the
 Dictation menu and your first dictation offer its one-time download (about

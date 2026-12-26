@@ -17,7 +17,9 @@ final class AzureLiveAudio {
     private var playback = UUID()
     private var configurationObserver: NSObjectProtocol?
     private var lastEndMS: Double?
-    private var tapInstalled = false
+    private var microphone: LiveMicrophone?
+    private var restarts = 0
+    private static let maxRestarts = 10
     var onFailure: ((String) -> Void)?
 
     /// Azure paces its reply at real time, so 3 s queued means a stall. Gemini sends
@@ -29,67 +31,68 @@ final class AzureLiveAudio {
     }
 
     func start(sink: @escaping @Sendable (Data) -> Void) throws {
-        let engine = AVAudioEngine()
-        let player = AVAudioPlayerNode()
-        self.engine = engine
-        self.player = player
         let token = UUID(); generation = token
+        restarts = 0
         do {
-            // Network 24 kHz belongs on the player, not the USB I/O bus.
-            let outputFormat = engine.outputNode.inputFormat(forBus: 0)
-            engine.connect(engine.mainMixerNode, to: engine.outputNode, format: outputFormat)
+            // The microphone first: recording from headphones' own microphone
+            // changes their output format, and the player should meet the new one.
+            microphone = try LiveMicrophone(rate: inputRate, onAudio: sink) { [weak self] reason in
+                Task { @MainActor in
+                    guard let self, self.generation == token else { return }
+                    self.onFailure?(reason)
+                }
+            }
+            // Playback only. Touching `inputNode` would tie the microphone and the
+            // output into one device and force Bluetooth headphones into call mode.
             // Headphone trial: VoiceProcessingIO failed on the current USB route.
             // Do not silently claim speaker echo cancellation or change system devices.
+            let engine = AVAudioEngine()
+            let player = AVAudioPlayerNode()
+            self.engine = engine
+            self.player = player
             engine.attach(player)
-            engine.connect(player, to: engine.mainMixerNode, format: format)
-            let inputFormat = engine.inputNode.outputFormat(forBus: 0)
-            let target = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: inputRate, channels: 1, interleaved: true)!
-            guard let converter = AVAudioConverter(from: inputFormat, to: target) else {
-                throw NSError(domain: "AzureLiveAudio", code: 1, userInfo: [NSLocalizedDescriptionKey:
-                    "Cannot convert microphone audio to \(Int(inputRate / 1000)) kHz."])
-            }
-            converter.primeMethod = .none
-            engine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) { [weak self] buffer, _ in
-                let capacity = AVAudioFrameCount(ceil(Double(buffer.frameLength) * target.sampleRate / inputFormat.sampleRate)) + 64
-                guard let converted = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) else { return }
-                var supplied = false
-                var error: NSError?
-                converter.convert(to: converted, error: &error) { _, status in
-                    if supplied { status.pointee = .noDataNow; return nil }
-                    supplied = true; status.pointee = .haveData; return buffer
-                }
-                if error != nil {
-                    Task { @MainActor in
-                        guard self?.generation == token else { return }
-                        self?.onFailure?("Microphone conversion failed.")
-                    }
-                } else if converted.frameLength > 0, let samples = converted.int16ChannelData {
-                    sink(Data(bytes: samples[0], count: Int(converted.frameLength) * 2))
-                }
-            }
-            tapInstalled = true
-            let expectedRate = inputFormat.sampleRate, expectedChannels = inputFormat.channelCount
             configurationObserver = NotificationCenter.default.addObserver(
                 forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main
             ) { [weak self] _ in
                 Task { @MainActor in
-                    guard self?.generation == token else { return }
-                    guard let currentEngine = self?.engine else { return }
-                    let current = currentEngine.inputNode.outputFormat(forBus: 0)
-                    if currentEngine.isRunning, current.sampleRate == expectedRate,
-                       current.channelCount == expectedChannels { return }
-                    self?.onFailure?("Audio device changed. Start a new voice session.")
+                    guard let self, self.generation == token else { return }
+                    self.outputChanged()
                 }
             }
-            engine.prepare()
-            do { try engine.start() }
-            catch { throw NSError(domain: "AzureLiveAudio", code: 2, userInfo: [NSLocalizedDescriptionKey:
-                "Audio graph start failed: " + error.localizedDescription]) }
-            player.play()
+            try startPlayback()
         } catch {
             stop()
             throw error
         }
+    }
+
+    private func startPlayback() throws {
+        guard let engine, let player else { return }
+        // Network 24 kHz belongs on the player, not the USB I/O bus.
+        engine.connect(engine.mainMixerNode, to: engine.outputNode, format: engine.outputNode.inputFormat(forBus: 0))
+        engine.connect(player, to: engine.mainMixerNode, format: format)
+        engine.prepare()
+        do { try engine.start() }
+        catch { throw NSError(domain: "AzureLiveAudio", code: 2, userInfo: [NSLocalizedDescriptionKey:
+            "Audio graph start failed: " + error.localizedDescription]) }
+        player.play()
+    }
+
+    /// The engine stops itself when the output's format or device moves, as it
+    /// does when headphones enter call mode. The call carries on: playback starts
+    /// again on the new format, without what was queued.
+    private func outputChanged() {
+        guard let engine, let player, !engine.isRunning else { return }
+        restarts += 1
+        guard restarts <= Self.maxRestarts else {
+            onFailure?("Audio device kept changing. Start a new voice session."); return
+        }
+        playback = UUID()
+        player.stop()
+        pendingFrames = 0
+        lastEndMS = nil
+        do { try startPlayback() }
+        catch { onFailure?("Audio device changed. Start a new voice session.") }
     }
 
     func play(_ pcm: Data, startMS: Double? = nil, endMS: Double? = nil) {
@@ -148,11 +151,10 @@ final class AzureLiveAudio {
 
     func stop() {
         generation = UUID()
+        microphone?.stop(); microphone = nil
         if let configurationObserver { NotificationCenter.default.removeObserver(configurationObserver) }
         configurationObserver = nil
         player?.stop(); player = nil
-        if tapInstalled { engine?.inputNode.removeTap(onBus: 0) }
-        tapInstalled = false
         engine?.stop(); engine.map(AudioEngineRetirement.retire); engine = nil
         pendingFrames = 0
         lastEndMS = nil
