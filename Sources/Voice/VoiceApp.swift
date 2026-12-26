@@ -351,9 +351,9 @@ extension VoiceApp {
         }
     }
 
-    /// Which mic Bento hears through: moves the system default input, exactly
-    /// like Control Center, so AirPods vs built-in is one click. Filled when the
-    /// submenu opens: CoreAudio can stall while a device connects, and that
+    /// Which mic Bento hears through: its own choice, which stays put when
+    /// headphones connect and take over the Mac's input. Filled when the submenu
+    /// opens: CoreAudio can stall while a device connects, and that
     /// mustn't hold up Bento's whole menu.
     private func microphoneItem() -> NSMenuItem {
         let item = NSMenuItem(title: "Microphone", action: nil, keyEquivalent: "")
@@ -417,21 +417,32 @@ private final class MicrophoneMenu: NSObject, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
-        let current = AudioInputDevices.currentDefaultID()
+        let choice = AudioInputDevices.choice()
         let devices = AudioInputDevices.list()
-        if devices.isEmpty {
+        if devices.isEmpty, choice == nil {
             let none = NSMenuItem(title: "No microphones found", action: nil, keyEquivalent: "")
             none.isEnabled = false
             menu.addItem(none)
             return
         }
+        let macInput = AudioInputDevices.currentDefaultName()
+        let follow = ClosureMenuItem(title: "Mac's Input" + (macInput.map { " (\($0))" } ?? "")) { AudioInputDevices.choose(nil) }
+        follow.state = choice == nil ? .on : .off
+        menu.addItem(follow)
+        menu.addItem(.separator())
         for device in devices {
-            let row = ClosureMenuItem(title: device.name) { _ = AudioInputDevices.setDefault(id: device.id) }
-            row.state = device.id == current ? .on : .off
+            let row = ClosureMenuItem(title: device.name) { AudioInputDevices.choose(.init(uid: device.uid, name: device.name)) }
+            row.state = device.uid == choice?.uid ? .on : .off
             menu.addItem(row)
         }
+        if let choice, !devices.contains(where: { $0.uid == choice.uid }) {
+            let missing = NSMenuItem(title: "\(choice.name) (not connected)", action: nil, keyEquivalent: "")
+            missing.state = .on
+            missing.isEnabled = false
+            menu.addItem(missing)
+        }
         menu.addItem(.separator())
-        let note = NSMenuItem(title: "Sets your Mac's input device", action: nil, keyEquivalent: "")
+        let note = NSMenuItem(title: "Headphones' own microphone interrupts what they play", action: nil, keyEquivalent: "")
         note.isEnabled = false
         menu.addItem(note)
     }

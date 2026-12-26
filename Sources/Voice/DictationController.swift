@@ -273,12 +273,11 @@ final class DictationController {
         }
 
         // A prewarmed graph is bound to the device it was built for — rebuild it
-        // the moment the input moves, so the first dictation on new AirPods is
+        // the moment the microphone moves, so the first dictation on new AirPods is
         // as fast as the last one on the old mic.
-        // CoreAudio can stall while a device connects: never on the main thread.
-        DispatchQueue.global(qos: .utility).async { AudioInputDevices.startMonitoringDefaultChanges() }
-        observe(.voiceDefaultInputChanged) { controller, _ in
-            Log.audio.info("default input changed — refreshing the warm capture graph")
+        AudioInputDevices.startMonitoring()
+        observe(.voiceMicrophoneChanged) { controller, _ in
+            Log.audio.info("microphone changed — refreshing the warm capture graph")
             controller.warmEngines.refresh()
         }
 

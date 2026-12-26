@@ -22,9 +22,10 @@ import Foundation
 /// Invariants (docs/design/product-reliability.md — never-lose-words):
 ///  - CAF/LPCM written incrementally from the first buffer; a `kill -9` at any
 ///    moment leaves a playable file (CAF needs no header finalization).
-///  - Device policy: record on the system default input, and open only that
-///    device (see MicrophoneStream): the output, and whatever is playing on it,
-///    is none of our business. Mid-session device changes are handled by
+///  - Device policy: record on AudioInputDevices.recordingID() (the microphone
+///    picked in Bento, else the Mac's input), and open only that device (see
+///    MicrophoneStream): the output, and whatever is playing on it, is none of
+///    our business. Mid-session device changes are handled by
 ///    rebuild + gap marker (Wispr behavior).
 ///  - Zero frames captured is a detectable error state, never an empty transcript.
 public final class AudioCaptureEngine: AudioCapturing {
@@ -47,7 +48,7 @@ public final class AudioCaptureEngine: AudioCapturing {
     /// Parked while stop() waits for the HAL's in-flight buffer to land.
     private var tailWaiter: CheckedContinuation<Void, Never>?
     private var writer: CAFWriter?
-    /// The default input at session start — used to DETECT changes, never to pin.
+    /// The microphone at session start — used to DETECT changes, never to pin.
     private var sessionDevice: AudioDeviceID?
     private var routeListener: AudioObjectPropertyListenerBlock?
     private var routeDevice: AudioDeviceID?
@@ -125,7 +126,7 @@ public final class AudioCaptureEngine: AudioCapturing {
             let ms = Double(DispatchTime.now().uptimeNanoseconds - startClock.uptimeNanoseconds) / 1_000_000
             // Engine-start cost is the gap where speech can be lost — never a
             // mystery: Bluetooth routes cost far more than the built-in mic.
-            Log.audio.info("capture start: \(ms, format: .fixed(precision: 1))ms on \(AudioInputDevices.currentDefaultName() ?? "unknown", privacy: .public)")
+            Log.audio.info("capture start: \(ms, format: .fixed(precision: 1))ms on \(AudioInputDevices.recordingName() ?? "unknown", privacy: .public)")
         }
         stateLock.lock()
         pcmSink = pcmSink0
@@ -143,7 +144,7 @@ public final class AudioCaptureEngine: AudioCapturing {
         startedClock = startClock
 
         writer = try CAFWriter(url: url, format: targetFormat)
-        sessionDevice = AudioDeviceQuery.defaultInputDevice()
+        sessionDevice = AudioInputDevices.recordingID()
         rebuildCount = 0
         // Reuse the prepared stream unless the input moved under us.
         if isPrewarmed, let stream, stream.device == sessionDevice,
@@ -268,7 +269,7 @@ public final class AudioCaptureEngine: AudioCapturing {
         // Logged before the HAL work, not only after it: an open that never
         // returns then shows up in `log show` as a start with no matching finish.
         Log.audio.info("AudioCaptureEngine: opening the microphone (\(reason, privacy: .public))")
-        guard let device = AudioDeviceQuery.defaultInputDevice(),
+        guard let device = AudioInputDevices.recordingID(),
               let rate = MicrophoneStream.sampleRate(of: device) else { throw CaptureError.noInputDevice }
         guard let source = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: rate, channels: 1, interleaved: false),
               let converter = AVAudioConverter(from: source, to: targetFormat)
@@ -310,8 +311,9 @@ public final class AudioCaptureEngine: AudioCapturing {
                                    mScope: kAudioDevicePropertyScopeInput, mElement: kAudioObjectPropertyElementMain),
     ]
 
-    /// The HAL says when the default input or its format moves. The timer is
-    /// for what it does not say: IO that just stops arriving.
+    /// The HAL says when the Mac's input, or the open device's life or format,
+    /// moves. The timer is for what it does not say: IO that just stops
+    /// arriving, and the chosen microphone being picked or coming back.
     private func watchRoute() {
         queue.async { [weak self] in
             guard let self, !self.withStateLock({ self.stopping }), self.routeListener == nil else { return }
@@ -356,7 +358,7 @@ public final class AudioCaptureEngine: AudioCapturing {
     private func checkRoute() {
         let (ending, frames) = withStateLock { (stopping, framesWritten) }
         guard !ending, let stream else { return }
-        let current = AudioDeviceQuery.defaultInputDevice().flatMap { device in
+        let current = AudioInputDevices.recordingID().flatMap { device in
             MicrophoneStream.sampleRate(of: device).map { (device: device, rate: $0) }
         }
         let action = MicrophoneRoute.action(open: (stream.device, stream.format.sampleRate),
@@ -375,12 +377,12 @@ public final class AudioCaptureEngine: AudioCapturing {
             return
         case .deviceChanged:
             // Mic switched mid-recording (AirPods connected/died): mark the seam,
-            // continue on the new default, keep appending to the same CAF.
+            // continue on the new one, keep appending to the same CAF.
             let seam = Double(frames) / targetFormat.sampleRate
             sessionDevice = current?.device
             withStateLock { gapMarkers.append(seam) }
             onDeviceChange?("Mic changed — kept recording")
-            Log.audio.warning("AudioCaptureEngine: input device changed at \(seam, format: .fixed(precision: 2))s — continuing on new default")
+            Log.audio.warning("AudioCaptureEngine: input device changed at \(seam, format: .fixed(precision: 2))s — continuing on the new one")
         case .formatChanged:
             Log.audio.info("AudioCaptureEngine: format changed on the same device — reopening")
         case .stalled:
@@ -557,7 +559,7 @@ public final class AudioCaptureEngine: AudioCapturing {
         let format = buffer.format, frames = buffer.frameLength
         // The names are HAL reads, which do not belong on the IO queue.
         queue.async {
-            Log.audio.info("first buffer: \(ms, format: .fixed(precision: 1))ms after start on \(AudioInputDevices.currentDefaultName() ?? "unknown", privacy: .public) [\(AudioDeviceQuery.transportDescription(), privacy: .public)] — tap \(Int(format.sampleRate))Hz/\(format.channelCount)ch/\(format.commonFormat.rawValue)\(format.isInterleaved ? "/interleaved" : ""), \(frames) frames")
+            Log.audio.info("first buffer: \(ms, format: .fixed(precision: 1))ms after start on \(AudioInputDevices.recordingName() ?? "unknown", privacy: .public) [\(AudioDeviceQuery.transportDescription(), privacy: .public)] — tap \(Int(format.sampleRate))Hz/\(format.channelCount)ch/\(format.commonFormat.rawValue)\(format.isInterleaved ? "/interleaved" : ""), \(frames) frames")
         }
     }
 
@@ -571,27 +573,13 @@ public final class AudioCaptureEngine: AudioCapturing {
 // MARK: - CoreAudio device helpers
 
 enum AudioDeviceQuery {
-    static func defaultInputDevice() -> AudioDeviceID? {
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultInputDevice,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        var deviceID = AudioDeviceID(0)
-        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
-        let status = AudioObjectGetPropertyData(
-            AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &deviceID
-        )
-        return (status == noErr && deviceID != 0) ? deviceID : nil
-    }
-
-    /// How the default input is attached — built-in, Bluetooth, USB, aggregate.
+    /// How the microphone is attached — built-in, Bluetooth, USB, aggregate.
     /// Logged because it is the single biggest predictor of capture-start latency
     /// (a Bluetooth HFP renegotiation is an order of magnitude slower than the
     /// built-in mic), so any deadline built on first-buffer timing must be a
     /// function of this, never a constant.
     static func transportDescription() -> String {
-        guard let device = defaultInputDevice() else { return "no-device" }
+        guard let device = AudioInputDevices.recordingID() else { return "no-device" }
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyTransportType,
             mScope: kAudioObjectPropertyScopeGlobal,

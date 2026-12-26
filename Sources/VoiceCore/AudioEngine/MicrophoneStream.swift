@@ -37,15 +37,15 @@ final class MicrophoneStream {
     private let lock = NSLock()
     private var lastIOTime: TimeInterval = 0
 
-    /// `onBuffer` runs on the stream's IO queue, about ten times a second.
-    init(device: AudioDeviceID, onBuffer: @escaping (AVAudioPCMBuffer) -> Void) throws {
+    /// `onBuffer` runs on the stream's IO queue, once per `chunk` seconds.
+    init(device: AudioDeviceID, chunk: TimeInterval = 0.1, onBuffer: @escaping (AVAudioPCMBuffer) -> Void) throws {
         guard let rate = Self.sampleRate(of: device),
               let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: rate, channels: 1, interleaved: false)
         else { throw StreamError.unreadableFormat }
         self.device = device
         self.format = format
         self.onBuffer = onBuffer
-        chunker = MonoChunker(format: format)
+        chunker = MonoChunker(format: format, seconds: chunk)
 
         var proc: AudioDeviceIOProcID?
         let status = AudioDeviceCreateIOProcIDWithBlock(&proc, device, ioQueue) { [weak self] _, input, _, _, _ in
@@ -116,7 +116,8 @@ final class MicrophoneStream {
 }
 
 /// Gathers the HAL's ~10ms slices into ~100ms mono buffers, the size the meter,
-/// the live-transcription socket and the noise estimator were tuned on.
+/// the live-transcription socket and the noise estimator were tuned on. A voice
+/// call asks for shorter ones.
 ///
 /// It keeps the first channel, as the AVAudioConverter did when it was given
 /// the device's full channel count without `downmix`.
@@ -125,9 +126,9 @@ final class MonoChunker {
     private let chunkFrames: Int
     private var samples: [Float] = []
 
-    init(format: AVAudioFormat) {
+    init(format: AVAudioFormat, seconds: TimeInterval = 0.1) {
         self.format = format
-        chunkFrames = max(1, Int(format.sampleRate / 10))
+        chunkFrames = max(1, Int(format.sampleRate * seconds))
         samples.reserveCapacity(chunkFrames * 2)
     }
 
@@ -163,7 +164,7 @@ final class MonoChunker {
 enum MicrophoneRoute {
     enum Action: Equatable {
         case keep
-        /// The system default input is another device now.
+        /// The microphone to record from is another device now.
         case deviceChanged
         /// Same device, different sample rate.
         case formatChanged
@@ -175,9 +176,9 @@ enum MicrophoneRoute {
     /// buffer, so this has to be well clear of that.
     static let stallAfter: TimeInterval = 3
 
-    /// `current` is the default input and its rate; nil while there is none or
+    /// `current` is the microphone to record from and its rate; nil while there is none or
     /// it is mid-change. That is waited out, up to the stall limit: a dying
-    /// device often goes a moment before its replacement becomes the default.
+    /// device often goes a moment before its replacement takes over.
     static func action(open: (device: AudioDeviceID, rate: Double),
                        current: (device: AudioDeviceID, rate: Double)?,
                        idle: TimeInterval) -> Action {
