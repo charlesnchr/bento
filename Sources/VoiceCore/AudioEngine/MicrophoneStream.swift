@@ -164,7 +164,7 @@ final class MonoChunker {
 enum MicrophoneRoute {
     enum Action: Equatable {
         case keep
-        /// The microphone to record from is another device now.
+        /// The system default input is another device now.
         case deviceChanged
         /// Same device, different sample rate.
         case formatChanged
@@ -176,9 +176,9 @@ enum MicrophoneRoute {
     /// buffer, so this has to be well clear of that.
     static let stallAfter: TimeInterval = 3
 
-    /// `current` is the microphone to record from and its rate; nil while there is none or
+    /// `current` is the default input and its rate; nil while there is none or
     /// it is mid-change. That is waited out, up to the stall limit: a dying
-    /// device often goes a moment before its replacement takes over.
+    /// device often goes a moment before its replacement becomes the default.
     static func action(open: (device: AudioDeviceID, rate: Double),
                        current: (device: AudioDeviceID, rate: Double)?,
                        idle: TimeInterval) -> Action {

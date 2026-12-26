@@ -5,8 +5,8 @@ import Foundation
 /// never starts inside a route or device-change burst.
 ///
 /// Watches the system object (device list, default input and outputs) and the
-/// microphone Bento records from (alive, sample rate, input streams, an
-/// aggregate's active subdevices), re-attaching whenever that is another device.
+/// current default input (alive, sample rate, input streams, an aggregate's
+/// active subdevices), re-attaching to the new default whenever it moves.
 /// Every HAL call, listener registration included, runs on a private queue:
 /// CoreAudio can stall while a device connects. `onActivity` runs on main.
 public final class AudioHardwareActivity: @unchecked Sendable {
@@ -45,7 +45,7 @@ public final class AudioHardwareActivity: @unchecked Sendable {
                 var address = Self.address(selector)
                 AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, queue, listener)
             }
-            watchMicrophone()
+            watchDefaultInput()
             // Registration took HAL time: the quiet period starts after it.
             report()
         }
@@ -56,7 +56,7 @@ public final class AudioHardwareActivity: @unchecked Sendable {
     private func changed() {
         report()
         // Checking and moving them is HAL time too: the quiet period restarts after it.
-        watchMicrophone()
+        watchDefaultInput()
         report()
     }
 
@@ -66,9 +66,9 @@ public final class AudioHardwareActivity: @unchecked Sendable {
         }
     }
 
-    /// Moves the device listeners to the current microphone. Runs on `queue`.
-    private func watchMicrophone() {
-        let current = AudioInputDevices.recordingID()
+    /// Moves the device listeners to the current default input. Runs on `queue`.
+    private func watchDefaultInput() {
+        let current = AudioDeviceQuery.defaultInputDevice()
         guard current != watchedDevice else { return }
         if let old = watchedDevice {
             for (selector, scope) in Self.deviceAddresses {
@@ -93,14 +93,14 @@ public final class AudioHardwareActivity: @unchecked Sendable {
 
     // MARK: - Preflight
 
-    /// Whether the microphone looks complete enough to build a graph on:
+    /// Whether the default input looks complete enough to build a graph on:
     /// present, alive, with input streams and a sample rate, and for an
     /// aggregate, every active subdevice alive. The 2026-11-09 hang was
     /// AVFAudio re-reading an input's subdevices forever; this reads them once,
     /// with plain property calls that return, and skips the build if they look
     /// half-formed. Call it off the main thread.
-    public static func microphoneLooksSettled() -> Bool {
-        guard let device = AudioInputDevices.recordingID(), isAlive(device) else { return false }
+    public static func defaultInputLooksSettled() -> Bool {
+        guard let device = AudioDeviceQuery.defaultInputDevice(), isAlive(device) else { return false }
         var streams = address(kAudioDevicePropertyStreams, kAudioDevicePropertyScopeInput)
         var size: UInt32 = 0
         guard AudioObjectGetPropertyDataSize(device, &streams, 0, nil, &size) == noErr, size > 0 else { return false }

@@ -2,9 +2,9 @@ import AVFoundation
 import CoreAudio
 import Foundation
 
-/// The microphone of a live voice call: the same device dictation records from,
-/// opened on its own (see MicrophoneStream), as Int16 mono at the rate the call
-/// wants. Recording starts in `init` and ends with `stop()`.
+/// The microphone of a live voice call: the system default input, opened on its
+/// own (see MicrophoneStream), as Int16 mono at the rate the call wants.
+/// Recording starts in `init` and ends with `stop()`.
 public final class LiveMicrophone {
     public enum OpenError: LocalizedError {
         case noMicrophone
@@ -27,7 +27,7 @@ public final class LiveMicrophone {
     /// second, on a background queue, when the microphone changed or went quiet.
     public init(rate: Double, onAudio: @escaping @Sendable (Data) -> Void,
                 onLost: @escaping @Sendable (String) -> Void) throws {
-        guard let device = AudioInputDevices.recordingID(),
+        guard let device = AudioDeviceQuery.defaultInputDevice(),
               let deviceRate = MicrophoneStream.sampleRate(of: device) else { throw OpenError.noMicrophone }
         guard let source = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: deviceRate, channels: 1, interleaved: false),
               let target = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: rate, channels: 1, interleaved: true),
@@ -49,7 +49,7 @@ public final class LiveMicrophone {
         watch = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "com.charles.bento.voice.audio.live-mic", qos: .utility))
         watch.schedule(deadline: .now() + 1, repeating: 1, leeway: .milliseconds(100))
         watch.setEventHandler { [stream] in
-            let current = AudioInputDevices.recordingID().flatMap { id in
+            let current = AudioDeviceQuery.defaultInputDevice().flatMap { id in
                 MicrophoneStream.sampleRate(of: id).map { (device: id, rate: $0) }
             }
             switch MicrophoneRoute.action(open: (stream.device, stream.format.sampleRate), current: current, idle: stream.idleTime) {
