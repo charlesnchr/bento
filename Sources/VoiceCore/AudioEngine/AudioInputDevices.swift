@@ -24,11 +24,9 @@ public extension Notification.Name {
 
 /// Enumerates input devices and gets/sets the SYSTEM default input.
 ///
-/// Deliberately system-level: engine-level device pinning (AU property or
-/// AUAudioUnit.setDeviceID) silently kills the AVAudioEngine tap on macOS 26 —
-/// probed, do not reintroduce. Bento always records from the system default;
-/// the menu's Microphone picker simply moves that default, exactly like
-/// Control Center's input picker.
+/// Deliberately system-level: Bento always records from the system default, and
+/// the menu's Microphone picker simply moves that default, exactly like Control
+/// Center's input picker.
 public enum AudioInputDevices {
     public struct Device: Identifiable, Equatable, Sendable {
         public let id: AudioDeviceID

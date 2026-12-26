@@ -17,11 +17,11 @@ import Foundation
 import VoiceCore
 
 /// Keeps one capture graph built and prepared while the app is idle, so a key
-/// press pays only `engine.start()`.
+/// press pays only for starting it.
 ///
-/// Measured on this machine (Bluetooth route): building the graph costs 75–135ms
-/// — `engine.inputNode` alone is 42–68ms of HAL work — and that window is exactly
-/// where a user's first words are lost. Preparing is not recording: no audio
+/// Opening the microphone is HAL work (75–135ms on a Bluetooth route when this
+/// still built an AVAudioEngine), and that window is exactly where a user's
+/// first words are lost. Preparing is not recording: no audio
 /// flows and no microphone indicator appears until start(). That is also why it
 /// stays on when running on battery: a prepared graph does no I/O, and without
 /// it the same HAL work runs on the main thread at the key press.
@@ -30,9 +30,11 @@ import VoiceCore
 /// two seconds, never beside a running capture or a voice call, one build at a
 /// time, and a build that overlapped a HAL change is thrown away. The
 /// 2026-11-09 hang (engine.inputNode spinning against coreaudiod for four days)
-/// was a build that raced a device change.
+/// was a build that raced a device change. The microphone is now opened without
+/// AVAudioEngine, which is where it hung; the gate and watchdog stay because the
+/// HAL can still stall while a device connects.
 ///
-/// If AVFAudio hangs anyway, BuildWatchdog notices after ten seconds. The build
+/// If a build hangs anyway, BuildWatchdog notices after ten seconds. The build
 /// cannot be cancelled in-process, so prewarming turns off (for 24h, across the
 /// relaunch) and `onHang` asks the owner to relaunch Bento once nothing is
 /// recording. The graph has to live in this process to be useful, so moving the
@@ -273,7 +275,7 @@ final class WarmEnginePool {
         gate.disable()
         wake?.cancel(); wake = nil
         PrewarmHangRecord().record(at: Date())
-        Log.audio.fault("prewarm: capture-graph build hung — engine.inputNode has not returned after \(seconds, format: .fixed(precision: 0))s. AVFAudio is stuck polling the HAL and keeps coreaudiod busy; it cannot be cancelled in-process. Prewarming is off for 24h; Bento relaunches once no dictation, voice call or meeting is active.")
+        Log.audio.fault("prewarm: capture-graph build hung — opening the microphone has not returned after \(seconds, format: .fixed(precision: 0))s. It cannot be cancelled in-process. Prewarming is off for 24h; Bento relaunches once no dictation, voice call or meeting is active.")
         onHang?()
     }
 }
