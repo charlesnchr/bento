@@ -48,7 +48,7 @@ def inline_audio(parts, body):
     if not isinstance(inline, dict):
         raise web.HTTPBadRequest(text='Expected inline audio data')
     mime = inline.get('mimeType', inline.get('mime_type'))
-    if mime not in AUDIO_EXTENSIONS:
+    if not isinstance(mime, str) or mime not in AUDIO_EXTENSIONS:
         raise web.HTTPBadRequest(text='Expected FLAC or WAV audio')
     try:
         audio = base64.b64decode(inline['data'], validate=True)

@@ -140,6 +140,7 @@ class HelperTests(unittest.IsolatedAsyncioTestCase):
     async def test_azure_malformed_containers_do_not_reach_credentials(self):
         bodies = [{'contents': None}, {'contents': [None]}, {'contents': [{'parts': None}]},
                   {'contents': [{'parts': [{'inlineData': None}]}]},
+                  {'contents': [{'parts': [{'inlineData': {'mimeType': ['audio/flac'], 'data': 'AQ=='}}]}]},
                   {'contents': [{'parts': [{'inlineData': {'mimeType': 'audio/flac', 'data': 'AQ=='}}]}],
                    'generationConfig': None}]
         with patch('azure_live.azure_credentials', side_effect=AssertionError('Must not access credentials')):
@@ -200,7 +201,8 @@ class HelperTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_mai_input_is_validated_before_credentials(self):
         with patch.object(helper, 'openrouter_key', side_effect=AssertionError('Must not access credentials')):
-            for part in ({'text': 'not audio'}, {'inlineData': {'mimeType': 'audio/ogg', 'data': 'AQ=='}}):
+            for part in ({'text': 'not audio'}, {'inlineData': {'mimeType': 'audio/ogg', 'data': 'AQ=='}},
+                         {'inline_data': {'mime_type': {}, 'data': 'AQ=='}}):
                 response = await self.client.post('/v1beta/models/mai-transcribe-2:generateContent',
                     headers=self.headers, json={'contents': [{'parts': [part]}]})
                 self.assertEqual(response.status, 400)
