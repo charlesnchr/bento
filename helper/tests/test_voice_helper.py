@@ -52,6 +52,7 @@ class Response:
     async def __aenter__(self): return self
     async def __aexit__(self, *args): pass
     async def json(self): return self.result
+    async def read(self): return json.dumps(self.result).encode()
 
 
 class Session:
@@ -125,6 +126,21 @@ class HelperTests(unittest.IsolatedAsyncioTestCase):
                 json={'contents': [{'parts': [{'fileData': {'fileUri': 'gs://example-bucket/file'}}]}]})
             self.assertEqual(response.status, 400, 'Enabled model must still reject external file content')
         self.assertEqual(self.credentials.calls, 0)
+
+    async def test_vertex_forwards_only_numeric_retry_after_on_throttling(self):
+        upstream = Response()
+        upstream.result = {'error': {'message': 'Try again'}}
+        with patch.object(helper.aiohttp.ClientSession, 'post', return_value=upstream):
+            for status, delay, expected in [(429, '5', '5'), (429, '-1', None), (429, 'later', None), (503, '5', None)]:
+                with self.subTest(status=status, delay=delay):
+                    upstream.status = status
+                    upstream.headers = {'Retry-After': delay, 'Set-Cookie': 'upstream=only'}
+                    response = await self.client.post('/v1beta/models/' + helper.MODEL + ':generateContent',
+                        headers=self.headers, json=AUDIO_BODY)
+                    self.assertEqual(response.status, status)
+                    self.assertEqual(await response.json(), upstream.result)
+                    self.assertEqual(response.headers.get('Retry-After'), expected)
+                    self.assertNotIn('Set-Cookie', response.headers)
 
     async def test_azure_input_is_validated_before_credentials(self):
         cases = [(helper.GPT_MODEL, {'text': 'not audio'}),

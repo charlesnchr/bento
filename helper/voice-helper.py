@@ -182,6 +182,14 @@ def openrouter_key(config=None):
     return value
 
 
+def retry_headers(response):
+    """GeminiClient uses delay seconds to retry a throttled request once."""
+    delay = response.headers.get('Retry-After', '')
+    if response.status == 429 and delay.isascii() and delay.isdigit():
+        return {'Retry-After': delay}
+    return {}
+
+
 class VertexBridge:
     def __init__(self, config, credentials):
         self.config = config
@@ -242,7 +250,8 @@ class VertexBridge:
                 data = await response.read()
                 if 300 <= response.status < 400:
                     raise web.HTTPBadGateway(text='Upstream redirect refused')
-                return web.Response(status=response.status, body=data, content_type='application/json')
+                return web.Response(status=response.status, body=data, content_type='application/json',
+                                    headers=retry_headers(response))
 
     async def azure_generate(self, model, body):
         # Credentials remain in their existing provider store, never in app preferences.
@@ -271,10 +280,8 @@ class VertexBridge:
                                          timeout=aiohttp.ClientTimeout(total=60, connect=10), **kwargs) as response:
                 if response.status != 200:
                     status = response.status if 400 <= response.status <= 599 else 502
-                    headers = {}
-                    if status == 429 and response.headers.get('Retry-After', '').isdigit():
-                        headers['Retry-After'] = response.headers['Retry-After']
-                    return web.json_response({'error': {'message': 'Azure model request failed'}}, status=status, headers=headers)
+                    return web.json_response({'error': {'message': 'Azure model request failed'}},
+                                             status=status, headers=retry_headers(response))
                 result = await response.json()
         if model == GPT_MODEL:
             text = result.get('text')
@@ -300,10 +307,8 @@ class VertexBridge:
                                          timeout=aiohttp.ClientTimeout(total=150, connect=5)) as response:
                 if response.status != 200:
                     status = response.status if 400 <= response.status <= 599 else 502
-                    headers = {}
-                    if status == 429 and response.headers.get('Retry-After', '').isdigit():
-                        headers['Retry-After'] = response.headers['Retry-After']
-                    return web.json_response({'error': {'message': 'Gateway model request failed'}}, status=status, headers=headers)
+                    return web.json_response({'error': {'message': 'Gateway model request failed'}},
+                                             status=status, headers=retry_headers(response))
                 result = await response.json()
         if result.get('stop_reason') != 'end_turn':
             raise web.HTTPBadGateway(text='The gateway model did not return a complete transcript')
@@ -330,10 +335,8 @@ class VertexBridge:
                                          timeout=aiohttp.ClientTimeout(total=60, connect=10)) as response:
                 if response.status != 200:
                     status = response.status if 400 <= response.status <= 599 else 502
-                    headers = {}
-                    if status == 429 and response.headers.get('Retry-After', '').isdigit():
-                        headers['Retry-After'] = response.headers['Retry-After']
-                    return web.json_response({'error': {'message': 'OpenRouter transcription failed'}}, status=status, headers=headers)
+                    return web.json_response({'error': {'message': 'OpenRouter transcription failed'}},
+                                             status=status, headers=retry_headers(response))
                 result = await response.json()
         text = result.get('text')
         if not isinstance(text, str):
