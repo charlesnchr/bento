@@ -312,7 +312,14 @@ class VertexBridge:
                 result = await response.json()
         if result.get('stop_reason') != 'end_turn':
             raise web.HTTPBadGateway(text='The gateway model did not return a complete transcript')
-        text = ''.join(block.get('text', '') for block in result.get('content', []) if block.get('type') == 'text')
+        blocks = result.get('content')
+        if not isinstance(blocks, list) or any(not isinstance(block, dict) or not isinstance(block.get('type'), str)
+                                               for block in blocks):
+            raise web.HTTPBadGateway(text='Invalid gateway content')
+        parts = [block.get('text') for block in blocks if block.get('type') == 'text']
+        if not parts or not all(isinstance(part, str) for part in parts):
+            raise web.HTTPBadGateway(text='The gateway returned no valid transcript')
+        text = ''.join(parts)
         return web.json_response({'modelVersion': model, 'candidates': [{'finishReason': 'STOP',
             'content': {'parts': [{'text': text}]}}]})
 

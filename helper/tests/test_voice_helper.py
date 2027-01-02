@@ -311,6 +311,24 @@ class HelperTests(unittest.IsolatedAsyncioTestCase):
             await bridge.gateway_generate(GATEWAY_MODEL, TEXT_BODY)
             self.assertEqual(bridge.session.url, 'http://127.0.0.1:4100/v1/messages')
 
+    async def test_gateway_requires_complete_text_blocks(self):
+        bridge = helper.VertexBridge(self.config, self.credentials)
+        response = Response()
+        bridge.session = Session(response)
+        first = {'type': 'text', 'text': 'First '}
+        thinking = {'type': 'thinking', 'thinking': 'internal'}
+        with patch.object(helper, 'gateway_key', return_value='test-key'):
+            for content in (None, [], [thinking], [first, None], [first, {'text': 'part.'}], [first, {'type': 'text'}],
+                            [first, {'type': 'text', 'text': None}]):
+                with self.subTest(content=content):
+                    response.result = {'stop_reason': 'end_turn', 'content': content}
+                    with self.assertRaises(helper.web.HTTPBadGateway):
+                        await bridge.gateway_generate(GATEWAY_MODEL, TEXT_BODY)
+
+            response.result = {'stop_reason': 'end_turn', 'content': [first, thinking, {'type': 'text', 'text': 'part.'}]}
+            result = await bridge.gateway_generate(GATEWAY_MODEL, TEXT_BODY)
+            self.assertEqual(json.loads(result.body)['candidates'][0]['content']['parts'][0]['text'], 'First part.')
+
     def test_gateway_key_follows_the_configured_key_env_order(self):
         config = {'gateway': {'models': [GATEWAY_MODEL], 'key_env': ['TEST_GATEWAY_KEY', 'LITELLM_API_KEY']}}
         with fake_home() as home:
